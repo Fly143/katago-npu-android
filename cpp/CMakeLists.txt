@@ -541,9 +541,22 @@ elseif(USE_BACKEND STREQUAL "ROCM")
   project(katago LANGUAGES C CXX HIP)
 else()
   project(katago)
+
+  # Android/bionic does not define BYTE_ORDER (glibc does, via <endian.h>).
+  # cpp/core/sha2.cpp requires it unconditionally at sha2.cpp:204.
+  # arm64-v8a and x86_64 are both little-endian, so pin the values instead of
+  # probing with a compile test.
+  if(ANDROID)
+    add_compile_definitions(LITTLE_ENDIAN=1234 BYTE_ORDER=1234)
+  endif()
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
+# HYBRID raises to 20: the LiteRT C++ SDK requires it. Applied in the HYBRID
+# branch below so non-hybrid builds stay on 17.
+if(USE_BACKEND STREQUAL "HYBRID")
+  set(CMAKE_CXX_STANDARD 20)
+endif()
 
 if(NOT CMAKE_CONFIGURATION_TYPES)
   # Default to RelWithDebInfo if no build type specified
@@ -582,7 +595,7 @@ endif()
 set(BUILD_DISTRIBUTED 0 CACHE BOOL "Build with http support for contributing to distributed training")
 set(USE_BACKEND CACHE STRING "Neural net backend")
 string(TOUPPER "${USE_BACKEND}" USE_BACKEND)
-set_property(CACHE USE_BACKEND PROPERTY STRINGS "" CUDA TENSORRT OPENCL EIGEN METAL ONNX ROCM)
+set_property(CACHE USE_BACKEND PROPERTY STRINGS "" CUDA TENSORRT OPENCL EIGEN METAL ONNX ROCM HYBRID)
 
 set(USE_TCMALLOC 0 CACHE BOOL "Use TCMalloc")
 set(NO_GIT_REVISION 0 CACHE BOOL "Disable embedding the git revision into the compiled exe")
@@ -843,6 +856,20 @@ elseif(USE_BACKEND STREQUAL "EIGEN")
   set(NEURALNET_BACKEND_SOURCES
     neuralnet/eigenbackend.cpp
     )
+elseif(USE_BACKEND STREQUAL "HYBRID")
+  message(STATUS "-DUSE_BACKEND=HYBRID, using Eigen + LiteRT + SNPE hybrid backend.")
+  set(NEURALNET_BACKEND_SOURCES
+    neuralnet/hybridbackend.cpp
+    neuralnet/litertbackend.cpp
+    neuralnet/snpebackend.cpp
+    neuralnet/eigenbackend.cpp
+    )
+  # The Eigen backend keeps its own global LoadedModel / ComputeContext /
+  # ComputeHandle / InputBuffers, which would clash with the hybrid layer's
+  # opaque handles. Renaming its namespace and types at compile time avoids
+  # touching 2800 lines of upstream code, so merging upstream stays clean.
+  set_source_files_properties(neuralnet/eigenbackend.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NeuralNet=NeuralNetEigen;LoadedModel=LoadedModelEigen;ComputeContext=ComputeContextEigen;ComputeHandle=ComputeHandleEigen;InputBuffers=InputBuffersEigen")
 elseif(USE_BACKEND STREQUAL "ONNX")
   message(STATUS "-DUSE_BACKEND=ONNX, using ONNX Runtime backend.")
   set(NEURALNET_BACKEND_SOURCES
@@ -1633,7 +1660,12 @@ elseif(USE_BACKEND STREQUAL "ROCM")
   if(WIN32)
     set_source_files_properties(neuralnet/rocmbackend.cpp PROPERTIES LANGUAGE HIP)
   endif()
-elseif(USE_BACKEND STREQUAL "EIGEN")
+elseif(USE_BACKEND STREQUAL "EIGEN" OR USE_BACKEND STREQUAL "HYBRID")
+  if(USE_BACKEND STREQUAL "HYBRID")
+    # LiteRT C++ SDK headers require C++20; upstream is C++17. The 17 code is
+    # a subset, so raising the standard is source-compatible.
+    target_compile_definitions(katago PRIVATE USE_LITERT_BACKEND)
+  endif()
   target_compile_definitions(katago PRIVATE USE_EIGEN_BACKEND)
   # Allow EIGEN3_INCLUDE_DIRS as a manual override (for users who downloaded
   # Eigen3 and just want to point at the unpacked directory).

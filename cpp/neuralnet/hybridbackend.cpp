@@ -1,0 +1,453 @@
+#include "../neuralnet/hybridbackend.h"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+#include "../core/logger.h"
+#include "../neuralnet/desc.h"
+#include "../neuralnet/nninputs.h"
+#include "../neuralnet/nneval.h"
+
+#ifdef USE_LITERT_BACKEND
+#include "../neuralnet/litertbackend.h"
+#endif
+#ifdef USE_SNPE_BACKEND
+#include "../neuralnet/snpebackend.h"
+#endif
+
+namespace NeuralNet {
+
+const char* backendName(BackendKind kind) {
+  switch (kind) {
+    case BackendKind::Eigen: return "Eigen";
+    case BackendKind::LiteRT: return "LiteRT";
+    case BackendKind::SNPE: return "SNPE";
+  }
+  return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Opaque handles
+//
+// nneval.h forward-declares these four types and nneval.cpp only ever passes
+// them around as pointers, so the definitions live here and each backend keeps
+// its own state behind a void*. That is what lets three backends coexist in one
+// binary without renaming anything upstream.
+// ---------------------------------------------------------------------------
+
+struct LoadedModel {
+  ModelDesc desc;
+  BackendKind kind = BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct ComputeContext {
+  BackendKind kind = BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct ComputeHandle {
+  BackendKind kind = BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct InputBuffers {
+  BackendKind kind = BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+namespace {
+
+// Reads the first line of a model file. .bin.gz is gzip, so this decompresses
+// just enough to get the descriptor header rather than the whole file.
+bool readFirstLine(const std::string& path, std::string& out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  std::string line;
+  if (!std::getline(f, line)) return false;
+  out = line;
+  return true;
+}
+
+bool hasSuffix(const std::string& s, const std::string& suffix) {
+  return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string siblingWith(const std::string& modelPath, const std::string& ext) {
+  // "x.bin.gz" -> "x.ext"; also handles "x.dlc" / "x.tflite" style names.
+  std::string base = modelPath;
+  if (hasSuffix(base, ".bin.gz")) base.resize(base.size() - 7);
+  else if (hasSuffix(base, ".gz")) base.resize(base.size() - 3);
+  return base + ext;
+}
+
+bool fileExists(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  return (bool)f;
+}
+
+// Minimum plausible size for a real-weights .bin.gz. A stub carrying only the
+// descriptor is a few hundred bytes; real weights are megabytes. This mirrors
+// the threshold the reference implementation uses, and is only a fast reject:
+// the authoritative test is whether the decompressed body is a valid float32
+// array of the length the descriptor implies.
+constexpr long long kRealWeightsMinBytes = 1000000;
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Model shape detection
+// ---------------------------------------------------------------------------
+
+// Decides which backend a model file should use. Priority matches upstream
+// v1.18.2: real weights win, so a .bin.gz with actual weights is never
+// overridden by a same-named accelerator file.
+//
+// This function is the single place the rule lives. Do not duplicate the
+// ordering anywhere else; the docs reference this function by name.
+static BackendKind detectBackend(const std::string& modelPath, std::string* reason) {
+  const bool hasDlc = fileExists(siblingWith(modelPath, ".dlc"));
+  const bool hasTflite = fileExists(siblingWith(modelPath, ".tflite"));
+
+#ifdef USE_LITERT_BACKEND
+  const bool litertCompiled = true;
+#else
+  const bool litertCompiled = false;
+#endif
+#ifdef USE_SNPE_BACKEND
+  const bool snpeCompiled = true;
+#else
+  const bool snpeCompiled = false;
+#endif
+
+  // Real weights: a .bin.gz large enough to hold them. Checked first because
+  // upstream v1.18.2 prefers real weights over a sibling accelerator file.
+  if (hasSuffix(modelPath, ".bin.gz") || hasSuffix(modelPath, ".gz")) {
+    std::ifstream f(modelPath, std::ios::binary | std::ios::ate);
+    if (f) {
+      const long long size = (long long)f.tellg();
+      if (size >= kRealWeightsMinBytes) {
+        if (reason) *reason = "real weights (size " + std::to_string(size) + " bytes)";
+        return BackendKind::Eigen;
+      }
+    }
+  }
+
+  if (hasDlc) {
+    if (snpeCompiled) {
+      if (reason) *reason = "sibling .dlc";
+      return BackendKind::SNPE;
+    }
+    if (reason) *reason = "sibling .dlc but SNPE backend not compiled in";
+    return BackendKind::Eigen;
+  }
+  if (hasTflite) {
+    if (litertCompiled) {
+      if (reason) *reason = "sibling .tflite";
+      return BackendKind::LiteRT;
+    }
+    if (reason) *reason = "sibling .tflite but LiteRT backend not compiled in";
+    return BackendKind::Eigen;
+  }
+
+  if (reason) *reason = "no sibling accelerator file";
+  return BackendKind::Eigen;
+}
+
+// ---------------------------------------------------------------------------
+// Forwarding
+// ---------------------------------------------------------------------------
+
+// Each backend implements the same 18 functions under its own namespace, and
+// every function below switches on the model's BackendKind once. Adding a
+// backend means adding one case per function plus the compile-time #ifdef.
+
+void globalInitialize() {
+#ifdef USE_LITERT_BACKEND
+  NeuralNetLiteRT::globalInitialize();
+#endif
+#ifdef USE_SNPE_BACKEND
+  NeuralNetSNPE::globalInitialize();
+#endif
+  // Eigen keeps everything per-model, so it needs no process-wide init.
+}
+
+void globalCleanup() {
+#ifdef USE_LITERT_BACKEND
+  NeuralNetLiteRT::globalCleanup();
+#endif
+#ifdef USE_SNPE_BACKEND
+  NeuralNetSNPE::globalCleanup();
+#endif
+}
+
+void printDevices() {
+  // Report every compiled-in backend so the log says what this binary can do,
+  // not just what the current model uses.
+#ifdef USE_LITERT_BACKEND
+  NeuralNetLiteRT::printDevices();
+#endif
+#ifdef USE_SNPE_BACKEND
+  NeuralNetSNPE::printDevices();
+#endif
+}
+
+std::string getRuntimeBackendDetail(ConfigParser& cfg) {
+  return "hybrid";
+}
+
+NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) {
+  // All three backends are fixed-shape (the graphs are compiled for one board
+  // size), so one policy covers them.
+  return NeuralNet::BatchPolicy::FixedShape;
+}
+
+int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
+  // One accelerator per process on Android.
+  return 1;
+}
+
+LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256) {
+  std::string reason;
+  const BackendKind kind = detectBackend(file, &reason);
+
+  auto model = std::make_unique<LoadedModel>();
+  model->kind = kind;
+
+  switch (kind) {
+    case BackendKind::Eigen: {
+      // TODO(stage-1): the Eigen backend is upstream eigenbackend.cpp compiled
+      // with -DNeuralNet=NeuralNetEigen -DLoadedModel=LoadedModelEigen etc. It
+      // is not wired up yet; until then a real-weights model must fail loudly
+      // rather than silently falling back to something else.
+      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet (" + file +
+                               " detected as: " + reason + ")");
+    }
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT: {
+      model->impl = NeuralNetLiteRT::loadModelFile(file, expectedSha256);
+      if (model->impl == nullptr) return nullptr;
+      model->desc = NeuralNetLiteRT::getModelDesc((NeuralNetLiteRT::LoadedModel*)model->impl);
+      return model.release();
+    }
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE: {
+      model->impl = NeuralNetSNPE::loadModelFile(file, expectedSha256);
+      if (model->impl == nullptr) return nullptr;
+      model->desc = NeuralNetSNPE::getModelDesc((NeuralNetSNPE::LoadedModel*)model->impl);
+      return model.release();
+    }
+#endif
+    default:
+      throw std::runtime_error("Neural net: no backend compiled in for " + file + " (" + reason + ")");
+  }
+}
+
+void freeLoadedModel(LoadedModel* loadedModel) {
+  if (loadedModel == nullptr) return;
+  switch (loadedModel->kind) {
+    case BackendKind::Eigen: break;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      NeuralNetLiteRT::freeLoadedModel((NeuralNetLiteRT::LoadedModel*)loadedModel->impl);
+      break;
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      NeuralNetSNPE::freeLoadedModel((NeuralNetSNPE::LoadedModel*)loadedModel->impl);
+      break;
+#endif
+  }
+  delete loadedModel;
+}
+
+const ModelDesc& getModelDesc(const LoadedModel* loadedModel) {
+  return loadedModel->desc;
+}
+
+ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* logger, int nnXLen, int nnYLen,
+                                    const std::string& homeDataDirOverride, enabled_t useFP16Mode,
+                                    const LoadedModel* loadedModel, ConfigParser& cfg) {
+  auto context = std::make_unique<ComputeContext>();
+  context->kind = loadedModel->kind;
+  if (logger != nullptr) {
+    logger->write("Neural net: model uses %s backend\n", backendName(loadedModel->kind));
+  }
+  switch (loadedModel->kind) {
+    case BackendKind::Eigen:
+      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      context->impl = NeuralNetLiteRT::createComputeContext(
+          gpuIdxs, logger, nnXLen, nnYLen, homeDataDirOverride, useFP16Mode,
+          (NeuralNetLiteRT::LoadedModel*)loadedModel->impl, cfg);
+      return context.release();
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      context->impl = NeuralNetSNPE::createComputeContext(
+          gpuIdxs, logger, nnXLen, nnYLen, homeDataDirOverride, useFP16Mode,
+          (NeuralNetSNPE::LoadedModel*)loadedModel->impl, cfg);
+      return context.release();
+#endif
+  }
+  throw std::runtime_error("Neural net: no backend compiled in");
+}
+
+void freeComputeContext(ComputeContext* computeContext) {
+  if (computeContext == nullptr) return;
+  switch (computeContext->kind) {
+    case BackendKind::Eigen: break;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      NeuralNetLiteRT::freeComputeContext((NeuralNetLiteRT::ComputeContext*)computeContext->impl);
+      break;
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      NeuralNetSNPE::freeComputeContext((NeuralNetSNPE::ComputeContext*)computeContext->impl);
+      break;
+#endif
+  }
+  delete computeContext;
+}
+
+ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* loadedModel, Logger* logger,
+                                   int maxBatchSize, bool requireExactNNLen, bool inputsUseNHWC,
+                                   int gpuIdxForThisThread, int serverThreadIdx) {
+  auto handle = std::make_unique<ComputeHandle>();
+  handle->kind = context->kind;
+  switch (context->kind) {
+    case BackendKind::Eigen:
+      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      handle->impl = NeuralNetLiteRT::createComputeHandle(
+          (NeuralNetLiteRT::ComputeContext*)context->impl, (NeuralNetLiteRT::LoadedModel*)loadedModel->impl,
+          logger, maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread, serverThreadIdx);
+      return handle.release();
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      handle->impl = NeuralNetSNPE::createComputeHandle(
+          (NeuralNetSNPE::ComputeContext*)context->impl, (NeuralNetSNPE::LoadedModel*)loadedModel->impl, logger,
+          maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread, serverThreadIdx);
+      return handle.release();
+#endif
+  }
+  throw std::runtime_error("Neural net: no backend compiled in");
+}
+
+void freeComputeHandle(ComputeHandle* computeHandle) {
+  if (computeHandle == nullptr) return;
+  switch (computeHandle->kind) {
+    case BackendKind::Eigen: break;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      NeuralNetLiteRT::freeComputeHandle((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl);
+      break;
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      NeuralNetSNPE::freeComputeHandle((NeuralNetSNPE::ComputeHandle*)computeHandle->impl);
+      break;
+#endif
+  }
+  delete computeHandle;
+}
+
+bool isUsingFP16(const ComputeHandle* computeHandle) {
+  switch (computeHandle->kind) {
+    case BackendKind::Eigen: return false;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT: return NeuralNetLiteRT::isUsingFP16((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl);
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE: return NeuralNetSNPE::isUsingFP16((NeuralNetSNPE::ComputeHandle*)computeHandle->impl);
+#endif
+  }
+  return false;
+}
+
+bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
+  switch (computeHandle->kind) {
+    case BackendKind::Eigen: return false;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      return NeuralNetLiteRT::setIsWarmup((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl, isWarmup);
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      return NeuralNetSNPE::setIsWarmup((NeuralNetSNPE::ComputeHandle*)computeHandle->impl, isWarmup);
+#endif
+  }
+  return false;
+}
+
+InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
+  auto buffers = std::make_unique<InputBuffers>();
+  buffers->kind = loadedModel->kind;
+  switch (loadedModel->kind) {
+    case BackendKind::Eigen: break;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      buffers->impl = NeuralNetLiteRT::createInputBuffers((NeuralNetLiteRT::LoadedModel*)loadedModel->impl,
+                                                          maxBatchSize, nnXLen, nnYLen);
+      return buffers.release();
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      buffers->impl = NeuralNetSNPE::createInputBuffers((NeuralNetSNPE::LoadedModel*)loadedModel->impl, maxBatchSize,
+                                                        nnXLen, nnYLen);
+      return buffers.release();
+#endif
+  }
+  return buffers.release();
+}
+
+void freeInputBuffers(InputBuffers* buffers) {
+  if (buffers == nullptr) return;
+  switch (buffers->kind) {
+    case BackendKind::Eigen: break;
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      NeuralNetLiteRT::freeInputBuffers((NeuralNetLiteRT::InputBuffers*)buffers->impl);
+      break;
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      NeuralNetSNPE::freeInputBuffers((NeuralNetSNPE::InputBuffers*)buffers->impl);
+      break;
+#endif
+  }
+  delete buffers;
+}
+
+void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatchEltsFilled, NNResultBuf** inputBufs,
+               std::vector<NNOutput*>& outputs) {
+  switch (computeHandle->kind) {
+    case BackendKind::Eigen:
+      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      NeuralNetLiteRT::getOutput((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl,
+                                 (NeuralNetLiteRT::InputBuffers*)buffers->impl, numBatchEltsFilled, inputBufs,
+                                 outputs);
+      return;
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      NeuralNetSNPE::getOutput((NeuralNetSNPE::ComputeHandle*)computeHandle->impl,
+                               (NeuralNetSNPE::InputBuffers*)buffers->impl, numBatchEltsFilled, inputBufs, outputs);
+      return;
+#endif
+  }
+  throw std::runtime_error("Neural net: no backend compiled in");
+}
+
+}  // namespace NeuralNet

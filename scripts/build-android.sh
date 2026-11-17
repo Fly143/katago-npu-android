@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# 交叉编译 katago 引擎为 Android arm64-v8a。
+#
+# 产物是 PIE 可执行文件（不是 .so），改名 libkatago.so 放进 APK 的
+# lib/<abi>/，由 App 以子进程方式拉起。理由见 docs/architecture.md。
+#
+# 用法：
+#   scripts/build-android.sh                      # HYBRID（Eigen + LiteRT + SNPE）
+#   BACKEND=EIGEN scripts/build-android.sh        # 纯 CPU，无外部依赖
+#   ABI=arm64-v8a BACKEND=HYBRID scripts/build-android.sh
+#
+# 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / LITERT_SDK_DIR / BUILD_DIR
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC_DIR="$REPO_ROOT/cpp"
+
+ABI="${ABI:-arm64-v8a}"
+BACKEND="${BACKEND:-HYBRID}"
+NDK="${NDK:-D:/DS/tools/android-ndk-r27c}"
+EIGEN3_INCLUDE_DIRS="${EIGEN3_INCLUDE_DIRS:-D:/DS/tools/eigen-3.4.0}"
+LITERT_SDK_DIR="${LITERT_SDK_DIR:-D:/DS/tools/litert/sdk220}"
+BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-android/$ABI}"
+
+# Android 33 (Android 13)。LiteRT 要求 minSdk 23，NDK r27c 支持到 API 35。
+ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-33}"
+
+CMAKE="${CMAKE:-cmake}"
+NINJA="${NINJA:-ninja}"
+
+command -v "$CMAKE" >/dev/null 2>&1 || {
+  echo "错误：找不到 cmake。安装：pip install cmake ninja" >&2
+  exit 1
+}
+[ -f "$NDK/build/cmake/android.toolchain.cmake" ] || {
+  echo "错误：NDK 不在 $NDK（需要 build/cmake/android.toolchain.cmake）" >&2
+  exit 1
+}
+
+CMAKE_ARGS=(
+  -G Ninja
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
+  -DANDROID_ABI="$ABI"
+  -DANDROID_PLATFORM="$ANDROID_PLATFORM"
+  -DCMAKE_BUILD_TYPE=Release
+  -DUSE_BACKEND="$BACKEND"
+  -DEIGEN3_INCLUDE_DIRS="$EIGEN3_INCLUDE_DIRS"
+)
+
+if [ "$BACKEND" = "HYBRID" ]; then
+  [ -d "$LITERT_SDK_DIR" ] || {
+    echo "错误：LiteRT SDK 不在 $LITERT_SDK_DIR" >&2
+    echo "先跑 scripts/fetch-litert-sdk.sh" >&2
+    exit 1
+  }
+  CMAKE_ARGS+=(-DLITERT_SDK_DIR="$LITERT_SDK_DIR")
+fi
+
+echo "==> 配置 $BACKEND / $ABI -> $BUILD_DIR"
+mkdir -p "$BUILD_DIR"
+cd "$BUILD_DIR"
+"$CMAKE" "${CMAKE_ARGS[@]}" "$SRC_DIR"
+
+echo "==> 编译"
+"$NINJA" -j "${JOBS:-4}"
+
+OUT="$BUILD_DIR/katago"
+if [ -f "$OUT" ]; then
+  echo "==> 完成：$OUT ($(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节)"
+  # 打包成 APK 里要的名字：libkatago.so
+  cp "$OUT" "$BUILD_DIR/libkatago.so"
+  echo "==> 已复制为 $BUILD_DIR/libkatago.so"
+else
+  echo "错误：编译结束但没找到 $OUT" >&2
+  exit 1
+fi

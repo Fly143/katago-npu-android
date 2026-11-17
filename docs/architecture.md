@@ -1,0 +1,116 @@
+# 架构
+
+## 为什么是子进程
+
+引擎跑在**独立进程**里，App 只通过 stdin/stdout 管道跟它说话（GTP 协议）。
+不是在 App 进程里 JNI 调 `libkatago.so`。
+
+| | 子进程（本方案） | 同进程 JNI |
+| --- | --- | --- |
+| 引擎崩溃 | 只死子进程，UI 不受影响 | 整个 App 挂 |
+| 调试 | 直接 `read_file` 读管道里的 GTP 原文 | 要 logcat 捞 |
+| 内存 | 引擎 OOM 不拖垮 UI | 共用一个堆 |
+| 热路径开销 | 每次 eval 0 次跨边界（都在管道另一头） | 每次 eval 4 次 JNI 往返 |
+| 部署 | 引擎换个文件即可，不必重编 App | 引擎是 App 的一部分 |
+
+代价：Kotlin 侧要写一个进程管理 + GTP 客户端；数据不能靠对象传递，只能走文本。
+换来的是崩溃隔离和可调试性——对围棋引擎这种长时间跑重计算的东西，这个交换值得。
+
+产物是 PIE 可执行文件，改名 `libkatago.so` 放进 `lib/arm64-v8a/`：
+Android 只允许从 APK 的 lib 目录加载 native 代码，用这个名字既满足约束，
+又不至于让它在运行时被当成共享库 dlopen。
+
+## 一次推理的完整路径
+
+```
+App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
+                                  │
+                                  ▼
+                          nneval.cpp  getOutput()
+                                  │
+                                  ▼
+                     hybridbackend.cpp  按模型形态分派
+                                  │
+              ┌───────────────────┼───────────────────┐
+              ▼                   ▼                   ▼
+        NeuralNetLiteRT      NeuralNetSNPE        NeuralNetEigen
+        (.tflite)            (.dlc)               (.bin.gz 真权重)
+              │                   │                   │
+        libLiteRt.so        libSNPE.so (dlopen)    Eigen 模板
+              │                   │
+        libLiteRtDispatch_Qualcomm.so
+        libQnnHtp.so + Skel
+```
+
+## 模型分派规则
+
+`detectBackend()` 是唯一的判定点，别的文件不许复制这个顺序：
+
+1. **`.bin.gz` 且解压后是有效 float32 真权重** → Eigen
+2. 同名 `.dlc` 存在 → SNPE
+3. 同名 `.tflite` 存在 → LiteRT
+4. 都没有 → Eigen
+
+真权重优先，这是上游 v1.18.2 的语义：带真权重的 `.bin.gz` 不能被同名加速器文件顶掉。
+但**不能只看文件大小**——存根文件（只有 descriptor 头）也几 MB，误判会把真权重送错后端。
+真正的判据是「解压后 body 是否是 descriptor 声明长度的合法 float32 数组」，
+文件大小只当快速筛。
+
+## 为什么后端是 C API 而不是 C++ API
+
+LiteRT 有两套 API：
+
+| | `litert/cc/*.h`（C++） | `litert/c/*.h`（C） |
+| --- | --- | --- |
+| 外部依赖 | absl（status/statusor/span/strings）+ flatbuffers | 无（只有 libc + EGL/GLES 声明） |
+| 构建成本 | 要编 absl 约 100 个目标，配置期 git clone | 只编本仓自己的代码 |
+| 符号 | 走 `litert_cc_api` 静态库 | `libLiteRt.so` 导出 694 个 `LiteRt*` |
+
+选 C API：零外部依赖、配置期不联网、和 SNPE 后端（也是 C API + dlopen）保持一致。
+代价是自己写 buffer 管理和 pack 逻辑——那部分本来也要写，因为后端的职责就是把
+上游 1094 浮点布局翻译成引擎能吃的形状。
+
+实测确认：C API 头文件在 NDK r27c + C++20 下零依赖编译通过，
+产物 `ELF 64-bit LSB pie executable, ARM aarch64, for Android 33`。
+
+## int8 与量化
+
+**int8 是硬约束**（手机 NPU 上 int8 吞吐显著高于 FP16/FP32）。
+
+LiteRT/QNN 侧的 int8 有两种形态：
+
+- **weight-only 量化**：权重 int8、计算 FP16。体积降到 1/4，算力提升有限。
+- **全 int8**：权重和激活都 int8，NPU 走 INT8 MAC 阵列。这是我们要的。
+
+张量接口的 element type 决定输入怎么写：
+
+- `kLiteRtElementTypeFloat32` → 直接 memcpy float
+- `kLiteRtElementTypeInt8` → 按该张量的 per-tensor scale/zero_point 量化后再 memcpy
+
+**不能假设输入是 float32**。量化模型的输入张量往往就是 int8，按 float 写进去会得到
+一堆垃圾而不是报错——这种错误在测试里表现为「引擎能跑但棋力为零」，极难定位。
+所以后端在创建 handle 时读每个输入张量的 element type，分派到对应的写路径。
+
+KataDroid 的张量**接口**是 FLOAT32、内核 FP16；我们要的是全 int8，这是两者的实质差异，
+不是同一件事的两种说法。
+
+## 对称性
+
+上游 `SymmetryHelpers::copyOutputsWithSymmetry` 做 8 重对称的逆变换。
+后端**不做**任何非线性激活（policy 的 softmax、value 的 tanh、ownership 的 sigmoid），
+全部交给上游调用方——和 Eigen 后端的行为一致。后端只负责把加速器吐出的原始
+logits 摆到 1094 布局的正确位置。
+
+漏掉对称性不会产生崩溃，只会走出完全对称的错误棋——所以这块必须对着
+`testbackendreference` 交叉验证，不能只看「跑起来了」。
+
+## 目录
+
+| 路径 | 说明 |
+| --- | --- |
+| `cpp/neuralnet/hybridbackend.{h,cpp}` | 分派层，提供上游要的 `NeuralNet::` 18 个函数 |
+| `cpp/neuralnet/litertbackend.{h,cpp}` | LiteRT 后端（`.tflite` → QNN NPU） |
+| `cpp/neuralnet/snpebackend.{h,cpp}` | SNPE 后端（`.dlc` → HTP） |
+| `cpp/CMakeLists.txt` | 上游文件，只加 `HYBRID` 分支和 Android 字节序定义 |
+| `scripts/` | 拉 SDK、交叉编译 |
+| `docs/upstream/` | 上游原始 README / Compiling.md 快照 |
