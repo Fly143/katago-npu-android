@@ -19,6 +19,46 @@
 #include "../neuralnet/snpebackend.h"
 #endif
 
+// ---------------------------------------------------------------------------
+// Opaque handles.
+//
+// nninterface.h forward-declares these four types at lines 21-28, which is
+// BEFORE it opens namespace NeuralNet at line 32. They are therefore global
+// types (::LoadedModel), and the NeuralNet:: functions declared further down
+// return pointers to them. Defining them inside namespace NeuralNet would
+// create four *different* types and the definitions would no longer match the
+// declarations -- which is exactly the "differ only in their return type"
+// error. They must be defined here, at global scope.
+//
+// nneval.cpp never dereferences them; it only passes pointers around. So each
+// backend's real state hides behind void* and the three backends can coexist
+// in one binary without renaming anything upstream.
+// ---------------------------------------------------------------------------
+
+struct LoadedModel {
+  // Points into the backend's own LoadedModel, which this object owns via impl
+  // and frees in freeLoadedModel. ModelDesc has a deleted copy assignment, so
+  // copying it out is not an option; borrowing it is.
+  const ModelDesc* desc = nullptr;
+  NeuralNet::BackendKind kind = NeuralNet::BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct ComputeContext {
+  NeuralNet::BackendKind kind = NeuralNet::BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct ComputeHandle {
+  NeuralNet::BackendKind kind = NeuralNet::BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
+struct InputBuffers {
+  NeuralNet::BackendKind kind = NeuralNet::BackendKind::Eigen;
+  void* impl = nullptr;
+};
+
 namespace NeuralNet {
 
 const char* backendName(BackendKind kind) {
@@ -30,37 +70,13 @@ const char* backendName(BackendKind kind) {
   return "unknown";
 }
 
-// ---------------------------------------------------------------------------
-// Opaque handles
-//
-// nneval.h forward-declares these four types and nneval.cpp only ever passes
-// them around as pointers, so the definitions live here and each backend keeps
-// its own state behind a void*. That is what lets three backends coexist in one
-// binary without renaming anything upstream.
-// ---------------------------------------------------------------------------
-
-struct LoadedModel {
-  ModelDesc desc;
-  BackendKind kind = BackendKind::Eigen;
-  void* impl = nullptr;
-};
-
-struct ComputeContext {
-  BackendKind kind = BackendKind::Eigen;
-  void* impl = nullptr;
-};
-
-struct ComputeHandle {
-  BackendKind kind = BackendKind::Eigen;
-  void* impl = nullptr;
-};
-
-struct InputBuffers {
-  BackendKind kind = BackendKind::Eigen;
-  void* impl = nullptr;
-};
-
 namespace {
+
+// Logger::write takes a std::string and appends the newline itself; there is no
+// printf-style overload.
+void logLine(Logger* logger, const std::string& s) {
+  if (logger != nullptr) logger->write(s);
+}
 
 // Reads the first line of a model file. .bin.gz is gzip, so this decompresses
 // just enough to get the descriptor header rather than the whole file.
@@ -231,7 +247,7 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
     case BackendKind::LiteRT: {
       model->impl = NeuralNetLiteRT::loadModelFile(file, expectedSha256);
       if (model->impl == nullptr) return nullptr;
-      model->desc = NeuralNetLiteRT::getModelDesc((NeuralNetLiteRT::LoadedModel*)model->impl);
+      model->desc = &NeuralNetLiteRT::getModelDesc((NeuralNetLiteRT::LoadedModel*)model->impl);
       return model.release();
     }
 #endif
@@ -239,7 +255,7 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
     case BackendKind::SNPE: {
       model->impl = NeuralNetSNPE::loadModelFile(file, expectedSha256);
       if (model->impl == nullptr) return nullptr;
-      model->desc = NeuralNetSNPE::getModelDesc((NeuralNetSNPE::LoadedModel*)model->impl);
+      model->desc = &NeuralNetSNPE::getModelDesc((NeuralNetSNPE::LoadedModel*)model->impl);
       return model.release();
     }
 #endif
@@ -267,7 +283,7 @@ void freeLoadedModel(LoadedModel* loadedModel) {
 }
 
 const ModelDesc& getModelDesc(const LoadedModel* loadedModel) {
-  return loadedModel->desc;
+  return *loadedModel->desc;
 }
 
 ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* logger, int nnXLen, int nnYLen,
@@ -275,9 +291,7 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
                                     const LoadedModel* loadedModel, ConfigParser& cfg) {
   auto context = std::make_unique<ComputeContext>();
   context->kind = loadedModel->kind;
-  if (logger != nullptr) {
-    logger->write("Neural net: model uses %s backend\n", backendName(loadedModel->kind));
-  }
+  logLine(logger, std::string("Neural net: model uses ") + backendName(loadedModel->kind) + " backend");
   switch (loadedModel->kind) {
     case BackendKind::Eigen:
       throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");

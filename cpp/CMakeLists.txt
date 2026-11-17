@@ -552,11 +552,10 @@ else()
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
-# HYBRID raises to 20: the LiteRT C++ SDK requires it. Applied in the HYBRID
-# branch below so non-hybrid builds stay on 17.
-if(USE_BACKEND STREQUAL "HYBRID")
-  set(CMAKE_CXX_STANDARD 20)
-endif()
+# HYBRID stays on 17. Only LiteRT's C++ API (litert/cc/*.h) needs C++20; this
+# backend uses the C API (litert/c/*.h), which is plain C headers. Raising the
+# standard breaks upstream cpp/core/fileutils.cpp, where std::filesystem::u8string()
+# returns std::u8string (char8_t) under C++20 instead of std::string.
 
 if(NOT CMAKE_CONFIGURATION_TYPES)
   # Default to RelWithDebInfo if no build type specified
@@ -860,6 +859,7 @@ elseif(USE_BACKEND STREQUAL "HYBRID")
   message(STATUS "-DUSE_BACKEND=HYBRID, using Eigen + LiteRT + SNPE hybrid backend.")
   set(NEURALNET_BACKEND_SOURCES
     neuralnet/hybridbackend.cpp
+    neuralnet/hybridbackend_tests.cpp
     neuralnet/litertbackend.cpp
     neuralnet/snpebackend.cpp
     neuralnet/eigenbackend.cpp
@@ -1662,9 +1662,27 @@ elseif(USE_BACKEND STREQUAL "ROCM")
   endif()
 elseif(USE_BACKEND STREQUAL "EIGEN" OR USE_BACKEND STREQUAL "HYBRID")
   if(USE_BACKEND STREQUAL "HYBRID")
-    # LiteRT C++ SDK headers require C++20; upstream is C++17. The 17 code is
-    # a subset, so raising the standard is source-compatible.
-    target_compile_definitions(katago PRIVATE USE_LITERT_BACKEND)
+    # LiteRT C API. Headers and libLiteRt.so come from the SDK tree that
+    # scripts/fetch-litert-sdk.sh lays out; both it and the dispatch library are
+    # Apache-2.0, so they can ship inside the APK.
+    set(LITERT_SDK_DIR "" CACHE PATH "LiteRT C API SDK root (see scripts/fetch-litert-sdk.sh)")
+    if(NOT LITERT_SDK_DIR AND DEFINED ENV{LITERT_SDK_DIR})
+      set(LITERT_SDK_DIR "$ENV{LITERT_SDK_DIR}")
+    endif()
+    if(NOT EXISTS "${LITERT_SDK_DIR}/litert/c/litert_model.h")
+      message(FATAL_ERROR
+        "USE_BACKEND=HYBRID needs the LiteRT C API SDK. Run scripts/fetch-litert-sdk.sh, "
+        "then pass -DLITERT_SDK_DIR=<path> (it must contain litert/c/*.h and libLiteRt.so).")
+    endif()
+    message(STATUS "Using LiteRT C API SDK at ${LITERT_SDK_DIR}")
+    target_compile_definitions(katago PRIVATE USE_LITERT_BACKEND USE_SNPE_BACKEND)
+    # Plain signature, matching the rest of this file: upstream calls
+    # target_link_libraries without a keyword, and CMake refuses to mix the two
+    # forms on one target.
+    include_directories("${LITERT_SDK_DIR}")
+    # Linked by absolute path on purpose: the SDK is an unpacked release tree,
+    # not an installed library, so there is no -lLiteRt to find.
+    target_link_libraries(katago "${LITERT_SDK_DIR}/libLiteRt.so")
   endif()
   target_compile_definitions(katago PRIVATE USE_EIGEN_BACKEND)
   # Allow EIGEN3_INCLUDE_DIRS as a manual override (for users who downloaded

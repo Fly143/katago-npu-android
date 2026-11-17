@@ -54,7 +54,13 @@ namespace {
 
 }  // namespace
 
-void globalInitialize() { notImplemented("globalInitialize"); }
+void globalInitialize() {
+  // Nothing process-wide to set up: the SNPE container is opened per context.
+  // Deliberately not a notImplemented() stub -- hybrid calls this
+  // unconditionally at startup, so throwing here would stop every model from
+  // loading, including ones that have nothing to do with SNPE.
+}
+
 void globalCleanup() {}
 
 void printDevices() {

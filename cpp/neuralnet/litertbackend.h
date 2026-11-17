@@ -9,25 +9,43 @@
 #include <string>
 #include <vector>
 
-#include "litert/cc/litert_compiled_model.h"
-#include "litert/cc/litert_environment.h"
-#include "litert/cc/litert_tensor_buffer.h"
+// LiteRT C API (litert/c/*.h).
+//
+// Deliberately NOT the C++ API (litert/cc/*.h): those wrappers pull in absl
+// (status, statusor, span, strings) and flatbuffers, which would add roughly a
+// hundred build targets and a configure-time git clone to every build. The C
+// headers are self-contained (libc plus EGL/GLES type declarations), so this
+// backend has zero external dependencies and links straight against
+// libLiteRt.so, which exports 694 LiteRt* symbols.
+//
+// libLiteRt.so is Apache-2.0 and ships inside the APK. The Qualcomm dispatch
+// library is dlopen'd by libLiteRt at runtime from the directory named by
+// kLiteRtEnvOptionTagDispatchLibraryDir; it is SoC specific
+// (v69/v73/v75/v79/v81) and is chosen at deploy time via LITERT_DISPATCH_LIB_DIR.
+#include "litert/c/litert_any.h"
+#include "litert/c/litert_common.h"
+#include "litert/c/litert_compiled_model.h"
+#include "litert/c/litert_environment.h"
+#include "litert/c/litert_environment_options.h"
+#include "litert/c/litert_layout.h"
+#include "litert/c/litert_model.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_options.h"
+#include "litert/c/litert_tensor_buffer.h"
+#include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 
 namespace NeuralNetLiteRT {
 
-// Tensor names produced by the KataGo ONNX/PyTorch exporters. The hybrid layer
-// looks these up by name through the model signature, so a graph that renames
-// them fails at load time with a clear error rather than producing garbage.
-constexpr const char* kSignature = "serving_default";
-constexpr const char* kSpatialInput = "InputSpatial";
-constexpr const char* kGlobalInput = "InputGlobal";
+// Every exported KataGo graph emits a single default signature.
+constexpr const char* kDefaultSignatureName = "serving_default";
 
-// Normalized output layout shared with the other backends (1094 floats):
-//   [0   ..361]  policy logits
-//   [362 ..723]  policy logits with policyOptimism applied
-//   [724..726]   white win / loss / no-result
-//   [727..732]   score mean, score mean sq, lead, varTimeLeft, stWinloss, stScore
-//   [733..1093]  ownership before tanh
+// Normalized output layout in floats, shared by all backends:
+//   [0, 362)     policy (361 board points + pass)
+//   [362, 724)   optimistic policy (same shape)
+//   [724, 727)   value (3)
+//   [727, 733)   scoreValue (6)
+//   [733, 1094)  ownership (361)
 constexpr int kRawOutputs = 1094;
 constexpr int kPolicyOffset = 0;
 constexpr int kOptimisticPolicyOffset = 362;
@@ -37,81 +55,111 @@ constexpr int kOwnershipOffset = 733;
 
 struct LoadedModel {
   ModelDesc desc;
-  std::string graphPath;       // .tflite
-  std::string descriptorPath;  // stub .bin.gz
-  // Graph tensor names, resolved at load time. Empty until loadModelFile runs.
-  std::string spatialName;
-  std::string globalName;
-  std::vector<std::string> outputNames;  // index order matches outputOrder
-  std::vector<int> outputSizes;          // element count per output tensor
-  // Export convention. Probed from the tensor names, not from modelVersion:
-  // the descriptors we target (10008, 40017) carry non-upstream version fields.
+  std::string graphPath;       // sibling .tflite
+  std::string descriptorPath;  // the .bin.gz stub that was passed in
+
+  int numValueChannels = 3;
+  int numScoreValueChannels = 6;
+  int numPolicyChannels = 1;
+
+  // Export convention, probed from the actual tensor names rather than from
+  // modelVersion: the descriptors we target (10008, 40017) carry version
+  // fields upstream rejects, so the version number cannot select the layout.
   bool pytorchLayout = false;
-  int numValueChannels = 0;
-  int numScoreValueChannels = 0;
-  int numPolicyChannels = 0;
+  std::vector<std::string> inputNames;
+  std::vector<std::string> outputNames;
 };
 
 struct ComputeContext {
-  // Declaration order matters: the environment must outlive every compiled
-  // model, and every compiled model must outlive the handles that use it.
-  std::unique_ptr<litert::Environment> env;
-  std::vector<std::unique_ptr<litert::CompiledModel>> compiled;
-  std::string acceleratorName;  // for logging / printDevices
+  LiteRtEnvironment env = nullptr;
+  LiteRtModel model = nullptr;
+  LiteRtOptions options = nullptr;
+  LiteRtCompiledModel compiled = nullptr;
+  std::string acceleratorName;  // resolved at create time, for the log
+  int signatureIndex = 0;
+
+  // Board size is not in ModelDesc: the engine passes it in per context, so the
+  // context owns it and handles read it back from there.
+  int nnXLen = 0;
+  int nnYLen = 0;
+
+  // Resolved from the graph's real tensor names at create time. createComputeContext
+  // receives a const LoadedModel, so these cannot be stored back on it.
+  std::vector<std::string> inputNames;
+  std::vector<std::string> outputNames;
+  bool pytorchLayout = false;
+};
+
+// One tensor buffer plus, when the buffer is host-addressable, where its bytes
+// live. For buffers the accelerator owns (AHWB / FastRPC), `host` is a mapping
+// kept locked for the handle's lifetime so getOutput can memcpy in and out.
+struct BufferSlot {
+  LiteRtTensorBuffer buffer = nullptr;
+  void* host = nullptr;
+  size_t size = 0;
+  bool locked = false;
+  // Element type of the tensor this slot serves. int8 tensors need the input
+  // quantized on the way in and the output dequantized on the way out.
+  LiteRtElementType elementType = kLiteRtElementTypeNone;
+  float scale = 1.0f;
+  int64_t zeroPoint = 0;
+  bool perTensorQuantized = false;
 };
 
 struct ComputeHandle {
   ComputeContext* context = nullptr;
-  size_t modelIdx = 0;
-  std::vector<litert::TensorBuffer> inputs;   // [spatial, global]
-  std::vector<litert::TensorBuffer> outputs;  // in outputOrder
-  // Shape this handle was created for. Graphs are fixed-shape, so these never
-  // change after createComputeHandle.
+
   int nnXLen = 0;
   int nnYLen = 0;
   int numSpatialFeatures = 0;
   int numGlobalFeatures = 0;
   bool useNHWC = true;
-  std::vector<std::string> outputNames;  // copy of LoadedModel::outputNames, for pack
-  // Graph layout, resolved at load time from the output tensor names.
-  // true = PyTorch export (args_0 / output_*), false = ONNX export (InputSpatial / Output*).
+
   bool pytorchLayout = false;
   int numPolicyChannels = 1;
-  // Per-output scratch, sized once. Outputs are read into these, then
-  // postprocessed into NNOutput without allocating.
-  std::vector<std::vector<float>> outputScratch;
-  std::vector<float> spatialScratch;
-  std::vector<float> globalScratch;
-  std::vector<float> ownerScratch;
+  std::vector<std::string> outputNames;
+
+  std::vector<BufferSlot> inputs;
+  std::vector<BufferSlot> outputs;
+
+  // Host-side scratch, sized once at handle creation.
   std::vector<float> raw;     // kRawOutputs
-  std::vector<float> policy;  // nnXLen*nnYLen
-  bool failed = false;
+  std::vector<float> policy;  // nnXLen * nnYLen
+  // One float vector per graph output, in graph order, after dtype conversion.
+  // Keeping the graph's own tensor boundaries is what lets packRaw tell the
+  // policy tensor from the value tensor.
+  std::vector<std::vector<float>> outputTensors;
 };
 
 struct InputBuffers {};
 
-// Implemented in litertbackend.cpp. Called by hybridbackend.cpp.
 void globalInitialize();
 void globalCleanup();
 void printDevices();
 std::string getRuntimeBackendDetail(ConfigParser& cfg);
 NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg);
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread);
+
 LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256);
 void freeLoadedModel(LoadedModel* loadedModel);
 const ModelDesc& getModelDesc(const LoadedModel* loadedModel);
+
 ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* logger, int nnXLen, int nnYLen,
                                     const std::string& homeDataDirOverride, enabled_t useFP16Mode,
                                     const LoadedModel* loadedModel, ConfigParser& cfg);
 void freeComputeContext(ComputeContext* computeContext);
+
 ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* loadedModel, Logger* logger,
                                    int maxBatchSize, bool requireExactNNLen, bool inputsUseNHWC,
                                    int gpuIdxForThisThread, int serverThreadIdx);
 void freeComputeHandle(ComputeHandle* computeHandle);
+
 bool isUsingFP16(const ComputeHandle* computeHandle);
 bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup);
+
 InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen);
 void freeInputBuffers(InputBuffers* buffers);
+
 void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatchEltsFilled,
                NNResultBuf** inputBufs, std::vector<NNOutput*>& outputs);
 

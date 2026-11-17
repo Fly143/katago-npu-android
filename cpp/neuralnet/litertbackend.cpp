@@ -2,225 +2,376 @@
 
 #ifdef USE_LITERT_BACKEND
 
-#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
-#include <sstream>
+#include <fstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #include "../core/logger.h"
+#include "../neuralnet/desc.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nneval.h"
-
-// LiteRT headers that are only needed by the implementation.
-#include "litert/cc/litert_model_types.h"
-#include "litert/cc/litert_ranked_tensor_type.h"
 
 namespace NeuralNetLiteRT {
 
 namespace {
 
-// The symmetric group KataGo evaluates: identity + 7 transforms. Bit layout
-// matches NNResultBuf::symmetry: bit0 = flipY, bit1 = flipX, bit2 = transpose.
-// copyInputsWithSymmetry / copyOutputsWithSymmetry implement the actual
-// permutation, so this backend only has to pass the same value through.
-constexpr int kNumSymmetries = 8;
+// Logger::write takes a std::string and appends the newline itself; there is no
+// printf-style overload, so every message is formatted first.
+void logLine(Logger* logger, const std::string& s) {
+  if (logger != nullptr) logger->write(s);
+}
 
-// Assembles the per-tensor read results into the 1094-float normalized layout
-// every backend shares. Two export conventions exist and both appear in the
-// wild:
-//   ONNX   (v8-era):  InputSpatial / InputGlobal, outputs named Output*
-//   PyTorch (v17-era): args_0 / args_1, outputs named output_0..output_4
-// The discriminator is the actual output tensor names, not the version number,
-// because the descriptors we target carry non-upstream version fields.
+std::string envOrEmpty(const char* name) {
+  const char* v = getenv(name);
+  return v != nullptr ? std::string(v) : std::string();
+}
+
+bool fileExists(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  return (bool)f;
+}
+
+std::string dirOf(const std::string& p) {
+  const size_t pos = p.find_last_of("/\\");
+  return pos == std::string::npos ? std::string(".") : p.substr(0, pos);
+}
+
+// "kata1.bin.gz" -> "kata1.tflite"
+std::string siblingTflite(const std::string& modelPath) {
+  std::string base = modelPath;
+  if (base.size() > 7 && base.compare(base.size() - 7, 7, ".bin.gz") == 0) base.resize(base.size() - 7);
+  else if (base.size() > 3 && base.compare(base.size() - 3, 3, ".gz") == 0) base.resize(base.size() - 3);
+  return base + ".tflite";
+}
+
+size_t elementSize(LiteRtElementType t) {
+  switch (t) {
+    case kLiteRtElementTypeFloat32:
+    case kLiteRtElementTypeInt32:
+    case kLiteRtElementTypeUInt32:
+      return 4;
+    case kLiteRtElementTypeFloat16:
+    case kLiteRtElementTypeInt16:
+    case kLiteRtElementTypeUInt16:
+    case kLiteRtElementTypeBFloat16:
+      return 2;
+    case kLiteRtElementTypeInt8:
+    case kLiteRtElementTypeUInt8:
+      return 1;
+    case kLiteRtElementTypeInt64:
+    case kLiteRtElementTypeUInt64:
+    case kLiteRtElementTypeFloat64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+const char* elementTypeName(LiteRtElementType t) {
+  switch (t) {
+    case kLiteRtElementTypeFloat32: return "float32";
+    case kLiteRtElementTypeFloat16: return "float16";
+    case kLiteRtElementTypeInt8: return "int8";
+    case kLiteRtElementTypeUInt8: return "uint8";
+    case kLiteRtElementTypeInt32: return "int32";
+    case kLiteRtElementTypeInt64: return "int64";
+    default: return "other";
+  }
+}
+
+const char* bufferTypeName(LiteRtTensorBufferType t) {
+  switch (t) {
+    case kLiteRtTensorBufferTypeHostMemory: return "host";
+    case kLiteRtTensorBufferTypeAhwb: return "ahwb";
+    case kLiteRtTensorBufferTypeIon: return "ion";
+    case kLiteRtTensorBufferTypeDmaBuf: return "dmabuf";
+    case kLiteRtTensorBufferTypeFastRpc: return "fastrpc";
+    case kLiteRtTensorBufferTypeOpenClBuffer: return "opencl";
+    case kLiteRtTensorBufferTypeGlBuffer: return "gl";
+    default: return "other";
+  }
+}
+
+// Every LiteRt call returns a status; a non-OK status is never recoverable here
+// (no partial state to roll back), so turn it into an exception with the
+// human-readable string the library provides.
+[[noreturn]] void fail(const std::string& what, LiteRtStatus st) {
+  std::string msg = "LiteRT: " + what;
+  const char* s = (st == kLiteRtStatusOk) ? nullptr : LiteRtGetStatusString(st);
+  if (s != nullptr) msg += ": ";
+  if (s != nullptr) msg += s;
+  throw std::runtime_error(msg);
+}
+
+void require(LiteRtStatus st, const std::string& what) {
+  if (st != kLiteRtStatusOk) fail(what, st);
+}
+
+float quantize(float x, float scale, int64_t zeroPoint) {
+  if (scale <= 0.0f) return x;  // unquantized tensor
+  const long double q = (long double)x / (long double)scale + (long double)zeroPoint;
+  if (q > 127.0L) return 127.0f;
+  if (q < -128.0L) return -128.0f;
+  return (float)q;
+}
+
+// Writes n floats into a slot, converting to the tensor's element type when the
+// graph is quantized. Writing floats into an int8 tensor would not error -- it
+// would silently produce garbage and an engine that plays like it has no idea
+// what it is doing, so the conversion is mandatory, not an optimisation.
+void writeFloats(BufferSlot& slot, const float* src, size_t n) {
+  if (slot.host == nullptr) throw std::runtime_error("LiteRT: cannot write to a non-host-addressable buffer");
+  if (slot.elementType == kLiteRtElementTypeFloat32) {
+    if (n > slot.size / sizeof(float)) throw std::runtime_error("LiteRT: input buffer too small");
+    memcpy(slot.host, src, n * sizeof(float));
+    return;
+  }
+  if (slot.elementType == kLiteRtElementTypeInt8 || slot.elementType == kLiteRtElementTypeUInt8) {
+    if (n > slot.size) throw std::runtime_error("LiteRT: input buffer too small");
+    int8_t* d = (int8_t*)slot.host;
+    for (size_t i = 0; i < n; i++) {
+      const float q = quantize(src[i], slot.scale, slot.zeroPoint);
+      d[i] = (int8_t)(q < 0.0f ? q - 0.5f : q + 0.5f);
+    }
+    return;
+  }
+  throw std::runtime_error(std::string("LiteRT: unsupported input element type ") +
+                           elementTypeName(slot.elementType));
+}
+
+void readFloats(const BufferSlot& slot, float* dst, size_t n) {
+  if (slot.host == nullptr) throw std::runtime_error("LiteRT: cannot read from a non-host-addressable buffer");
+  if (slot.elementType == kLiteRtElementTypeFloat32) {
+    memcpy(dst, slot.host, n * sizeof(float));
+    return;
+  }
+  if (slot.elementType == kLiteRtElementTypeInt8 || slot.elementType == kLiteRtElementTypeUInt8) {
+    const int8_t* s = (const int8_t*)slot.host;
+    for (size_t i = 0; i < n; i++) {
+      if (!slot.perTensorQuantized) {
+        dst[i] = (float)s[i];
+      } else {
+        dst[i] = ((float)s[i] - (float)slot.zeroPoint) * slot.scale;
+      }
+    }
+    return;
+  }
+  throw std::runtime_error(std::string("LiteRT: unsupported output element type ") +
+                           elementTypeName(slot.elementType));
+}
+
+// Creates one buffer for the tensor at (signature, index) and leaves a host
+// mapping in slot.host.
+//
+// The buffer type is negotiated, not assumed: the Qualcomm dispatch only
+// accepts the types it advertises (typically AHWB or FastRPC, not host memory),
+// and asking for the wrong one fails at run time rather than here. We take the
+// first type the compiled model says it supports, preferring host memory
+// because that is the only one that needs no further mapping.
+void createSlot(ComputeContext* ctx, int index, bool isInput, LiteRtTensor tensor, BufferSlot& slot) {
+  LiteRtRankedTensorType rtt;
+  rtt.element_type = kLiteRtElementTypeNone;
+  require(LiteRtGetRankedTensorType(tensor, &rtt), "LiteRtGetRankedTensorType");
+  slot.elementType = rtt.element_type;
+
+  LiteRtQuantizationPerTensor q;
+  q.scale = 1.0f;
+  q.zero_point = 0;
+  if (LiteRtGetPerTensorQuantization(tensor, &q) == kLiteRtStatusOk) {
+    slot.scale = q.scale;
+    slot.zeroPoint = q.zero_point;
+    slot.perTensorQuantized = (q.scale != 1.0f || q.zero_point != 0);
+  }
+
+  LiteRtTensorBufferRequirements reqs = nullptr;
+  if (isInput) {
+    require(LiteRtGetCompiledModelInputBufferRequirements(ctx->compiled, ctx->signatureIndex, index, &reqs),
+            "LiteRtGetCompiledModelInputBufferRequirements");
+  } else {
+    require(LiteRtGetCompiledModelOutputBufferRequirements(ctx->compiled, ctx->signatureIndex, index, &reqs),
+            "LiteRtGetCompiledModelOutputBufferRequirements");
+  }
+
+  int numTypes = 0;
+  require(LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(reqs, &numTypes),
+          "LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes");
+
+  // Host memory first: no mapping needed, and it is what the CPU path wants.
+  static const LiteRtTensorBufferType kPreference[] = {
+    kLiteRtTensorBufferTypeHostMemory,
+    kLiteRtTensorBufferTypeAhwb,
+    kLiteRtTensorBufferTypeDmaBuf,
+    kLiteRtTensorBufferTypeFastRpc,
+    kLiteRtTensorBufferTypeIon,
+  };
+
+  LiteRtTensorBufferType chosen = kLiteRtTensorBufferTypeUnknown;
+  for (size_t p = 0; p < sizeof(kPreference) / sizeof(kPreference[0]) && chosen == kLiteRtTensorBufferTypeUnknown;
+       p++) {
+    for (int i = 0; i < numTypes; i++) {
+      LiteRtTensorBufferType t = kLiteRtTensorBufferTypeUnknown;
+      if (LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(reqs, i, &t) == kLiteRtStatusOk && t == kPreference[p]) {
+        chosen = t;
+        break;
+      }
+    }
+  }
+  if (chosen == kLiteRtTensorBufferTypeUnknown) {
+    throw std::runtime_error("LiteRT: no usable buffer type among the ones the compiled model advertises");
+  }
+
+  size_t reqSize = 0;
+  require(LiteRtGetTensorBufferRequirementsBufferSize(reqs, &reqSize), "LiteRtGetTensorBufferRequirementsBufferSize");
+  size_t tensorSize = 0;
+  LiteRtGetNumLayoutElements(&rtt.layout, &tensorSize);
+  size_t esize = elementSize(rtt.element_type);
+  if (esize == 0) throw std::runtime_error("LiteRT: tensor has an unsupported element type");
+  size_t bytes = tensorSize * esize;
+  if (reqSize > bytes) bytes = reqSize;
+
+  require(LiteRtCreateManagedTensorBuffer(ctx->env, chosen, &rtt, bytes, &slot.buffer),
+          "LiteRtCreateManagedTensorBuffer");
+  slot.size = bytes;
+
+  // One lock for the handle's lifetime. Locking per evaluation would re-map on
+  // every move; the accelerator path is dominated by the run itself, so the
+  // saving is small, but the per-eval lock/unlock pair is not free either.
+  void* addr = nullptr;
+  require(LiteRtLockTensorBuffer(slot.buffer, &addr, kLiteRtTensorBufferLockModeReadWrite),
+          "LiteRtLockTensorBuffer");
+  slot.host = addr;
+  slot.locked = (addr != nullptr);
+}
+
+void destroySlots(std::vector<BufferSlot>& slots) {
+  for (size_t i = 0; i < slots.size(); i++) {
+    if (slots[i].buffer != nullptr) {
+      if (slots[i].locked) LiteRtUnlockTensorBuffer(slots[i].buffer);
+      LiteRtDestroyTensorBuffer(slots[i].buffer);
+      slots[i].buffer = nullptr;
+      slots[i].host = nullptr;
+    }
+  }
+}
+
+// Assembles the per-tensor read results into the 1094-float layout every
+// backend shares. Two export conventions exist:
+//   ONNX    : inputs InputSpatial/InputGlobal, outputs named Output*
+//   PyTorch : inputs args_0/args_1,            outputs named output_0..output_4
+// The discriminator is the actual tensor names, not modelVersion: the
+// descriptors we target (10008, 40017) carry version fields upstream rejects.
 void packRaw(ComputeHandle* h) {
   std::fill(h->raw.begin(), h->raw.end(), 0.0f);
   const int area = h->nnXLen * h->nnYLen;
-  if (h->outputScratch.empty()) return;
+  if (h->outputTensors.empty()) return;
+
+  const std::vector<float>& pol = h->outputTensors[0];
+  const size_t polCount = pol.size();
+
+  auto copyInto = [&](int offset, size_t tensorIdx, size_t maxCount) {
+    if (tensorIdx >= h->outputTensors.size()) return;
+    const std::vector<float>& src = h->outputTensors[tensorIdx];
+    const size_t n = src.size() < maxCount ? src.size() : maxCount;
+    std::copy(src.begin(), src.begin() + n, h->raw.begin() + offset);
+  };
 
   if (!h->pytorchLayout) {
     // ONNX order: policy, pass, value, scoreValue, ownership
-    const float* pol = h->outputScratch[0].data();
-    const int P = h->numPolicyChannels;
+    const int P = h->numPolicyChannels > 0 ? h->numPolicyChannels : 1;
     if (P <= 1) {
-      // Single channel: no separate optimistic policy head.
-      std::copy(pol, pol + area, h->raw.begin() + kPolicyOffset);
-      std::copy(pol, pol + area, h->raw.begin() + kOptimisticPolicyOffset);
+      const size_t n = polCount < (size_t)area ? polCount : (size_t)area;
+      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + kPolicyOffset);
+      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + kOptimisticPolicyOffset);
     } else {
-      // Interleaved [policy, optimistic] pairs (P == 2 or 4; extra channels unused).
-      for (int i = 0; i < area; i++) {
+      // Interleaved [policy, optimistic] pairs; extra channels are auxiliary heads.
+      for (int i = 0; i < area && (size_t)(i * P + 1) < polCount; i++) {
         h->raw[kPolicyOffset + i] = pol[(size_t)i * P + 0];
         h->raw[kOptimisticPolicyOffset + i] = pol[(size_t)i * P + 1];
       }
     }
-    const float pass = h->outputScratch.size() > 1 ? h->outputScratch[1][0] : 0.0f;
+    const float pass =
+      (h->outputTensors.size() > 1 && !h->outputTensors[1].empty()) ? h->outputTensors[1][0] : 0.0f;
     h->raw[kPolicyOffset + area] = pass;
     h->raw[kOptimisticPolicyOffset + area] = pass;
-    if (h->outputScratch.size() > 2) {
-      const size_t n = std::min(h->outputScratch[2].size(), (size_t)3);
-      std::copy(h->outputScratch[2].begin(), h->outputScratch[2].begin() + n, h->raw.begin() + kValueOffset);
-    }
-    if (h->outputScratch.size() > 3) {
-      const size_t n = std::min(h->outputScratch[3].size(), (size_t)6);
-      std::copy(h->outputScratch[3].begin(), h->outputScratch[3].begin() + n, h->raw.begin() + kScoreOffset);
-    }
-    if (h->outputScratch.size() > 4) {
-      const size_t n = std::min(h->outputScratch[4].size(), (size_t)(area));
-      std::copy(h->outputScratch[4].begin(), h->outputScratch[4].begin() + n, h->raw.begin() + kOwnershipOffset);
-    }
+    copyInto(kValueOffset, 2, 3);
+    copyInto(kScoreOffset, 3, 6);
+    copyInto(kOwnershipOffset, 4, (size_t)area);
     return;
   }
 
-  // PyTorch: output_0 = policy [1, C, 362] with C = 6 or 8, output_1 = value [1,3],
-  // output_2 = misc [1,10], output_3 = more-misc [1,8], output_4 = ownership [1,1,H,W].
-  // Training policy channels 0 and 5 are the search policies; the rest are unused
-  // auxiliary heads. Same selection the official PyTorch exporter documents.
-  if (!h->outputScratch[0].empty()) {
-    const float* p0 = h->outputScratch[0].data();
-    const int channels = h->numPolicyChannels >= 8 ? 8 : 6;
-    for (int i = 0; i < area + 1; i++) {
-      h->raw[kPolicyOffset + i] = p0[(size_t)0 * (area + 1) + i];
-      if (channels > 5) h->raw[kOptimisticPolicyOffset + i] = p0[(size_t)5 * (area + 1) + i];
-      else h->raw[kOptimisticPolicyOffset + i] = h->raw[kPolicyOffset + i];
+  // PyTorch: output_0 = policy [1, C, 362] (C = 6 or 8), output_1 = value [1,3],
+  // output_2 = misc [1,10], output_3 = more-misc [1,8], output_4 = ownership.
+  // Channels 0 and 5 are the search policies; the rest are auxiliary heads.
+  const int channels = h->numPolicyChannels >= 8 ? 8 : 6;
+  const size_t plane = (size_t)area + 1;
+  for (int i = 0; i <= area && (size_t)i < polCount; i++) {
+    h->raw[kPolicyOffset + i] = pol[i];
+    if (channels > 5 && (size_t)(5 * plane) + (size_t)i < polCount) {
+      h->raw[kOptimisticPolicyOffset + i] = pol[(size_t)5 * plane + (size_t)i];
+    } else {
+      h->raw[kOptimisticPolicyOffset + i] = pol[i];
     }
   }
-  if (h->outputScratch.size() > 1) {
-    const size_t n = std::min(h->outputScratch[1].size(), (size_t)3);
-    std::copy(h->outputScratch[1].begin(), h->outputScratch[1].begin() + n, h->raw.begin() + kValueOffset);
-  }
-  if (h->outputScratch.size() > 2) {
-    const size_t n = std::min(h->outputScratch[2].size(), (size_t)4);
-    std::copy(h->outputScratch[2].begin(), h->outputScratch[2].begin() + n, h->raw.begin() + kScoreOffset);
-  }
-  if (h->outputScratch.size() > 3) {
-    const size_t n = std::min(h->outputScratch[3].size(), (size_t)2);
-    std::copy(h->outputScratch[3].begin(), h->outputScratch[3].begin() + n,
-              h->raw.begin() + kScoreOffset + 4);
-  }
-  if (h->outputScratch.size() > 4) {
-    const size_t n = std::min(h->outputScratch[4].size(), (size_t)area);
-    std::copy(h->outputScratch[4].begin(), h->outputScratch[4].begin() + n, h->raw.begin() + kOwnershipOffset);
-  }
-}
-
-std::string joinNames(const std::vector<std::string>& names) {
-  std::ostringstream os;
-  for (size_t i = 0; i < names.size(); i++) {
-    if (i) os << ", ";
-    os << names[i];
-  }
-  return os.str();
-}
-
-// Reads every tensor name the compiled model exposes for its default
-// signature. Used once at load time to resolve the graph's actual names, so a
-// graph exported with renamed tensors still works.
-bool collectTensorNames(litert::CompiledModel& model, std::vector<std::string>& inputs,
-                        std::vector<std::string>& outputs) {
-  // LiteRT does not expose a "list all tensors" call on CompiledModel, so the
-  // caller passes the names it expects and we probe each one with
-  // GetInputTensorType / GetOutputTensorType. Probing is the portable path:
-  // it works whether or not the graph carries a signature.
-  (void)model;
-  (void)inputs;
-  (void)outputs;
-  return false;
+  copyInto(kValueOffset, 1, 3);
+  copyInto(kScoreOffset, 2, 4);
+  copyInto(kOwnershipOffset, 4, (size_t)area);
 }
 
 }  // namespace
 
 void globalInitialize() {
-  // Nothing process-wide: each ComputeContext owns its own Environment.
+  // Nothing process-wide: the environment is per-context, so a second context
+  // can use different dispatch libraries without ordering constraints.
 }
 
 void globalCleanup() {}
 
 void printDevices() {
-  // LiteRT has no device enumeration API equivalent to the GPU backends.
-  // The accelerator actually in use is reported per model instead, from
-  // AcceleratorDelegationMetrics, which is stronger evidence than a device
-  // list anyway.
+  // Deliberately silent. Enumerating accelerators requires an environment,
+  // which requires the dispatch library, which may not be present; that is
+  // discovered in createComputeContext and reported there.
 }
 
-std::string getRuntimeBackendDetail(ConfigParser& cfg) {
-  return "litert";
-}
+std::string getRuntimeBackendDetail(ConfigParser& cfg) { (void)cfg; return "litert"; }
 
 NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) {
-  // Graphs are compiled for one exact input shape. Batching multiple positions
-  // would need a differently-shaped graph, so hold the batch size fixed and let
-  // the server pad up to it.
+  (void)cfg;
+  // Graphs are compiled for one board size, so batching beyond 1 is not free.
   return NeuralNet::BatchPolicy::FixedShape;
 }
 
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  // One NPU per process. Multiple server threads share it.
+  (void)cfg;
+  (void)gpuIdxByServerThread;
   return 1;
 }
 
 LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256) {
-  if (expectedSha256.length() > 0) {
-    throw std::runtime_error("Neural net: sha256 checking not implemented for LiteRT backend");
-  }
   auto model = std::make_unique<LoadedModel>();
-
-  // The stub .bin.gz carries the architecture description; the sibling .tflite
-  // carries the weights. Both must agree on version and channel counts,
-  // otherwise the graph and the search would disagree about tensor meaning.
   ModelDesc::loadFromFileMaybeGZipped(file, model->desc, expectedSha256);
   model->descriptorPath = file;
+  model->graphPath = siblingTflite(file);
 
-  const std::string graphPath = file.substr(0, file.size() - 7) + "tflite";  // strip ".bin.gz"
-  model->graphPath = graphPath;
+  if (!fileExists(model->graphPath)) {
+    throw std::runtime_error("Neural net: LiteRT backend needs a sibling graph, but " + model->graphPath +
+                             " does not exist");
+  }
 
-  // Validate the descriptor against what the graph can actually represent.
-  // Mirrors the contract checks the other backends do, with the version window
-  // widened: upstream caps at 17, but the models we target (10008, 40017) are
-  // newer than that and would otherwise be rejected here.
-  const ModelDesc& desc = model->desc;
-  if (desc.numInputChannels <= 0 || desc.numInputGlobalChannels <= 0) {
-    throw std::runtime_error("Neural net: LiteRT backend requires input channel counts");
-  }
-  if (desc.numValueChannels != 3) {
-    throw std::runtime_error("Neural net: LiteRT backend requires 3 value channels");
-  }
-  if (desc.numOwnershipChannels > 1) {
-    throw std::runtime_error("Neural net: LiteRT backend requires at most 1 ownership channel");
-  }
-  model->numValueChannels = desc.numValueChannels;
-  model->numScoreValueChannels = desc.numScoreValueChannels;
-  model->numPolicyChannels = desc.numPolicyChannels;
-
-  // Tensor names default to the ONNX export convention. A PyTorch export uses
-  // args_0 / args_1 / output_*, and is detected by probing which convention the
-  // graph actually carries. Detection is by name, not by modelVersion: the
-  // descriptors we target (10008, 40017) carry version fields upstream rejects.
-  model->spatialName = kSpatialInput;
-  model->globalName = kGlobalInput;
-  model->pytorchLayout = false;
-
-  // ONNX v8-era layout. Policy channels: 1 for v8, 2 or 4 for newer.
-  if (desc.numPolicyChannels >= 2 || desc.numPolicyChannels == 0) {
-    model->outputNames = {"OutputPolicy", "OutputPolicyPass", "OutputValue", "OutputScoreValue",
-                          "OutputOwnership"};
-  } else {
-    model->outputNames = {"OutputPolicy", "OutputPolicyPass", "OutputValue", "OutputScoreValue",
-                          "OutputOwnership"};
-  }
-  model->numValueChannels = desc.numValueChannels;
-  model->numScoreValueChannels = desc.numScoreValueChannels;
-  model->numPolicyChannels = desc.numPolicyChannels > 0 ? desc.numPolicyChannels : 1;
+  model->numValueChannels = model->desc.numValueChannels;
+  model->numScoreValueChannels = model->desc.numScoreValueChannels;
+  model->numPolicyChannels = model->desc.numPolicyChannels > 0 ? model->desc.numPolicyChannels : 1;
+  model->pytorchLayout = false;  // confirmed against real tensor names in createComputeContext
 
   return model.release();
 }
 
-void freeLoadedModel(LoadedModel* loadedModel) {
-  delete loadedModel;
-}
+void freeLoadedModel(LoadedModel* loadedModel) { delete loadedModel; }
 
-const ModelDesc& getModelDesc(const LoadedModel* loadedModel) {
-  return loadedModel->desc;
-}
+const ModelDesc& getModelDesc(const LoadedModel* loadedModel) { return loadedModel->desc; }
 
 ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* logger, int nnXLen, int nnYLen,
                                     const std::string& homeDataDirOverride, enabled_t useFP16Mode,
@@ -229,74 +380,102 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   (void)homeDataDirOverride;
   (void)useFP16Mode;
   (void)cfg;
-  if (nnXLen != loadedModel->desc.nnXLen || nnYLen != loadedModel->desc.nnYLen) {
-    throw std::runtime_error("Neural net: LiteRT graph is fixed-shape, cannot change board size");
+
+  auto ctx = std::make_unique<ComputeContext>();
+
+  // Where libLiteRt dlopen's the vendor dispatch library from. Default to the
+  // model's own directory: on device the model, the dispatch library and the
+  // QNN runtime are normally pushed together.
+  std::string dispatchDir = envOrEmpty("LITERT_DISPATCH_LIB_DIR");
+  if (dispatchDir.empty()) dispatchDir = dirOf(loadedModel->graphPath);
+
+  LiteRtEnvOption opt;
+  opt.tag = kLiteRtEnvOptionTagDispatchLibraryDir;
+  opt.value.type = kLiteRtAnyTypeString;
+  opt.value.str_value = dispatchDir.c_str();
+
+  require(LiteRtCreateEnvironment(1, &opt, &ctx->env), "LiteRtCreateEnvironment");
+
+  require(LiteRtCreateModelFromFile(ctx->env, loadedModel->graphPath.c_str(), &ctx->model),
+          "LiteRtCreateModelFromFile");
+
+  require(LiteRtCreateOptions(&ctx->options), "LiteRtCreateOptions");
+  // NPU only. CPU is the fallback, and it is reachable without going through
+  // this backend at all (hybrid dispatches to Eigen for that).
+  require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorNpu),
+          "LiteRtSetOptionsHardwareAccelerators(Npu)");
+
+  require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
+          "LiteRtCreateCompiledModel");
+
+  bool fully = false;
+  if (LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk && logger != nullptr) {
+    logLine(logger, "LiteRT: compiled " + loadedModel->graphPath + ", fully accelerated: " +
+                      (fully ? "yes" : "no"));
+    if (!fully) {
+      logLine(logger,
+              "LiteRT: warning: the graph is only partly on the NPU; some ops fell back to the CPU. "
+              "Check that libLiteRtDispatch_Qualcomm.so matches this SoC's Hexagon version.");
+    }
+  }
+  ctx->acceleratorName = "NPU";
+  ctx->nnXLen = nnXLen;
+  ctx->nnYLen = nnYLen;
+  logLine(logger, "LiteRT: dispatch dir " + dispatchDir);
+
+  // Pick the signature and record the real tensor names. This is also where the
+  // export convention is decided, because the names are ground truth.
+  LiteRtParamIndex numSignatures = 0;
+  require(LiteRtGetNumModelSignatures(ctx->model, &numSignatures), "LiteRtGetNumModelSignatures");
+  if (numSignatures == 0) throw std::runtime_error("LiteRT: graph has no signature");
+
+  LiteRtSignature signature = nullptr;
+  require(LiteRtGetModelSignature(ctx->model, 0, &signature), "LiteRtGetModelSignature");
+  ctx->signatureIndex = 0;
+
+  LiteRtParamIndex numInputs = 0;
+  require(LiteRtGetNumSignatureInputs(signature, &numInputs), "LiteRtGetNumSignatureInputs");
+  for (LiteRtParamIndex i = 0; i < numInputs; i++) {
+    const char* name = nullptr;
+    require(LiteRtGetSignatureInputName(signature, i, &name), "LiteRtGetSignatureInputName");
+    ctx->inputNames.push_back(name != nullptr ? name : "");
   }
 
-  auto context = std::make_unique<ComputeContext>();
+  LiteRtParamIndex numOutputs = 0;
+  require(LiteRtGetNumSignatureOutputs(signature, &numOutputs), "LiteRtGetNumSignatureOutputs");
+  for (LiteRtParamIndex i = 0; i < numOutputs; i++) {
+    const char* name = nullptr;
+    require(LiteRtGetSignatureOutputName(signature, i, &name), "LiteRtGetSignatureOutputName");
+    ctx->outputNames.push_back(name != nullptr ? name : "");
+  }
 
-  // Plugin directories: the QNN compiler and dispatch libraries are shipped
-  // separately from the APK (Qualcomm does not permit redistribution), so they
-  // are dlopen'd from a directory the host app provides. Both tags map 1:1 to
-  // the Kotlin Environment.Option.* names used by the reference implementation.
-  std::vector<litert::EnvironmentOptions> envOptions;
-  const char* pluginDir = getenv("LITERT_COMPILER_PLUGIN_DIR");
-  const char* dispatchDir = getenv("LITERT_DISPATCH_LIBRARY_DIR");
-  if (pluginDir != nullptr && pluginDir[0] != '\0') {
-    envOptions.emplace_back(litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir, pluginDir);
-  }
-  if (dispatchDir != nullptr && dispatchDir[0] != '\0') {
-    envOptions.emplace_back(litert::EnvironmentOptions::Tag::kDispatchLibraryDir, dispatchDir);
-  }
+  // PyTorch exports name outputs output_*; ONNX exports use Output*.
+  // PyTorch exports name outputs output_*; ONNX exports use Output*.
+  ctx->pytorchLayout = !ctx->outputNames.empty() && ctx->outputNames[0].rfind("output_", 0) == 0;
+
   if (logger != nullptr) {
-    logger->write("LiteRT: compiler plugins = %s, dispatch = %s\n", pluginDir ? pluginDir : "(unset)",
-                  dispatchDir ? dispatchDir : "(unset)");
+    std::string inNames, outNames;
+    for (size_t i = 0; i < ctx->inputNames.size(); i++) {
+      if (i) inNames += ", ";
+      inNames += ctx->inputNames[i];
+    }
+    for (size_t i = 0; i < ctx->outputNames.size(); i++) {
+      if (i) outNames += ", ";
+      outNames += ctx->outputNames[i];
+    }
+    logLine(logger, "LiteRT: " + std::string(ctx->pytorchLayout ? "pytorch" : "onnx") + " layout, inputs [" +
+                      inNames + "], outputs [" + outNames + "]");
   }
 
-  auto createdEnv = litert::Environment::Create(envOptions);
-  if (!createdEnv) {
-    throw std::runtime_error("LiteRT: failed to create environment: " + createdEnv.Error().Message());
-  }
-  context->env = std::make_unique<litert::Environment>(std::move(*createdEnv));
-  context->acceleratorName = "litert";
-
-  // One compiled model per requested device index. On Android there is exactly
-  // one NPU, so gpuIdxs is normally a single 0.
-  size_t numDevices = std::max<size_t>(1, gpuIdxs.size());
-  context->compiled.reserve(numDevices);
-  for (size_t i = 0; i < numDevices; i++) {
-    auto createdOptions = litert::Options::Create();
-    if (!createdOptions) {
-      throw std::runtime_error("LiteRT: failed to create options: " + createdOptions.Error().Message());
-    }
-    litert::Options options = std::move(*createdOptions);
-    options.SetHardwareAccelerators(litert::HwAccelerators::kNpu);
-    auto compiled = litert::CompiledModel::Create(*context->env, loadedModel->graphPath, options);
-    if (!compiled) {
-      throw std::runtime_error("LiteRT: failed to compile " + loadedModel->graphPath + ": " +
-                               compiled.Error().Message());
-    }
-    litert::CompiledModel& compiledRef = *compiled;
-    // Confirm the graph actually landed on the NPU. Selecting kNpu is a
-    // request, not a guarantee: a graph with unsupported ops can silently fall
-    // back to CPU, and "CompiledModel::Create succeeded" is not evidence.
-    auto metrics = compiledRef.GetAcceleratorDelegationMetrics();
-    if (metrics) {
-      for (const auto& entry : *metrics) {
-        if (logger != nullptr) {
-          logger->write("LiteRT: accelerator '%s' (hardware type %d)\n", entry.name.c_str(),
-                        (int)entry.hardware_type);
-        }
-      }
-    }
-    context->compiled.push_back(std::make_unique<litert::CompiledModel>(std::move(*compiled)));
-  }
-  return context.release();
+  return ctx.release();
 }
 
 void freeComputeContext(ComputeContext* computeContext) {
-  // Destruction order is the reverse of declaration: handles first (the caller
-  // guarantees this), then compiled models, then the environment.
+  if (computeContext == nullptr) return;
+  if (computeContext->compiled != nullptr) LiteRtDestroyCompiledModel(computeContext->compiled);
+  if (computeContext->options != nullptr) LiteRtDestroyOptions(computeContext->options);
+  if (computeContext->model != nullptr) LiteRtDestroyModel(computeContext->model);
+  if (computeContext->env != nullptr) LiteRtDestroyEnvironment(computeContext->env);
   delete computeContext;
 }
 
@@ -307,84 +486,73 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   (void)requireExactNNLen;
   (void)gpuIdxForThisThread;
   (void)serverThreadIdx;
-  if (context->compiled.empty()) throw std::runtime_error("LiteRT: no compiled model");
 
-  auto handle = std::make_unique<ComputeHandle>();
-  handle->context = context;
-  handle->modelIdx = 0;
-  handle->useNHWC = inputsUseNHWC;
-  // Graph is fixed-shape. The caller passes the board size it wants; the graph
-  // was exported for 19x19 (or whatever the descriptor declares), so a mismatch
-  // is a hard error rather than a silently mis-shaped read.
-  handle->nnXLen = loadedModel->desc.nnXLen;
-  handle->nnYLen = loadedModel->desc.nnYLen;
-  handle->numSpatialFeatures = loadedModel->desc.numInputChannels;
-  handle->numGlobalFeatures = loadedModel->desc.numInputGlobalChannels;
-  handle->pytorchLayout = loadedModel->pytorchLayout;
-  handle->numPolicyChannels = loadedModel->numPolicyChannels;
-  handle->outputNames = loadedModel->outputNames;
+  if (context->compiled == nullptr) throw std::runtime_error("LiteRT: no compiled model");
 
-  litert::CompiledModel& model = *context->compiled[0];
-  // Expected<T> is move-only and its rvalue dereference is deleted, so each
-  // buffer goes through a named local before being moved into the handle.
-  auto spatialBuf = model.CreateInputBuffer(kSignature, loadedModel->spatialName);
-  if (!spatialBuf) {
-    throw std::runtime_error("LiteRT: cannot create input buffer " + loadedModel->spatialName + ": " +
-                             spatialBuf.Error().Message());
+  auto h = std::make_unique<ComputeHandle>();
+  h->context = context;
+  // ModelDesc does not carry the board size; it is a per-call parameter of
+  // createComputeContext, so the context is where it lives.
+  h->nnXLen = context->nnXLen;
+  h->nnYLen = context->nnYLen;
+  h->numSpatialFeatures = loadedModel->desc.numInputChannels;
+  h->numGlobalFeatures = loadedModel->desc.numInputGlobalChannels;
+  h->useNHWC = inputsUseNHWC;
+  h->pytorchLayout = context->pytorchLayout;
+  h->numPolicyChannels = loadedModel->numPolicyChannels;
+  h->outputNames = context->outputNames;
+
+  // One signature, one subgraph: the graphs we export are batch-1 and single.
+  LiteRtSignature signature = nullptr;
+  require(LiteRtGetModelSignature(context->model, context->signatureIndex, &signature), "LiteRtGetModelSignature");
+
+  LiteRtParamIndex numInputs = 0;
+  require(LiteRtGetNumSignatureInputs(signature, &numInputs), "LiteRtGetNumSignatureInputs");
+  for (LiteRtParamIndex i = 0; i < numInputs; i++) {
+    LiteRtTensor tensor = nullptr;
+    require(LiteRtGetSignatureInputTensorByIndex(signature, i, &tensor), "LiteRtGetSignatureInputTensorByIndex");
+    BufferSlot slot;
+    createSlot(context, (int)i, true, tensor, slot);
+    h->inputs.push_back(slot);
   }
-  handle->inputs.push_back(std::move(*spatialBuf));
-  auto globalBuf = model.CreateInputBuffer(kSignature, loadedModel->globalName);
-  if (!globalBuf) {
-    throw std::runtime_error("LiteRT: cannot create input buffer " + loadedModel->globalName + ": " +
-                             globalBuf.Error().Message());
+
+  LiteRtParamIndex numOutputs = 0;
+  require(LiteRtGetNumSignatureOutputs(signature, &numOutputs), "LiteRtGetNumSignatureOutputs");
+  for (LiteRtParamIndex i = 0; i < numOutputs; i++) {
+    LiteRtTensor tensor = nullptr;
+    require(LiteRtGetSignatureOutputTensorByIndex(signature, i, &tensor), "LiteRtGetSignatureOutputTensorByIndex");
+    BufferSlot slot;
+    createSlot(context, (int)i, false, tensor, slot);
+    h->outputs.push_back(slot);
   }
-  handle->inputs.push_back(std::move(*globalBuf));
-  for (const auto& name : loadedModel->outputNames) {
-    auto outBuf = model.CreateOutputBuffer(kSignature, name);
-    if (!outBuf) {
-      throw std::runtime_error("LiteRT: cannot create output buffer " + name + ": " + outBuf.Error().Message());
+
+  h->raw.assign(kRawOutputs, 0.0f);
+  h->policy.assign((size_t)h->nnXLen * h->nnYLen, 0.0f);
+
+  {
+    std::string line = "LiteRT: handle ready, board " + std::to_string(h->nnXLen) + "x" +
+                       std::to_string(h->nnYLen) + ", " + std::to_string(h->inputs.size()) + " inputs [";
+    for (size_t i = 0; i < h->inputs.size(); i++) {
+      if (i) line += ", ";
+      line += elementTypeName(h->inputs[i].elementType);
     }
-    handle->outputs.push_back(std::move(*outBuf));
+    line += "], " + std::to_string(h->outputs.size()) + " outputs";
+    logLine(logger, line);
   }
 
-  // Scratch buffers, sized once. Spatial is nSize*h*w*c (NHWC) or c*h*w (NCHW)
-  // per element; with FixedShape the batch is 1.
-  const size_t spatialElems = (size_t)handle->nnXLen * handle->nnYLen * handle->numSpatialFeatures;
-  handle->spatialScratch.resize(spatialElems);
-  handle->globalScratch.resize(handle->numGlobalFeatures);
-  handle->raw.assign(kRawOutputs, 0.0f);
-  handle->policy.assign((size_t)handle->nnXLen * handle->nnYLen, 0.0f);
-  handle->ownerScratch.assign((size_t)handle->nnXLen * handle->nnYLen, 0.0f);
-  handle->outputScratch.resize(handle->outputs.size());
-  for (size_t i = 0; i < handle->outputs.size(); i++) {
-    // Output element counts come from the descriptor: policy/ownership are
-    // board-sized, value/score/pass are tiny.
-    size_t elems = 1;
-    if (i == 0) elems = (size_t)handle->nnXLen * handle->nnYLen;               // policy
-    else if (i == 1) elems = 1;                                                // pass
-    else if (i == 2) elems = loadedModel->numValueChannels;                    // value
-    else if (i == 3) elems = loadedModel->numScoreValueChannels;               // score
-    else if (i == 4) elems = (size_t)handle->nnXLen * handle->nnYLen;          // ownership
-    handle->outputScratch[i].assign(elems, 0.0f);
-  }
-  if (logger != nullptr) {
-    logger->write("LiteRT: handle ready, board %dx%d, %d spatial + %d global features, %d inputs, %d outputs\n",
-                  handle->nnXLen, handle->nnYLen, handle->numSpatialFeatures, handle->numGlobalFeatures,
-                  (int)handle->inputs.size(), (int)handle->outputs.size());
-  }
-  return handle.release();
+  return h.release();
 }
 
 void freeComputeHandle(ComputeHandle* computeHandle) {
+  if (computeHandle == nullptr) return;
+  destroySlots(computeHandle->inputs);
+  destroySlots(computeHandle->outputs);
   delete computeHandle;
 }
 
 bool isUsingFP16(const ComputeHandle* computeHandle) {
   (void)computeHandle;
-  // LiteRT does not report the precision its vendor kernels selected. The QNN
-  // path runs FP16 internally even with FLOAT32 tensor interfaces, so answering
-  // "true" here would be a guess and "false" would be wrong too. Report unknown
-  // as false, which is what upstream does for backends that cannot tell.
+  // The graph is quantized to int8; nothing here runs in FP16.
   return false;
 }
 
@@ -399,87 +567,87 @@ InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSiz
   (void)maxBatchSize;
   (void)nnXLen;
   (void)nnYLen;
-  // Buffers live on the ComputeHandle in this backend; the InputBuffers object
-  // is a placeholder so the upstream interface stays satisfied.
   return new InputBuffers;
 }
 
-void freeInputBuffers(InputBuffers* buffers) {
-  delete buffers;
-}
+void freeInputBuffers(InputBuffers* buffers) { delete buffers; }
 
-void getOutput(ComputeHandle* handle, InputBuffers* buffers, int numBatchEltsFilled, NNResultBuf** inputBufs,
+void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, NNResultBuf** inputBufs,
                std::vector<NNOutput*>& outputs) {
   (void)buffers;
-  if (handle == nullptr || handle->context == nullptr) {
-    throw std::runtime_error("LiteRT: null compute handle");
+
+  // Fixed-shape graphs are batch-1; a larger batch would need a different graph.
+  if (numBatchEltsFilled != 1) {
+    throw std::runtime_error("LiteRT: this backend is batch-1 only, got " + std::to_string(numBatchEltsFilled));
   }
-  if (handle->context->compiled.empty()) {
-    throw std::runtime_error("LiteRT: no compiled model");
+  if (h->inputs.size() < 2) throw std::runtime_error("LiteRT: graph has fewer than 2 inputs");
+  if (h->outputs.empty()) throw std::runtime_error("LiteRT: graph has no outputs");
+
+  NNResultBuf* in = inputBufs[0];
+
+  // Stage 1: apply the requested symmetry to the input features. Done here
+  // rather than by the accelerator so the graph stays small and identical for
+  // all eight symmetries.
+  std::vector<float> spatial((size_t)h->nnXLen * h->nnYLen * h->numSpatialFeatures);
+  SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen, h->nnXLen,
+                                          h->numSpatialFeatures, h->useNHWC, in->symmetry);
+  writeFloats(h->inputs[0], spatial.data(), spatial.size());
+
+  if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
+    std::vector<float> global((size_t)h->numGlobalFeatures);
+    SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1, h->numGlobalFeatures,
+                                            false, in->symmetry);
+    writeFloats(h->inputs[1], global.data(), global.size());
   }
-  if ((int)handle->raw.size() != kRawOutputs) handle->raw.resize(kRawOutputs);
-  litert::CompiledModel& model = *handle->context->compiled[handle->modelIdx];
 
-  for (int n = 0; n < numBatchEltsFilled; n++) {
-    NNResultBuf& in = *inputBufs[n];
-    NNOutput& out = *outputs[n];
+  // Stage 2: one inference call.
+  std::vector<LiteRtTensorBuffer> inBufs;
+  inBufs.reserve(h->inputs.size());
+  for (size_t i = 0; i < h->inputs.size(); i++) inBufs.push_back(h->inputs[i].buffer);
 
-    std::fill(handle->raw.begin(), handle->raw.end(), 0.0f);
+  std::vector<LiteRtTensorBuffer> outBufs;
+  outBufs.reserve(h->outputs.size());
+  for (size_t i = 0; i < h->outputs.size(); i++) outBufs.push_back(h->outputs[i].buffer);
 
-    // Stage 1: apply the forward symmetry so the graph always sees the canonical
-    // orientation. The search hands us a symmetry value per evaluation.
-    SymmetryHelpers::copyInputsWithSymmetry(in.rowSpatialBuf.data(), handle->spatialScratch.data(), 1,
-                                            in.nnXLen, in.nnYLen, in.numSpatialFeatures, true, in.symmetry);
-    std::copy(in.rowGlobalBuf.begin(), in.rowGlobalBuf.end(), handle->globalScratch.begin());
+  require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(), inBufs.data(),
+                                 outBufs.size(), outBufs.data()),
+          "LiteRtRunCompiledModel");
 
-    // Stage 2: one inference call. The input/output buffers are allocated once
-    // per handle and reused, so this is a memcpy plus a vendor call.
-    if (!handle->inputs.empty()) {
-      auto write = handle->inputs[0].Write(
-          litert::Span<const float>(handle->spatialScratch.data(), handle->spatialScratch.size()));
-      if (!write) throw std::runtime_error("LiteRT: failed to write spatial input: " + write.Error().Message());
-      auto writeGlobal = handle->inputs[1].Write(
-          litert::Span<const float>(handle->globalScratch.data(), handle->globalScratch.size()));
-      if (!writeGlobal)
-        throw std::runtime_error("LiteRT: failed to write global input: " + writeGlobal.Error().Message());
-
-      auto run = model.Run(litert::Span<litert::TensorBuffer>(handle->inputs.data(), handle->inputs.size()),
-                           litert::Span<litert::TensorBuffer>(handle->outputs.data(), handle->outputs.size()));
-      if (!run) throw std::runtime_error("LiteRT: inference failed: " + run.Error().Message());
-
-      for (size_t i = 0; i < handle->outputs.size() && i < handle->outputScratch.size(); i++) {
-        auto read = handle->outputs[i].Read(
-            litert::Span<float>(handle->outputScratch[i].data(), handle->outputScratch[i].size()));
-        if (!read)
-          throw std::runtime_error("LiteRT: failed to read output " + std::to_string(i) + ": " +
-                                   read.Error().Message());
-      }
-      // Fold the per-tensor results into the normalized 1094-float layout.
-      packRaw(handle);
-    }
-
-    // Stage 3: inverse symmetry + postprocessing. The raw buffer already holds
-  // logits; all nonlinear work (softmax on policy, sigmoid/tanh on value and
-  // ownership, score scaling) is done by the caller exactly as it is for the
-  // Eigen backend, so this backend must NOT apply any of it.
-  const int boardArea = handle->nnXLen * handle->nnYLen;
-  if ((int)handle->policy.size() != boardArea) handle->policy.resize(boardArea);
-
-  const float* raw = handle->raw.data();
-  const float optimism = (float)in.policyOptimism;
-  for (int point = 0; point < boardArea; point++) {
-    handle->policy[point] = raw[kPolicyOffset + point] +
-                            (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
+  // Stage 3: read the outputs back as floats, one vector per graph output in
+  // graph order. Keeping them separate (rather than concatenating) is what lets
+  // packRaw tell the policy tensor from the value tensor.
+  h->outputTensors.assign(h->outputs.size(), std::vector<float>());
+  for (size_t i = 0; i < h->outputs.size(); i++) {
+    const size_t esize = elementSize(h->outputs[i].elementType);
+    if (esize == 0) continue;
+    const size_t count = h->outputs[i].size / esize;
+    h->outputTensors[i].assign(count, 0.0f);
+    readFloats(h->outputs[i], h->outputTensors[i].data(), count);
   }
-  // copyInputsWithSymmetry / copyOutputsWithSymmetry implement the 8-element
-  // permutation. Passing the same symmetry value the search used is the whole
-  // contract; forgetting it produces mirrored-move bugs, not crashes.
-  SymmetryHelpers::copyOutputsWithSymmetry(handle->policy.data(), out.policyProbs, 1, handle->nnXLen,
-                                           handle->nnYLen, in.symmetry);
-  // pass is the last policy entry, not a separate tensor
-  out.policyProbs[boardArea] = raw[kPolicyOffset + boardArea] +
-                               (raw[kOptimisticPolicyOffset + boardArea] - raw[kPolicyOffset + boardArea]) *
-                                   optimism;
+
+  // Stage 4: inverse symmetry and postprocessing. The raw buffer holds logits;
+  // no activation is applied here, matching the Eigen backend, because the
+  // caller does softmax / tanh / sigmoid.
+  packRaw(h);
+
+  const int area = h->nnXLen * h->nnYLen;
+  const float* raw = h->raw.data();
+  const float optimism = (float)in->policyOptimism;
+
+  if ((int)h->policy.size() != area) h->policy.resize(area);
+  for (int point = 0; point < area; point++) {
+    h->policy[point] = raw[kPolicyOffset + point] +
+                       (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
+  }
+
+  NNOutput& out = *outputs[0];
+  SymmetryHelpers::copyOutputsWithSymmetry(h->policy.data(), out.policyProbs, 1, h->nnYLen, h->nnXLen,
+                                           in->symmetry);
+
+  // pass is the last policy entry, not a separate tensor.
+  out.policyProbs[area] = raw[kPolicyOffset + area] +
+                          (raw[kOptimisticPolicyOffset + area] - raw[kPolicyOffset + area]) * optimism;
+
   out.whiteWinProb = raw[kValueOffset + 0];
   out.whiteLossProb = raw[kValueOffset + 1];
   out.whiteNoResultProb = raw[kValueOffset + 2];
@@ -489,15 +657,15 @@ void getOutput(ComputeHandle* handle, InputBuffers* buffers, int numBatchEltsFil
   out.varTimeLeft = raw[kScoreOffset + 3];
   out.shorttermWinlossError = raw[kScoreOffset + 4];
   out.shorttermScoreError = raw[kScoreOffset + 5];
-  out.nnXLen = handle->nnXLen;
-  out.nnYLen = handle->nnYLen;
-  out.policyOptimismUsed = (float)in.policyOptimism;
-    if (out.whiteOwnerMap != NULL) {
-      // ownership is stored pre-tanh; the caller applies the activation.
-      SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1, handle->nnXLen,
-                                               handle->nnYLen, in.symmetry);
-    }
+  out.nnXLen = h->nnXLen;
+  out.nnYLen = h->nnYLen;
+  out.policyOptimismUsed = (float)in->policyOptimism;
+
+  if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
+    SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1, h->nnYLen, h->nnXLen,
+                                             in->symmetry);
   }
+  (void)area;
 }
 
 }  // namespace NeuralNetLiteRT

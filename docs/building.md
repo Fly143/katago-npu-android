@@ -102,8 +102,10 @@ endif()
 export TMP='D:\DS\tools\tmp' TEMP='D:\DS\tools\tmp'
 ```
 
-**C++20**。LiteRT 的 C++ 头要 C++20，上游是 C++17；HYBRID 分支在 CMake 里单独提标准，
-非 HYBRID 构建保持 17。本仓后端只用 C API，但仍统一按 20 走。
+**不要为 LiteRT 提 C++ 标准**。LiteRT 的 **C++** 头（`litert/cc/*.h`）要 C++20，而 **C** 头
+（`litert/c/*.h`）是纯 C，C++17 即可。本仓后端只用 C API，所以保持上游的 C++17。
+提标准会直接打断上游 `cpp/core/fileutils.cpp`：C++20 下 `std::filesystem::u8string()`
+返回 `std::u8string`（`char8_t`）而不是 `std::string`，4 处编译错。
 
 ## 5. 验证
 
