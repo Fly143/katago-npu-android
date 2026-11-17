@@ -14,14 +14,15 @@
 | --- | --- | --- |
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a，91.8 MB） |
-| 2 | LiteRT 后端（int8 `.tflite`，QNN NPU） | 进行中（C API 已验证，后端待接） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | 骨架已写 |
+| 2 | LiteRT 后端（int8 `.tflite`，QNN NPU） | 已实现，真机未验证 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | 骨架（接口完整，实现抛异常） |
 | 4 | 性能调优 / int8 vs FP16 对照 | 未开始 |
 | 5 | 模型转换流水线 | 未开始 |
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
 `arm64-v8a` 上编译通过；LiteRT C API 头文件在 NDK 下零依赖编译通过。
-未完成：HYBRID 后端尚未与 LiteRT SDK 接通，真机未验证。
+HYBRID 构建（`arm64-v8a`）129/129 通过，产物 92.6 MB，三个后端符号齐全，
+`DT_NEEDED` 含 `libLiteRt.so`。未完成：真机未验证；SNPE 后端实现待补。
 
 ## 架构
 

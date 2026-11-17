@@ -12,6 +12,9 @@
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nneval.h"
 
+#ifdef USE_EIGEN_BACKEND
+#include "../neuralnet/eigenbackend_fwd.h"
+#endif
 #ifdef USE_LITERT_BACKEND
 #include "../neuralnet/litertbackend.h"
 #endif
@@ -236,12 +239,14 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
 
   switch (kind) {
     case BackendKind::Eigen: {
-      // TODO(stage-1): the Eigen backend is upstream eigenbackend.cpp compiled
-      // with -DNeuralNet=NeuralNetEigen -DLoadedModel=LoadedModelEigen etc. It
-      // is not wired up yet; until then a real-weights model must fail loudly
-      // rather than silently falling back to something else.
-      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet (" + file +
-                               " detected as: " + reason + ")");
+      // Upstream eigenbackend.cpp, compiled with -DNeuralNet=NeuralNetEigen so it
+      // cannot collide with this dispatcher. This is the CPU fallback: the path
+      // every accelerated model takes when its sibling accelerator file is absent.
+      (void)reason;
+      model->impl = NeuralNetEigen::loadModelFile(file, expectedSha256);
+      if (model->impl == nullptr) return nullptr;
+      model->desc = &NeuralNetEigen::getModelDesc((LoadedModelEigen*)model->impl);
+      return model.release();
     }
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT: {
@@ -267,7 +272,9 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
 void freeLoadedModel(LoadedModel* loadedModel) {
   if (loadedModel == nullptr) return;
   switch (loadedModel->kind) {
-    case BackendKind::Eigen: break;
+    case BackendKind::Eigen:
+      NeuralNetEigen::freeLoadedModel((LoadedModelEigen*)loadedModel->impl);
+      break;
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       NeuralNetLiteRT::freeLoadedModel((NeuralNetLiteRT::LoadedModel*)loadedModel->impl);
@@ -294,7 +301,10 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   logLine(logger, std::string("Neural net: model uses ") + backendName(loadedModel->kind) + " backend");
   switch (loadedModel->kind) {
     case BackendKind::Eigen:
-      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+      context->impl = NeuralNetEigen::createComputeContext(
+          gpuIdxs, logger, nnXLen, nnYLen, homeDataDirOverride, useFP16Mode,
+          (LoadedModelEigen*)loadedModel->impl, cfg);
+      return context.release();
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       context->impl = NeuralNetLiteRT::createComputeContext(
@@ -316,7 +326,9 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
 void freeComputeContext(ComputeContext* computeContext) {
   if (computeContext == nullptr) return;
   switch (computeContext->kind) {
-    case BackendKind::Eigen: break;
+    case BackendKind::Eigen:
+      NeuralNetEigen::freeComputeContext((ComputeContextEigen*)computeContext->impl);
+      break;
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       NeuralNetLiteRT::freeComputeContext((NeuralNetLiteRT::ComputeContext*)computeContext->impl);
@@ -338,7 +350,10 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   handle->kind = context->kind;
   switch (context->kind) {
     case BackendKind::Eigen:
-      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+      handle->impl = NeuralNetEigen::createComputeHandle(
+          (ComputeContextEigen*)context->impl, (LoadedModelEigen*)loadedModel->impl, logger,
+          maxBatchSize, requireExactNNLen, inputsUseNHWC, gpuIdxForThisThread, serverThreadIdx);
+      return handle.release();
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       handle->impl = NeuralNetLiteRT::createComputeHandle(
@@ -360,7 +375,9 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 void freeComputeHandle(ComputeHandle* computeHandle) {
   if (computeHandle == nullptr) return;
   switch (computeHandle->kind) {
-    case BackendKind::Eigen: break;
+    case BackendKind::Eigen:
+      NeuralNetEigen::freeComputeHandle((ComputeHandleEigen*)computeHandle->impl);
+      break;
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       NeuralNetLiteRT::freeComputeHandle((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl);
@@ -377,7 +394,7 @@ void freeComputeHandle(ComputeHandle* computeHandle) {
 
 bool isUsingFP16(const ComputeHandle* computeHandle) {
   switch (computeHandle->kind) {
-    case BackendKind::Eigen: return false;
+    case BackendKind::Eigen: return NeuralNetEigen::isUsingFP16((ComputeHandleEigen*)computeHandle->impl);
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT: return NeuralNetLiteRT::isUsingFP16((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl);
 #endif
@@ -390,7 +407,8 @@ bool isUsingFP16(const ComputeHandle* computeHandle) {
 
 bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
   switch (computeHandle->kind) {
-    case BackendKind::Eigen: return false;
+    case BackendKind::Eigen:
+      return NeuralNetEigen::setIsWarmup((ComputeHandleEigen*)computeHandle->impl, isWarmup);
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       return NeuralNetLiteRT::setIsWarmup((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl, isWarmup);
@@ -407,7 +425,10 @@ InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSiz
   auto buffers = std::make_unique<InputBuffers>();
   buffers->kind = loadedModel->kind;
   switch (loadedModel->kind) {
-    case BackendKind::Eigen: break;
+    case BackendKind::Eigen:
+      buffers->impl = NeuralNetEigen::createInputBuffers((LoadedModelEigen*)loadedModel->impl, maxBatchSize,
+                                                         nnXLen, nnYLen);
+      return buffers.release();
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       buffers->impl = NeuralNetLiteRT::createInputBuffers((NeuralNetLiteRT::LoadedModel*)loadedModel->impl,
@@ -427,7 +448,9 @@ InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSiz
 void freeInputBuffers(InputBuffers* buffers) {
   if (buffers == nullptr) return;
   switch (buffers->kind) {
-    case BackendKind::Eigen: break;
+    case BackendKind::Eigen:
+      NeuralNetEigen::freeInputBuffers((InputBuffersEigen*)buffers->impl);
+      break;
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       NeuralNetLiteRT::freeInputBuffers((NeuralNetLiteRT::InputBuffers*)buffers->impl);
@@ -446,7 +469,9 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                std::vector<NNOutput*>& outputs) {
   switch (computeHandle->kind) {
     case BackendKind::Eigen:
-      throw std::runtime_error("Neural net: Eigen backend not wired into hybrid dispatch yet");
+      NeuralNetEigen::getOutput((ComputeHandleEigen*)computeHandle->impl,
+                                (InputBuffersEigen*)buffers->impl, numBatchEltsFilled, inputBufs, outputs);
+      return;
 #ifdef USE_LITERT_BACKEND
     case BackendKind::LiteRT:
       NeuralNetLiteRT::getOutput((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl,
