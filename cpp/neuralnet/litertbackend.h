@@ -2,6 +2,7 @@
 #define NEURALNET_LITERTBACKEND_H_
 
 #include "../neuralnet/nninterface.h"
+#include "nnhead.h"
 
 #ifdef USE_LITERT_BACKEND
 
@@ -120,6 +121,10 @@ struct BufferSlot {
   float scale = 1.0f;
   int64_t zeroPoint = 0;
   bool perTensorQuantized = false;
+  // Tensor name from the flatbuffer. Two graph inputs can both be 1 element
+  // (mask_sum_hw_sqrt and inv_mask_sum_hw), so element count alone cannot tell
+  // them apart and they must not be zeroed.
+  std::string name;
 };
 
 struct ComputeHandle {
@@ -136,7 +141,13 @@ struct ComputeHandle {
   // inputs (a padded global tensor, mask normalisation scalars) ahead of the spatial one,
   // so inputs are matched by element count rather than by position. -1 when absent.
   int spatialInputIdx = -1;
+  int gEmbedInputIdx = -1;   // 全局嵌入输入（.tflite 的 in0，cTrunk 个 float）
   int globalInputIdx = -1;
+  // Mask-normalisation scalars the export leaves as graph inputs. Zeroing them
+  // makes the graph divide by zero and the trunk comes out wrong (measured:
+  // cos vs reference 0.47 with zeros vs 0.85 with the real values).
+  int maskSqrtInputIdx = -1;
+  int invMaskInputIdx = -1;
 
   bool pytorchLayout = false;
   int numPolicyChannels = 1;
@@ -153,6 +164,11 @@ struct ComputeHandle {
   // policy tensor from the value tensor.
   std::vector<std::vector<float>> outputTensors;
   bool dumpedOutputs = false;
+
+  // 拆分式导出（主干在 .tflite、头在 .bin.gz）才用得上：图只有 1 个输出时，
+  // 主干跑完还要在 CPU 上补算 policy/value/score/ownership。完整 5 头图 hasHead 为 false。
+  bool hasHead = false;
+  kago::NNHeadWeights headWeights;
 };
 
 struct InputBuffers {};

@@ -273,6 +273,12 @@ void createSlot(ComputeContext* ctx, int index, bool isInput, LiteRtTensor tenso
   rtt.element_type = kLiteRtElementTypeNone;
   require(LiteRtGetRankedTensorType(tensor, &rtt), "LiteRtGetRankedTensorType");
   slot.elementType = rtt.element_type;
+  {
+    const char* nm = nullptr;
+    if (LiteRtGetTensorName(tensor, &nm) == kLiteRtStatusOk && nm != nullptr) {
+      slot.name = nm;
+    }
+  }
 
   LiteRtQuantizationPerTensor q;
   q.scale = 1.0f;
@@ -755,6 +761,33 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   h->nnYLen = context->nnYLen;
   h->numSpatialFeatures = loadedModel->desc.numInputChannels;
   h->numGlobalFeatures = loadedModel->desc.numInputGlobalChannels;
+
+  // 拆分式导出：主干在 .tflite、头在同一个 .bin.gz 里。解析成功就记下，
+  // getOutput 看到图只有 1 个输出时会走 CPU 补算头的分支。
+  // 完整 5 头图解析会失败（文件里没有 policyhead/valuehead 段），hasHead 保持 false。
+  {
+    std::string headErr;
+    if (kago::loadNNHeadWeights(loadedModel->descriptorPath, &h->headWeights, &headErr)) {
+      h->hasHead = true;
+      // 校验全局嵌入候选：元素数必须正好是 cTrunk，否则它只是别的悬空常量。
+      if (h->gEmbedInputIdx >= 0) {
+        const size_t es = elementSize(h->inputs[h->gEmbedInputIdx].elementType);
+        const size_t cnt = es > 0 ? h->inputs[h->gEmbedInputIdx].size / es : 0;
+        if (cnt != (size_t)h->headWeights.cTrunk) {
+          if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
+            memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
+          }
+          h->gEmbedInputIdx = -1;
+        }
+      }
+      fprintf(stderr, "LiteRT: split model detected, head weights loaded: %s\n",
+              kago::describeNNHead(h->headWeights).c_str());
+    }
+    else {
+      fprintf(stderr, "LiteRT: no CPU head available (%s): %s\n",
+              loadedModel->descriptorPath.c_str(), headErr.c_str());
+    }
+  }
   h->useNHWC = inputsUseNHWC;
   h->pytorchLayout = context->pytorchLayout;
   // From the graph's real policy tensor, resolved at context creation. The sidecar
@@ -792,12 +825,46 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
         h->globalInputIdx = (int)i;
         continue;
       }
-      // Anything left is a constant the export left dangling as an input. Zero it once
-      // here: the graph was converted expecting these to be bound, and uninitialised
-      // host memory would make every run read whatever was last in the buffer.
-      if (h->inputs[i].host != nullptr && esize > 0) {
-        memset(h->inputs[i].host, 0, h->inputs[i].size);
+      // Anything left is either a scalar the export left dangling, or the global
+      // embedding input (the export cut the trunk right after initialMatMul, so
+      // globalFeatures*ginputw arrives as an external tensor of cTrunk floats).
+      // Scalars stay zeroed; the embedding candidate is filled per run once the head
+      // weights are loaded. Zeroing it would silently delete the whole global pathway.
+      if (count == 1) {
+        // Two 1-element inputs (mask_sum_hw_sqrt / inv_mask_sum_hw) cannot be told
+        // apart by element count. Zeroing them makes the graph divide by zero and
+        // the trunk comes out wrong, so identify them by name and fill them per run.
+        const std::string& nm = h->inputs[i].name;
+        if (h->maskSqrtInputIdx < 0 && nm.find("sqrt") != std::string::npos) {
+          h->maskSqrtInputIdx = (int)i;
+          fprintf(stderr, "LiteRT: mask sqrt input = #%zu (%s)\n", i, nm.c_str());
+          continue;
+        }
+        if (h->invMaskInputIdx < 0 && nm.find("inv_mask") != std::string::npos) {
+          h->invMaskInputIdx = (int)i;
+          fprintf(stderr, "LiteRT: inv mask input = #%zu (%s)\n", i, nm.c_str());
+          continue;
+        }
+        // Unrecognised scalar: zero it, but say so loudly. Silently zeroing a
+        // graph input is how the mask-sum bug stayed hidden -- a model whose
+        // scalar inputs are named differently would otherwise just play badly
+        // with nothing in the log to explain why.
+        fprintf(stderr, "LiteRT: WARNING: zeroing unrecognised 1-element input "
+                        "#%zu name=%s -- if this model needs it, moves will be wrong\n",
+                i, h->inputs[i].name.empty() ? "<unnamed>" : h->inputs[i].name.c_str());
+        if (h->inputs[i].host != nullptr && esize > 0) {
+          memset(h->inputs[i].host, 0, h->inputs[i].size);
+        }
+        continue;
       }
+      if (h->gEmbedInputIdx >= 0) {
+        if (h->inputs[i].host != nullptr && esize > 0) {
+          memset(h->inputs[i].host, 0, h->inputs[i].size);
+        }
+        continue;
+      }
+      h->gEmbedInputIdx = (int)i;
+      continue;
     }
   }
 
@@ -822,11 +889,14 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
       line += elementTypeName(h->inputs[i].elementType);
     }
     line += "], spatialInput=" + std::to_string(h->spatialInputIdx) +
-           " globalInput=" + std::to_string(h->globalInputIdx) + ", " +
+           " globalInput=" + std::to_string(h->globalInputIdx) +
+           " gEmbedInput=" + std::to_string(h->gEmbedInputIdx) + ", " +
            std::to_string(h->outputs.size()) + " outputs";
     for (size_t i = 0; i < h->inputs.size(); i++) {
+      const size_t es = elementSize(h->inputs[i].elementType);
       line += " [in" + std::to_string(i) + " elems=" +
-              std::to_string(h->inputs[i].size / (elementSize(h->inputs[i].elementType) ? elementSize(h->inputs[i].elementType) : 1)) + "]";
+              std::to_string(es ? h->inputs[i].size / es : 0) +
+              (h->inputs[i].host != nullptr ? " host" : " NO-HOST") + "]";
     }
     logLine(logger, line);
     fprintf(stderr, "LiteRT: %s\n", line.c_str());
@@ -903,19 +973,103 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     std::vector<float> spatial((size_t)area * h->numSpatialFeatures);
     SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen,
                                             h->nnXLen, h->numSpatialFeatures, h->useNHWC, in->symmetry);
+    // 调试：把实际喂给图的空间输入（已按 symmetry 变换）落盘，供 PC 端用同一个输入复现，
+    // 否则本地 TFLite 解释器算出来的中间张量没法和设备上的对拍。
+    if (const char* inDump = getenv("KATAGO_INPUT_DUMP")) {
+      if (FILE* fp = fopen(inDump, "wb")) {
+        int hdr[3] = {in->symmetry, (int)h->numSpatialFeatures, (int)h->numGlobalFeatures};
+        fwrite(hdr, sizeof(int), 3, fp);
+        fwrite(spatial.data(), sizeof(float), spatial.size(), fp);
+        if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
+          std::vector<float> g((size_t)h->numGlobalFeatures);
+          SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), g.data(), 1, 1, 1,
+                                                  h->numGlobalFeatures, false, in->symmetry);
+          fwrite(g.data(), sizeof(float), g.size(), fp);
+        }
+        fclose(fp);
+      }
+    }
+
     // A tensor the accelerator owns has no host mapping; those are the dangling inputs an
     // export can leave behind, already bound by the runtime. Writing would throw.
     if (h->inputs[h->spatialInputIdx].host != nullptr) {
       writeFloats(h->inputs[h->spatialInputIdx], spatial.data(), spatial.size());
     }
 
-    if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
-      std::vector<float> global((size_t)h->numGlobalFeatures);
-      SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
-                                              h->numGlobalFeatures, false, in->symmetry);
-      if (h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
-        writeFloats(h->inputs[h->globalInputIdx], global.data(), global.size());
+    // Mask-normalisation scalars. The graph divides by them, so zeroing is not
+    // harmless -- it corrupts the trunk. The mask is input channel 0
+    // (eigenbackend.cpp: *mask = input->chip(0,0); computeMaskSum sums it).
+    if (h->maskSqrtInputIdx >= 0 || h->invMaskInputIdx >= 0) {
+      const size_t area = (size_t)h->nnXLen * (size_t)h->nnYLen;
+      const size_t nch = (size_t)h->numSpatialFeatures;
+      float maskSum = 0.0f;
+      if (h->useNHWC) {
+        for (size_t i = 0; i < area; i++) maskSum += spatial[i * nch];
+      } else {
+        for (size_t i = 0; i < area; i++) maskSum += spatial[i];
       }
+      if (!(maskSum > 0.0f)) maskSum = (float)area;
+      if (h->maskSqrtInputIdx >= 0 && h->inputs[h->maskSqrtInputIdx].host != nullptr) {
+        const float v = std::sqrt(maskSum);
+        writeFloats(h->inputs[h->maskSqrtInputIdx], &v, 1);
+      }
+      if (h->invMaskInputIdx >= 0 && h->inputs[h->invMaskInputIdx].host != nullptr) {
+        const float v = 1.0f / maskSum;
+        writeFloats(h->inputs[h->invMaskInputIdx], &v, 1);
+      }
+    }
+
+    const int nGlobal = h->numGlobalFeatures > 0 ? h->numGlobalFeatures
+                                                : (h->hasHead ? h->headWeights.numGlobalFeatures : 0);
+    // 全局通路：图把 initialMatMul 的输出切成了外部输入（cTrunk 个 float）。不写它，
+    // 主干就少一整条通路（eigenbackend 里是 initialMatMul + addNCBiasInplace 到每个
+    // 空间点）。这里即使 rowGlobalBuf 不够长也必须把输入清零，否则读到的是未初始化内存。
+    if (h->gEmbedInputIdx >= 0 && h->hasHead) {
+      const bool haveGlobal = nGlobal > 0 && in->rowGlobalBuf.size() >= (size_t)nGlobal;
+      if (haveGlobal) {
+        std::vector<float> global((size_t)nGlobal);
+        SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
+                                                nGlobal, false, in->symmetry);
+        if (h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
+          writeFloats(h->inputs[h->globalInputIdx], global.data(), global.size());
+        }
+        std::vector<float> emb;
+        std::string err;
+        if (kago::computeGlobalEmbedding(h->headWeights, global.data(), nGlobal, &emb, &err)) {
+          if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
+            writeFloats(h->inputs[h->gEmbedInputIdx], emb.data(), emb.size());
+          }
+          static int dbg = 0;
+          if (dbg++ < 2) {
+            fprintf(stderr, "LiteRT: global embedding nGlobal=%d emb[0..3]=%.4f %.4f %.4f %.4f\n",
+                    nGlobal, emb.size() > 0 ? emb[0] : 0.0f, emb.size() > 1 ? emb[1] : 0.0f,
+                    emb.size() > 2 ? emb[2] : 0.0f, emb.size() > 3 ? emb[3] : 0.0f);
+          }
+        } else {
+          static int warn = 0;
+          if (warn++ < 3) {
+            fprintf(stderr, "LiteRT: global embedding failed: %s\n", err.c_str());
+          }
+          if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
+            memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
+          }
+        }
+      } else {
+        static int warn = 0;
+        if (warn++ < 3) {
+          fprintf(stderr, "LiteRT: no global features, zeroing embed input (nGlobal=%d rowGlobal=%zu)\n",
+                  nGlobal, in->rowGlobalBuf.size());
+        }
+        if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
+          memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
+        }
+      }
+    } else if (nGlobal > 0 && in->rowGlobalBuf.size() >= (size_t)nGlobal &&
+               h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
+      std::vector<float> global((size_t)nGlobal);
+      SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
+                                              nGlobal, false, in->symmetry);
+      writeFloats(h->inputs[h->globalInputIdx], global.data(), global.size());
     }
 
     // Stage 2: one inference call.
@@ -962,7 +1116,50 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
     // Stage 4: postprocess. The raw buffer holds logits; no activation is applied here,
     // matching the Eigen backend, because the caller does softmax / tanh / sigmoid.
-    packRaw(h);
+    //
+    // 拆分式导出：图里只有主干，头在 .bin.gz 里。判据是"输出只有 1 个，且元素数正好等于
+    // area*cTrunk"——用形状判断而不是文件名，避免依赖各家命名习惯。
+    bool headComputed = false;
+    if (h->hasHead && h->outputTensors.size() == 1) {
+      const int area = h->nnXLen * h->nnYLen;
+      const size_t want = (size_t)area * (size_t)h->headWeights.cTrunk;
+      if (area > 0 && h->outputTensors[0].size() == want) {
+        // 调试：把主干输出落盘，供 PC 上用 Python 复现头部计算、快速试不同解释。
+        if (const char* dumpPath = getenv("KATAGO_HEAD_DUMP")) {
+          if (FILE* fp = fopen(dumpPath, "wb")) {
+            const int dmy = h->outputTensors[0].size();
+            fwrite(&dmy, sizeof(int), 1, fp);
+            fwrite(&h->nnXLen, sizeof(int), 1, fp);
+            fwrite(&h->nnYLen, sizeof(int), 1, fp);
+            fwrite(&h->headWeights.cTrunk, sizeof(int), 1, fp);
+          fwrite(h->outputTensors[0].data(), sizeof(float), dmy, fp);
+          fclose(fp);
+          }
+        }
+        std::vector<float> mask((size_t)area, 1.0f);
+        std::fill(h->raw.begin(), h->raw.end(), 0.0f);
+        kago::computeNNHead(h->headWeights, h->nnXLen, h->nnYLen,
+                            h->outputTensors[0].data(), mask.data(), (float)area,
+                            h->raw.data() + kPolicyOffset,
+                            h->raw.data() + kValueOffset,
+                            h->raw.data() + kScoreOffset,
+                            h->raw.data() + kOwnershipOffset);
+        // 这个导出没有独立的 optimistic 头，镜像 policy 即可
+        for (int i = 0; i < area + 1; i++) {
+          h->raw[kOptimisticPolicyOffset + i] = h->raw[kPolicyOffset + i];
+        }
+        headComputed = true;
+        if (!h->dumpedOutputs) {
+          h->dumpedOutputs = true;
+          fprintf(stderr, "LiteRT: split model, head computed on CPU (cTrunk=%d cP1=%d cV2=%d numScore=%d)\n",
+                  h->headWeights.cTrunk, h->headWeights.cP1,
+                  h->headWeights.cV2, h->headWeights.numScore);
+        }
+      }
+    }
+    if (!headComputed) {
+      packRaw(h);
+    }
 
     const float* raw = h->raw.data();
     const float optimism = (float)in->policyOptimism;

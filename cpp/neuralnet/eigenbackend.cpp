@@ -2192,6 +2192,29 @@ struct Model {
       maskSum,
       convWorkspace
     );
+    // 调试：dump 主干末端张量，按 (n, c, y, x) 顺序，供和外部实现逐段对拍。
+    // 这是判断"差距来自主干还是来自头"的关键一步。
+    if (const char* dbg = getenv("KATAGO_EIGEN_DUMP")) {
+      if (FILE* fp = fopen(dbg, "wb")) {
+        const int C = trunkBuf->dimension(0);
+        const int X = trunkBuf->dimension(1);
+        const int Y = trunkBuf->dimension(2);
+        const int N = trunkBuf->dimension(3);
+        int hdr[4] = {C, X, Y, N};
+        fwrite(hdr, sizeof(int), 4, fp);
+        for (int n = 0; n < N; n++) {
+          for (int c = 0; c < C; c++) {
+            for (int y = 0; y < Y; y++) {
+              for (int x = 0; x < X; x++) {
+                float v = (*trunkBuf)(c, x, y, n);
+                fwrite(&v, sizeof(float), 1, fp);
+              }
+            }
+          }
+        }
+        fclose(fp);
+      }
+    }
     policyHead.apply(
       handle,
       scratch,
@@ -2213,6 +2236,28 @@ struct Model {
       maskSum,
       convWorkspace
     );
+
+    // 调试：dump 头的三路输出，和 PC 上的 Python 复现逐个对拍。
+    // value/score/ownership 是 policy 之外的另外两个头，必须分开验，否则
+    // 胜率算错会反过来污染 policy 的对拍结论。
+    if (const char* outDump = getenv("KATAGO_EIGEN_OUT_DUMP")) {
+      if (FILE* fp = fopen(outDump, "wb")) {
+        const int nv = value->dimension(0);
+        const int ns = scoreValue->dimension(0);
+        const int OX = ownership->dimension(1);
+        const int OY = ownership->dimension(2);
+        int hdr[5] = {nv, ns, OX, OY, 0};
+        fwrite(hdr, sizeof(int), 5, fp);
+        for (int n = 0; n < value->dimension(1); n++)
+          for (int i = 0; i < nv; i++) { float v = (*value)(i, n); fwrite(&v, sizeof(float), 1, fp); }
+        for (int n = 0; n < scoreValue->dimension(1); n++)
+          for (int i = 0; i < ns; i++) { float v = (*scoreValue)(i, n); fwrite(&v, sizeof(float), 1, fp); }
+        for (int n = 0; n < ownership->dimension(3); n++)
+          for (int y = 0; y < OY; y++)
+            for (int x = 0; x < OX; x++) { float v = (*ownership)(0, x, y, n); fwrite(&v, sizeof(float), 1, fp); }
+        fclose(fp);
+      }
+    }
   }
 };
 
