@@ -131,6 +131,13 @@ struct ComputeHandle {
   int numGlobalFeatures = 0;
   bool useNHWC = true;
 
+  // Which graph input carries which tensor. The export order is not stable across
+  // converters: a TFLite graph converted from a Keras/quantized export can carry extra
+  // inputs (a padded global tensor, mask normalisation scalars) ahead of the spatial one,
+  // so inputs are matched by element count rather than by position. -1 when absent.
+  int spatialInputIdx = -1;
+  int globalInputIdx = -1;
+
   bool pytorchLayout = false;
   int numPolicyChannels = 1;
   std::vector<std::string> outputNames;
@@ -145,6 +152,7 @@ struct ComputeHandle {
   // Keeping the graph's own tensor boundaries is what lets packRaw tell the
   // policy tensor from the value tensor.
   std::vector<std::vector<float>> outputTensors;
+  bool dumpedOutputs = false;
 };
 
 struct InputBuffers {};

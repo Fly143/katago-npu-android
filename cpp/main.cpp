@@ -219,25 +219,22 @@ int main(int argc, const char* const* argv) {
     return 0;
   }
 
-#if defined(OS_IS_WINDOWS)
-  //On windows, uncaught exceptions reaching toplevel don't normally get printed out,
-  //so explicitly catch everything and print
-  int result;
-  try {
-    result = handleSubcommand(cmdArg, args);
-  }
-  catch(std::exception& e) {
-    cerr << "Uncaught exception: " << e.what() << endl;
-    return 1;
-  }
-  catch(...) {
-    cerr << "Uncaught exception that is not a std::exception... exiting due to unknown error" << endl;
-    return 1;
-  }
-  return result;
-#else
-  return handleSubcommand(cmdArg, args);
-#endif
+// An engine launched as a subprocess must fail with a message and a nonzero status, not
+// with SIGABRT: the host app only reads stderr, so an uncaught exception takes the engine
+// down without anything explaining why the model would not load.
+int result;
+try {
+  result = handleSubcommand(cmdArg, args);
+}
+catch(std::exception& e) {
+  cerr << "Uncaught exception: " << e.what() << endl;
+  return 1;
+}
+catch(...) {
+  cerr << "Uncaught exception that is not a std::exception... exiting due to unknown error" << endl;
+  return 1;
+}
+return result;
 }
 
 

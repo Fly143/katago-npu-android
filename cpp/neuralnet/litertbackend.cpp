@@ -7,6 +7,8 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,6 +43,15 @@ std::string envOrEmpty(const char* name) {
 bool fileExists(const std::string& p) {
   std::ifstream f(p, std::ios::binary);
   return (bool)f;
+}
+
+// Directory the running executable was loaded from. Used to find the vendor libraries when
+// this engine is dropped into an app that launches it by path and controls the environment.
+std::string selfExePath() {
+  char buf[4096];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return std::string();
+  return std::string(buf, (size_t)n);
 }
 
 std::string dirOf(const std::string& p) {
@@ -543,10 +554,25 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   // compiler plugin turns a graph into an accelerator-executable one. The plugin is
   // only shipped in the _jit NPU runtime archive; without it LiteRtCreateCompiledModel
   // fails for every graph, including trivial ones, and QNN is never reached.
+  // Where the vendor libraries live. The order matters when this engine is dropped into an
+  // app that launches it by path: the env var wins, then a litert/ subdirectory beside the
+  // executable (self-contained bundle, no environment needed), then the executable's own
+  // directory, then the model's directory.
+  auto hasFile = [](const std::string& dir, const char* name) {
+    struct stat st;
+    return !dir.empty() && stat((dir + "/" + name).c_str(), &st) == 0;
+  };
+  const std::string exeDir = dirOf(selfExePath());
+  const std::string modelDir = dirOf(loadedModel->graphPath);
   std::string dispatchDir = envOrEmpty("LITERT_DISPATCH_LIB_DIR");
-  if(dispatchDir.empty()) dispatchDir = dirOf(loadedModel->graphPath);
+  if (dispatchDir.empty() && hasFile(exeDir + "/litert", "libLiteRtDispatch_Qualcomm.so"))
+    dispatchDir = exeDir + "/litert";
+  if (dispatchDir.empty() && hasFile(exeDir, "libLiteRtDispatch_Qualcomm.so")) dispatchDir = exeDir;
+  if (dispatchDir.empty() && hasFile(modelDir, "libLiteRtDispatch_Qualcomm.so")) dispatchDir = modelDir;
+  if (dispatchDir.empty()) dispatchDir = modelDir;
+
   std::string pluginDir = envOrEmpty("LITERT_COMPILER_PLUGIN_LIB_DIR");
-  if(pluginDir.empty()) pluginDir = dispatchDir;
+  if (pluginDir.empty()) pluginDir = dispatchDir;
 
   LiteRtEnvOption opts[2];
   opts[0].tag = kLiteRtEnvOptionTagCompilerPluginLibraryDir;
@@ -730,6 +756,31 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     h->inputs.push_back(slot);
   }
 
+  // Match inputs by element count instead of trusting the export order. A quantized
+  // export can put a padded global tensor and mask-normalisation scalars ahead of the
+  // spatial tensor; feeding by position then writes the board into a 256-element tensor.
+  {
+    const size_t spatialCount = (size_t)h->nnXLen * (size_t)h->nnYLen * (size_t)h->numSpatialFeatures;
+    for (size_t i = 0; i < h->inputs.size(); i++) {
+      const size_t esize = elementSize(h->inputs[i].elementType);
+      const size_t count = esize > 0 ? h->inputs[i].size / esize : 0;
+      if (h->spatialInputIdx < 0 && count == spatialCount && spatialCount > 0) {
+        h->spatialInputIdx = (int)i;
+        continue;
+      }
+      if (h->globalInputIdx < 0 && count == (size_t)h->numGlobalFeatures && h->numGlobalFeatures > 0) {
+        h->globalInputIdx = (int)i;
+        continue;
+      }
+      // Anything left is a constant the export left dangling as an input. Zero it once
+      // here: the graph was converted expecting these to be bound, and uninitialised
+      // host memory would make every run read whatever was last in the buffer.
+      if (h->inputs[i].host != nullptr && esize > 0) {
+        memset(h->inputs[i].host, 0, h->inputs[i].size);
+      }
+    }
+  }
+
   LiteRtParamIndex numOutputs = 0;
   require(LiteRtGetNumSignatureOutputs(signature, &numOutputs), "LiteRtGetNumSignatureOutputs");
   for (LiteRtParamIndex i = 0; i < numOutputs; i++) {
@@ -796,7 +847,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
   (void)buffers;
   if (numBatchEltsFilled < 1) throw std::runtime_error("LiteRT: getOutput called with an empty batch");
-  if (h->inputs.size() < 2) throw std::runtime_error("LiteRT: graph has fewer than 2 inputs");
+  if (h->spatialInputIdx < 0) throw std::runtime_error("LiteRT: graph has no input shaped like the board");
   if (h->outputs.empty()) throw std::runtime_error("LiteRT: graph has no outputs");
   if ((int)outputs.size() < numBatchEltsFilled) {
     throw std::runtime_error("LiteRT: " + std::to_string(numBatchEltsFilled) +
@@ -825,13 +876,19 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     std::vector<float> spatial((size_t)area * h->numSpatialFeatures);
     SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen,
                                             h->nnXLen, h->numSpatialFeatures, h->useNHWC, in->symmetry);
-    writeFloats(h->inputs[0], spatial.data(), spatial.size());
+    // A tensor the accelerator owns has no host mapping; those are the dangling inputs an
+    // export can leave behind, already bound by the runtime. Writing would throw.
+    if (h->inputs[h->spatialInputIdx].host != nullptr) {
+      writeFloats(h->inputs[h->spatialInputIdx], spatial.data(), spatial.size());
+    }
 
     if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
       std::vector<float> global((size_t)h->numGlobalFeatures);
       SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
                                               h->numGlobalFeatures, false, in->symmetry);
-      writeFloats(h->inputs[1], global.data(), global.size());
+      if (h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
+        writeFloats(h->inputs[h->globalInputIdx], global.data(), global.size());
+      }
     }
 
     // Stage 2: one inference call.
@@ -849,6 +906,31 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       const size_t count = h->outputs[i].size / esize;
       h->outputTensors[i].assign(count, 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
+    }
+
+    // One-shot structural dump of the raw graph outputs. A converted graph does not
+    // advertise which channel is the policy and which is the value; printing per-channel
+    // statistics for the first inference is what identifies the layout without guessing.
+    if (getenv("KATAGO_LITERT_DUMP_OUTPUT") != nullptr && !h->dumpedOutputs) {
+      h->dumpedOutputs = true;
+      const int board = h->nnXLen * h->nnYLen;
+      for (size_t t2 = 0; t2 < h->outputTensors.size(); t2++) {
+        const std::vector<float>& v = h->outputTensors[t2];
+        if (v.empty() || board <= 0) continue;
+        const int ch = (int)(v.size() / (size_t)board);
+        double gmn = 0.0, gmx = -1e30;
+        for (size_t k = 0; k < v.size(); k++) { gmn = std::min(gmn, (double)v[k]); gmx = std::max(gmx, (double)v[k]); }
+        fprintf(stderr, "LiteRT out dump: tensor %zu count=%zu  implies %d channel(s) x %d board, min=%.4f max=%.4f\n",
+                t2, v.size(), ch, board, gmn, (double)gmx);
+        // Per-channel means: a policy channel averages near a constant, a value channel
+        // sits off zero, and a trunk feature map fills 256 unrelated channels.
+        const int show = ch > 12 ? 12 : ch;
+        for (int c = 0; c < show; c++) {
+          double s = 0.0; float mn = 1e30f, mx = -1e30f;
+          for (int p = 0; p < board; p++) { const float x = v[(size_t)c * board + p]; s += x; mn = std::min(mn, x); mx = std::max(mx, x); }
+          fprintf(stderr, "  ch%-4d mean=%9.5f min=%9.5f max=%9.5f\n", c, (double)(s / board), (double)mn, (double)mx);
+        }
+      }
     }
 
     // Stage 4: postprocess. The raw buffer holds logits; no activation is applied here,
