@@ -220,9 +220,10 @@ std::string getRuntimeBackendDetail(ConfigParser& cfg) {
 }
 
 NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) {
-  // All three backends are fixed-shape (the graphs are compiled for one board
-  // size), so one policy covers them.
-  return NeuralNet::BatchPolicy::FixedShape;
+  // All three backends are fixed-shape (the graphs are compiled for one board size)
+  // and take one row at a time, so one policy covers them. CpuLocal keeps the batch at 1
+  // regardless of concurrency and gets parallelism from server threads.
+  return NeuralNet::BatchPolicy::CpuLocal;
 }
 
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {

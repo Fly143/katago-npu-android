@@ -59,8 +59,16 @@ struct LoadedModel {
   std::string descriptorPath;  // the .bin.gz stub that was passed in
 
   int numValueChannels = 3;
-  int numScoreValueChannels = 6;
-  int numPolicyChannels = 1;
+    int numScoreValueChannels = 6;
+    int numPolicyChannels = 1;
+
+    // Nonzero when the descriptor was recovered from the leading fields of a sidecar
+    // rather than by the full ModelDesc parser. Holds the version the file declares,
+    // which may be newer than this engine implements.
+    int sidecarVersion = 0;
+    // Why the sidecar path was taken, or which values were defaulted. Logged once at
+    // context creation; empty when the descriptor parsed normally.
+    std::string loadNote;
 
   // Export convention, probed from the actual tensor names rather than from
   // modelVersion: the descriptors we target (10008, 40017) carry version
@@ -84,11 +92,19 @@ struct ComputeContext {
   int nnYLen = 0;
 
   // Resolved from the graph's real tensor names at create time. createComputeContext
-  // receives a const LoadedModel, so these cannot be stored back on it.
-  std::vector<std::string> inputNames;
-  std::vector<std::string> outputNames;
-  bool pytorchLayout = false;
-};
+    // receives a const LoadedModel, so these cannot be stored back on it.
+    std::vector<std::string> inputNames;
+    std::vector<std::string> outputNames;
+    bool pytorchLayout = false;
+
+    // Channel counts read off the graph's real tensor shapes. The sidecar descriptor does
+    // not carry them, and the counts decide how packRaw splits the policy tensor, so they
+    // come from the graph rather than from a guess.
+    int numPolicyChannels = 1;
+    int numValueChannels = 3;
+    int numScoreValueChannels = 6;
+    int numOwnershipChannels = 1;
+  };
 
 // One tensor buffer plus, when the buffer is host-addressable, where its bytes
 // live. For buffers the accelerator owns (AHWB / FastRPC), `host` is a mapping

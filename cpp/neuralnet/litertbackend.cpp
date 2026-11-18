@@ -6,14 +6,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "../core/logger.h"
 #include "../neuralnet/desc.h"
+#include "../neuralnet/modelversion.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/sidecardesc.h"
+
+// Not part of the public C API, but exported by libLiteRt.so and needed to see why
+// LiteRtCreateCompiledModel fails: the compiler's own diagnostics are logged at debug
+// level, which is below the default threshold and otherwise lost.
+#include "litert/c/internal/litert_logging.h"
 
 namespace NeuralNetLiteRT {
 
@@ -82,6 +90,83 @@ const char* elementTypeName(LiteRtElementType t) {
     default: return "other";
   }
 }
+
+// Logs the model's signature tensors with their real shapes. Gated by
+// KATAGO_LITERT_DUMP because it is a diagnostic, not part of normal operation: a
+// graph that fails to compile still has a readable signature, and that is often the
+// only clue why. Writes to stderr rather than through Logger, which is null in GTP
+// mode and would swallow it.
+void logModelIO(LiteRtModel model) {
+  LiteRtParamIndex numSubgraphs = 0;
+  if(LiteRtGetNumModelSubgraphs(model, &numSubgraphs) != kLiteRtStatusOk || numSubgraphs == 0) {
+    fprintf(stderr, "LiteRT dump: model has no subgraph\n");
+    return;
+  }
+  LiteRtParamIndex mainIdx = 0;
+  const bool haveMain = (LiteRtGetMainModelSubgraphIndex(model, &mainIdx) == kLiteRtStatusOk);
+  for(LiteRtParamIndex s = 0; s < numSubgraphs; s++) {
+    LiteRtSubgraph sg = nullptr;
+    if(LiteRtGetModelSubgraph(model, s, &sg) != kLiteRtStatusOk || sg == nullptr) continue;
+    const char* sgName = nullptr;
+    LiteRtGetSubgraphName(sg, &sgName);
+    fprintf(stderr, "LiteRT dump: subgraph %u '%s'%s\n", (unsigned)s, sgName != nullptr ? sgName : "?",
+            (haveMain && s == mainIdx) ? " (main)" : "");
+
+    LiteRtParamIndex numOps = 0;
+    if(LiteRtGetNumSubgraphOps(sg, &numOps) == kLiteRtStatusOk) {
+      int hist[512];
+      for(int k = 0; k < 512; k++) hist[k] = 0;
+      for(LiteRtParamIndex k = 0; k < numOps; k++) {
+        LiteRtOp op = nullptr;
+        if(LiteRtGetSubgraphOp(sg, k, &op) != kLiteRtStatusOk || op == nullptr) continue;
+        LiteRtOpCode code;
+        if(LiteRtGetOpCode(op, &code) != kLiteRtStatusOk) continue;
+        const int c = (int)code;
+        if(c >= 0 && c < 512) hist[c]++;
+      }
+      fprintf(stderr, "LiteRT dump:   ops=%u :", (unsigned)numOps);
+      for(int k = 0; k < 512; k++) {
+        if(hist[k] > 0) fprintf(stderr, " %d x%d", k, hist[k]);
+      }
+      fprintf(stderr, "\n");
+    }
+    for(int pass = 0; pass < 2; pass++) {
+      const bool isInput = (pass == 0);
+      LiteRtParamIndex n = 0;
+      LiteRtStatus st =
+        isInput ? LiteRtGetNumSubgraphInputs(sg, &n) : LiteRtGetNumSubgraphOutputs(sg, &n);
+      if(st != kLiteRtStatusOk) continue;
+      for(LiteRtParamIndex i = 0; i < n; i++) {
+        LiteRtTensor tensor = nullptr;
+        LiteRtStatus tst =
+          isInput ? LiteRtGetSubgraphInput(sg, i, &tensor) : LiteRtGetSubgraphOutput(sg, i, &tensor);
+        if(tst != kLiteRtStatusOk || tensor == nullptr) {
+          fprintf(stderr, "LiteRT dump:   %s %u (no tensor)\n", isInput ? "in " : "out", (unsigned)i);
+          continue;
+        }
+        const char* nm = nullptr;
+        LiteRtGetTensorName(tensor, &nm);
+        std::string shape;
+        LiteRtRankedTensorType rtt;
+        rtt.element_type = kLiteRtElementTypeNone;
+        if(LiteRtGetRankedTensorType(tensor, &rtt) == kLiteRtStatusOk) {
+          shape = std::string(elementTypeName(rtt.element_type)) + "[";
+          for(unsigned int d = 0; d < rtt.layout.rank; d++) {
+            if(d) shape += ",";
+            shape += std::to_string(rtt.layout.dimensions[d]);
+          }
+          shape += "]";
+        }
+        else shape = "(unranked)";
+        fprintf(stderr, "LiteRT dump:   %s %u %s %s\n", isInput ? "in " : "out", (unsigned)i,
+                nm != nullptr ? nm : "?", shape.c_str());
+      }
+    }
+  }
+}
+
+
+
 
 const char* bufferTypeName(LiteRtTensorBufferType t) {
   switch (t) {
@@ -340,8 +425,11 @@ std::string getRuntimeBackendDetail(ConfigParser& cfg) { (void)cfg; return "lite
 
 NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) {
   (void)cfg;
-  // Graphs are compiled for one board size, so batching beyond 1 is not free.
-  return NeuralNet::BatchPolicy::FixedShape;
+  // The graph is compiled for batch 1 and the accelerator takes one row at a time, so
+  // asking for more only makes the engine pad. CpuLocal keeps the batch at 1 regardless
+  // of concurrency and gets parallelism from server threads instead, which is how this
+  // backend scales.
+  return NeuralNet::BatchPolicy::CpuLocal;
 }
 
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
@@ -352,11 +440,62 @@ int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxBySe
 
 LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256) {
   auto model = std::make_unique<LoadedModel>();
-  ModelDesc::loadFromFileMaybeGZipped(file, model->desc, expectedSha256);
+
+  // The full parser is tried first and kept as the normal path: complete descriptors
+  // keep upstream's exact behaviour, including its own validation.
+  bool parsed = false;
+  std::string fullErr;
+  try {
+    ModelDesc::loadFromFileMaybeGZipped(file, model->desc, expectedSha256);
+    parsed = true;
+  }
+  catch(const std::exception& e) {
+    fullErr = e.what();
+  }
+
+  if(!parsed) {
+    // Sidecar descriptors carry only the leading fields, and their version belongs to a
+    // newer format than this engine implements, so the full parser rejects them. Recover
+    // what is there; the graph supplies the rest in createComputeContext.
+    SidecarDesc::Header hdr;
+    std::string sidecarErr;
+    if(!SidecarDesc::readHeader(file, hdr, sidecarErr)) {
+      throw std::runtime_error(
+        "Neural net: cannot parse descriptor " + file + ": " + fullErr +
+        " | sidecar read failed: " + sidecarErr
+      );
+    }
+
+    model->sidecarVersion = hdr.version;
+    model->desc.name = hdr.name;
+    // Head layout is gated on modelVersion, and every sidecar we handle is a modern
+    // graph. Report the newest version this engine implements; the file's own number
+    // would read as "newer than supported" everywhere else in the engine.
+    model->desc.modelVersion = NNModelVersion::defaultModelVersion;
+    model->desc.numInputChannels = hdr.numInputChannels;
+    model->desc.numInputGlobalChannels = hdr.numInputGlobalChannels;
+    model->desc.metaEncoderVersion = 0;
+    model->desc.numInputMetaChannels = NNModelVersion::getNumInputMetaChannels(0);
+    model->desc.numValueChannels = 3;
+    model->desc.numScoreValueChannels = 6;
+    model->desc.numOwnershipChannels = 1;
+    // Refined from the graph's real policy tensor in createComputeContext.
+    model->desc.numPolicyChannels = 1;
+    // The sidecar has no room for the post-processing multipliers, so the built-in
+    // defaults apply, exactly as they do for descriptors older than version 13.
+    model->desc.postProcessParams = ModelPostProcessParams();
+    // There is no layer structure to walk; the summary getters read these instead.
+    model->desc.archSummary.present = true;
+
+    model->loadNote =
+      "descriptor recovered from the sidecar header, which declares version " +
+      std::to_string(hdr.version) + "; the full parse reported: " + fullErr;
+  }
+
   model->descriptorPath = file;
   model->graphPath = siblingTflite(file);
 
-  if (!fileExists(model->graphPath)) {
+  if(!fileExists(model->graphPath)) {
     throw std::runtime_error("Neural net: LiteRT backend needs a sibling graph, but " + model->graphPath +
                              " does not exist");
   }
@@ -383,39 +522,77 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
 
   auto ctx = std::make_unique<ComputeContext>();
 
-  // Where libLiteRt dlopen's the vendor dispatch library from. Default to the
-  // model's own directory: on device the model, the dispatch library and the
-  // QNN runtime are normally pushed together.
+  // KATAGO_LITERT_VERBOSE=1 raises LiteRT's log threshold. Without it the compiler's
+  // diagnostics for a failed LiteRtCreateCompiledModel are logged below the default
+  // level and never reach logcat, so the failure has no visible cause.
+  if(getenv("KATAGO_LITERT_VERBOSE") != nullptr) {
+    // A real logger is required: passing nullptr to LiteRtSetMinLoggerSeverity is
+    // rejected, and the default threshold then hides the compiler's diagnostics.
+    LiteRtLogger lg = nullptr;
+    if(LiteRtCreateLogger(&lg) == kLiteRtStatusOk && lg != nullptr) {
+      LiteRtSetMinLoggerSeverity(lg, kLiteRtLogSeverityVerbose);
+      LiteRtSetDefaultLogger(lg);
+    }
+  }
+
+  // Where libLiteRt dlopen's the vendor libraries from. Default to the model's own
+  // directory: on device the model, the dispatch library and the QNN runtime are
+  // normally pushed together.
+  //
+  // Two separate directories, not one: the dispatch library runs the graph, the
+  // compiler plugin turns a graph into an accelerator-executable one. The plugin is
+  // only shipped in the _jit NPU runtime archive; without it LiteRtCreateCompiledModel
+  // fails for every graph, including trivial ones, and QNN is never reached.
   std::string dispatchDir = envOrEmpty("LITERT_DISPATCH_LIB_DIR");
-  if (dispatchDir.empty()) dispatchDir = dirOf(loadedModel->graphPath);
+  if(dispatchDir.empty()) dispatchDir = dirOf(loadedModel->graphPath);
+  std::string pluginDir = envOrEmpty("LITERT_COMPILER_PLUGIN_LIB_DIR");
+  if(pluginDir.empty()) pluginDir = dispatchDir;
 
-  LiteRtEnvOption opt;
-  opt.tag = kLiteRtEnvOptionTagDispatchLibraryDir;
-  opt.value.type = kLiteRtAnyTypeString;
-  opt.value.str_value = dispatchDir.c_str();
+  LiteRtEnvOption opts[2];
+  opts[0].tag = kLiteRtEnvOptionTagCompilerPluginLibraryDir;
+  opts[0].value.type = kLiteRtAnyTypeString;
+  opts[0].value.str_value = pluginDir.c_str();
+  opts[1].tag = kLiteRtEnvOptionTagDispatchLibraryDir;
+  opts[1].value.type = kLiteRtAnyTypeString;
+  opts[1].value.str_value = dispatchDir.c_str();
 
-  require(LiteRtCreateEnvironment(1, &opt, &ctx->env), "LiteRtCreateEnvironment");
+  require(LiteRtCreateEnvironment(2, opts, &ctx->env), "LiteRtCreateEnvironment");
 
   require(LiteRtCreateModelFromFile(ctx->env, loadedModel->graphPath.c_str(), &ctx->model),
           "LiteRtCreateModelFromFile");
 
+  if(getenv("KATAGO_LITERT_DUMP") != nullptr) logModelIO(ctx->model);
+
   require(LiteRtCreateOptions(&ctx->options), "LiteRtCreateOptions");
   // NPU only. CPU is the fallback, and it is reachable without going through
   // this backend at all (hybrid dispatches to Eigen for that).
-  require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorNpu),
-          "LiteRtSetOptionsHardwareAccelerators(Npu)");
+  //
+  // KATAGO_LITERT_FORCE_CPU compiles with the default accelerator set instead, which
+  // separates "the NPU path cannot compile this graph" from "the graph cannot compile".
+  if(getenv("KATAGO_LITERT_FORCE_CPU") != nullptr) {
+    // Diagnostic: compile for the CPU so a failure here means the graph itself is the
+    // problem, not the NPU path.
+    require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorCpu),
+            "LiteRtSetOptionsHardwareAccelerators(Cpu)");
+  }
+  else {
+    require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorNpu),
+            "LiteRtSetOptionsHardwareAccelerators(Npu)");
+  }
 
   require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
           "LiteRtCreateCompiledModel");
 
   bool fully = false;
-  if (LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk && logger != nullptr) {
-    logLine(logger, "LiteRT: compiled " + loadedModel->graphPath + ", fully accelerated: " +
-                      (fully ? "yes" : "no"));
+  if (LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk) {
+    // stderr rather than Logger: logger is null in GTP mode, and this is the one line that
+    // says whether the graph is on the accelerator or partly on the CPU.
+    fprintf(stderr, "LiteRT: compiled %s, fully accelerated: %s\n", loadedModel->graphPath.c_str(),
+            fully ? "yes" : "no");
     if (!fully) {
-      logLine(logger,
+      fprintf(stderr,
               "LiteRT: warning: the graph is only partly on the NPU; some ops fell back to the CPU. "
-              "Check that libLiteRtDispatch_Qualcomm.so matches this SoC's Hexagon version.");
+              "Check that libLiteRtDispatch_Qualcomm.so matches this SoC's Hexagon version.\n");
     }
   }
   ctx->acceleratorName = "NPU";
@@ -450,21 +627,56 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   }
 
   // PyTorch exports name outputs output_*; ONNX exports use Output*.
-  // PyTorch exports name outputs output_*; ONNX exports use Output*.
   ctx->pytorchLayout = !ctx->outputNames.empty() && ctx->outputNames[0].rfind("output_", 0) == 0;
 
-  if (logger != nullptr) {
+  // The policy channel count comes off the graph, not the descriptor: a sidecar
+  // descriptor has no room for it, and packRaw needs it to split the policy tensor into
+  // policy and optimistic policy. Output 0 is the policy tensor in both conventions, and
+  // its element count is channels * (area + 1).
+  {
+    const int plane = nnXLen * nnYLen + 1;
+    LiteRtTensor tensor = nullptr;
+    bool haveShape = false;
+    if(plane > 0 && LiteRtGetSignatureOutputTensorByIndex(signature, 0, &tensor) == kLiteRtStatusOk &&
+       tensor != nullptr) {
+      LiteRtRankedTensorType rtt;
+      rtt.element_type = kLiteRtElementTypeNone;
+      if(LiteRtGetRankedTensorType(tensor, &rtt) == kLiteRtStatusOk && rtt.layout.rank > 0) {
+        int64_t count = 1;
+        haveShape = true;
+        for(unsigned int d = 0; d < rtt.layout.rank; d++) {
+          if(rtt.layout.dimensions[d] <= 0) { haveShape = false; break; }
+          count *= (int64_t)rtt.layout.dimensions[d];
+        }
+        if(haveShape && count > 0 && (count % plane) == 0) {
+          const int64_t channels = count / plane;
+          if(channels >= 1 && channels <= 8) ctx->numPolicyChannels = (int)channels;
+        }
+        else {
+          haveShape = false;
+        }
+      }
+    }
+    if(!haveShape && logger != nullptr) {
+      logLine(logger,
+              "LiteRT: could not read a static shape for the policy output; assuming 1 policy channel");
+    }
+  }
+
+  if(logger != nullptr) {
     std::string inNames, outNames;
-    for (size_t i = 0; i < ctx->inputNames.size(); i++) {
-      if (i) inNames += ", ";
+    for(size_t i = 0; i < ctx->inputNames.size(); i++) {
+      if(i) inNames += ", ";
       inNames += ctx->inputNames[i];
     }
-    for (size_t i = 0; i < ctx->outputNames.size(); i++) {
-      if (i) outNames += ", ";
+    for(size_t i = 0; i < ctx->outputNames.size(); i++) {
+      if(i) outNames += ", ";
       outNames += ctx->outputNames[i];
     }
     logLine(logger, "LiteRT: " + std::string(ctx->pytorchLayout ? "pytorch" : "onnx") + " layout, inputs [" +
                       inNames + "], outputs [" + outNames + "]");
+    logLine(logger, "LiteRT: policy channels " + std::to_string(ctx->numPolicyChannels));
+    if(!loadedModel->loadNote.empty()) logLine(logger, "LiteRT: " + loadedModel->loadNote);
   }
 
   return ctx.release();
@@ -499,7 +711,9 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   h->numGlobalFeatures = loadedModel->desc.numInputGlobalChannels;
   h->useNHWC = inputsUseNHWC;
   h->pytorchLayout = context->pytorchLayout;
-  h->numPolicyChannels = loadedModel->numPolicyChannels;
+  // From the graph's real policy tensor, resolved at context creation. The sidecar
+  // descriptor does not carry a channel count, and packRaw depends on this one.
+  h->numPolicyChannels = context->numPolicyChannels;
   h->outputNames = context->outputNames;
 
   // One signature, one subgraph: the graphs we export are batch-1 and single.
@@ -574,98 +788,108 @@ void freeInputBuffers(InputBuffers* buffers) { delete buffers; }
 
 void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, NNResultBuf** inputBufs,
                std::vector<NNOutput*>& outputs) {
-  (void)buffers;
+  // LiteRT's Qualcomm dispatch registers a handle's tensor buffers with the QNN context on
+  // every run. Two handles registering concurrently makes QNN reject the second as a
+  // duplicate memory handle, so runs are serialized.
+  static std::mutex runMutex;
+  std::lock_guard<std::mutex> runLock(runMutex);
 
-  // Fixed-shape graphs are batch-1; a larger batch would need a different graph.
-  if (numBatchEltsFilled != 1) {
-    throw std::runtime_error("LiteRT: this backend is batch-1 only, got " + std::to_string(numBatchEltsFilled));
-  }
+  (void)buffers;
+  if (numBatchEltsFilled < 1) throw std::runtime_error("LiteRT: getOutput called with an empty batch");
   if (h->inputs.size() < 2) throw std::runtime_error("LiteRT: graph has fewer than 2 inputs");
   if (h->outputs.empty()) throw std::runtime_error("LiteRT: graph has no outputs");
-
-  NNResultBuf* in = inputBufs[0];
-
-  // Stage 1: apply the requested symmetry to the input features. Done here
-  // rather than by the accelerator so the graph stays small and identical for
-  // all eight symmetries.
-  std::vector<float> spatial((size_t)h->nnXLen * h->nnYLen * h->numSpatialFeatures);
-  SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen, h->nnXLen,
-                                          h->numSpatialFeatures, h->useNHWC, in->symmetry);
-  writeFloats(h->inputs[0], spatial.data(), spatial.size());
-
-  if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
-    std::vector<float> global((size_t)h->numGlobalFeatures);
-    SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1, h->numGlobalFeatures,
-                                            false, in->symmetry);
-    writeFloats(h->inputs[1], global.data(), global.size());
+  if ((int)outputs.size() < numBatchEltsFilled) {
+    throw std::runtime_error("LiteRT: " + std::to_string(numBatchEltsFilled) +
+                             " rows requested but only " + std::to_string(outputs.size()) +
+                             " output slots available");
   }
 
-  // Stage 2: one inference call.
   std::vector<LiteRtTensorBuffer> inBufs;
   inBufs.reserve(h->inputs.size());
-  for (size_t i = 0; i < h->inputs.size(); i++) inBufs.push_back(h->inputs[i].buffer);
+  for(size_t i = 0; i < h->inputs.size(); i++) inBufs.push_back(h->inputs[i].buffer);
 
   std::vector<LiteRtTensorBuffer> outBufs;
   outBufs.reserve(h->outputs.size());
-  for (size_t i = 0; i < h->outputs.size(); i++) outBufs.push_back(h->outputs[i].buffer);
-
-  require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(), inBufs.data(),
-                                 outBufs.size(), outBufs.data()),
-          "LiteRtRunCompiledModel");
-
-  // Stage 3: read the outputs back as floats, one vector per graph output in
-  // graph order. Keeping them separate (rather than concatenating) is what lets
-  // packRaw tell the policy tensor from the value tensor.
-  h->outputTensors.assign(h->outputs.size(), std::vector<float>());
-  for (size_t i = 0; i < h->outputs.size(); i++) {
-    const size_t esize = elementSize(h->outputs[i].elementType);
-    if (esize == 0) continue;
-    const size_t count = h->outputs[i].size / esize;
-    h->outputTensors[i].assign(count, 0.0f);
-    readFloats(h->outputs[i], h->outputTensors[i].data(), count);
-  }
-
-  // Stage 4: inverse symmetry and postprocessing. The raw buffer holds logits;
-  // no activation is applied here, matching the Eigen backend, because the
-  // caller does softmax / tanh / sigmoid.
-  packRaw(h);
+  for(size_t i = 0; i < h->outputs.size(); i++) outBufs.push_back(h->outputs[i].buffer);
 
   const int area = h->nnXLen * h->nnYLen;
-  const float* raw = h->raw.data();
-  const float optimism = (float)in->policyOptimism;
 
-  if ((int)h->policy.size() != area) h->policy.resize(area);
-  for (int point = 0; point < area; point++) {
-    h->policy[point] = raw[kPolicyOffset + point] +
-                       (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
-  }
+  // The graph is compiled for batch 1, so a multi-row request is served one row at a
+  // time. CpuLocal pins nnMaxBatchSize to 2, which is what makes this reachable.
+  for (int row = 0; row < numBatchEltsFilled; row++) {
+    NNResultBuf* in = inputBufs[row];
 
-  NNOutput& out = *outputs[0];
-  SymmetryHelpers::copyOutputsWithSymmetry(h->policy.data(), out.policyProbs, 1, h->nnYLen, h->nnXLen,
-                                           in->symmetry);
+    // Stage 1: apply the requested symmetry to the input features. Done here rather
+    // than by the accelerator so the graph stays small and identical for all eight
+    // symmetries.
+    std::vector<float> spatial((size_t)area * h->numSpatialFeatures);
+    SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen,
+                                            h->nnXLen, h->numSpatialFeatures, h->useNHWC, in->symmetry);
+    writeFloats(h->inputs[0], spatial.data(), spatial.size());
 
-  // pass is the last policy entry, not a separate tensor.
-  out.policyProbs[area] = raw[kPolicyOffset + area] +
-                          (raw[kOptimisticPolicyOffset + area] - raw[kPolicyOffset + area]) * optimism;
+    if (h->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)h->numGlobalFeatures) {
+      std::vector<float> global((size_t)h->numGlobalFeatures);
+      SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
+                                              h->numGlobalFeatures, false, in->symmetry);
+      writeFloats(h->inputs[1], global.data(), global.size());
+    }
 
-  out.whiteWinProb = raw[kValueOffset + 0];
-  out.whiteLossProb = raw[kValueOffset + 1];
-  out.whiteNoResultProb = raw[kValueOffset + 2];
-  out.whiteScoreMean = raw[kScoreOffset + 0];
-  out.whiteScoreMeanSq = raw[kScoreOffset + 1];
-  out.whiteLead = raw[kScoreOffset + 2];
-  out.varTimeLeft = raw[kScoreOffset + 3];
-  out.shorttermWinlossError = raw[kScoreOffset + 4];
-  out.shorttermScoreError = raw[kScoreOffset + 5];
-  out.nnXLen = h->nnXLen;
-  out.nnYLen = h->nnYLen;
-  out.policyOptimismUsed = (float)in->policyOptimism;
+    // Stage 2: one inference call.
+    require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(),
+                                   inBufs.data(), outBufs.size(), outBufs.data()),
+            "LiteRtRunCompiledModel");
 
-  if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
-    SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1, h->nnYLen, h->nnXLen,
+    // Stage 3: read the outputs back as floats, one vector per graph output in graph
+    // order. Keeping them separate rather than concatenating is what lets packRaw tell
+    // the policy tensor from the value tensor.
+    h->outputTensors.assign(h->outputs.size(), std::vector<float>());
+    for(size_t i = 0; i < h->outputs.size(); i++) {
+      const size_t esize = elementSize(h->outputs[i].elementType);
+      if (esize == 0) continue;
+      const size_t count = h->outputs[i].size / esize;
+      h->outputTensors[i].assign(count, 0.0f);
+      readFloats(h->outputs[i], h->outputTensors[i].data(), count);
+    }
+
+    // Stage 4: postprocess. The raw buffer holds logits; no activation is applied here,
+    // matching the Eigen backend, because the caller does softmax / tanh / sigmoid.
+    packRaw(h);
+
+    const float* raw = h->raw.data();
+    const float optimism = (float)in->policyOptimism;
+
+    if ((int)h->policy.size() != area) h->policy.resize(area);
+    for (int point = 0; point < area; point++) {
+      h->policy[point] = raw[kPolicyOffset + point] +
+                         (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
+    }
+
+    NNOutput& out = *outputs[row];
+    SymmetryHelpers::copyOutputsWithSymmetry(h->policy.data(), out.policyProbs, 1, h->nnYLen, h->nnXLen,
                                              in->symmetry);
+
+    // pass is the last policy entry, not a separate tensor.
+    out.policyProbs[area] = raw[kPolicyOffset + area] +
+                            (raw[kOptimisticPolicyOffset + area] - raw[kPolicyOffset + area]) * optimism;
+
+    out.whiteWinProb = raw[kValueOffset + 0];
+    out.whiteLossProb = raw[kValueOffset + 1];
+    out.whiteNoResultProb = raw[kValueOffset + 2];
+    out.whiteScoreMean = raw[kScoreOffset + 0];
+    out.whiteScoreMeanSq = raw[kScoreOffset + 1];
+    out.whiteLead = raw[kScoreOffset + 2];
+    out.varTimeLeft = raw[kScoreOffset + 3];
+    out.shorttermWinlossError = raw[kScoreOffset + 4];
+    out.shorttermScoreError = raw[kScoreOffset + 5];
+    out.nnXLen = h->nnXLen;
+    out.nnYLen = h->nnYLen;
+    out.policyOptimismUsed = (float)in->policyOptimism;
+
+    if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
+      SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1, h->nnYLen,
+                                               h->nnXLen, in->symmetry);
+    }
   }
-  (void)area;
 }
 
 }  // namespace NeuralNetLiteRT

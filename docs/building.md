@@ -62,15 +62,19 @@ bash scripts/fetch-litert-sdk.sh
 
 ### dispatch 库按 SoC 版本选
 
-`litert_npu_runtime_libraries.zip` 里每个版本一个目录：
+`litert_npu_runtime_libraries.zip`（v2.2.0）里每个版本一个目录，各有
+`src/main/jni/arm64-v8a/libLiteRtDispatch_Qualcomm.so`：
 
 | 目录 | Hexagon | 典型 SoC |
 | --- | --- | --- |
-| `qualcomm_runtime_v69` | v69 | 骁龙 8 Gen 1 / 8+ Gen 1（SM8450/8475） |
-| `qualcomm_runtime_v73` | v73 | 骁龙 8 Gen 2 / 8 Gen 3（SM8550/8650） |
-| `qualcomm_runtime_v75` | v75 | 骁龙 8 Elite 前代 |
+| `qualcomm_runtime_v69` | v69 | 骁龙 8 Gen 1 / 8+ Gen 1（SM8450 / SM8475） |
+| `qualcomm_runtime_v73` | v73 | 骁龙 8 Gen 2（SM8550）、X Elite（SC8380XP）、SM8635 |
+| `qualcomm_runtime_v75` | v75 | 骁龙 8 Gen 3（SM8650） |
 | `qualcomm_runtime_v79` | v79 | 骁龙 8 Elite（SM8750） |
-| `qualcomm_runtime_v81` | v81 | 新一代旗舰 |
+| `qualcomm_runtime_v81` | v81 | 骁龙 8 Elite Gen 5（SM8850） |
+
+另有 `google_tensor_runtime/libLiteRtDispatch_GoogleTensor.so`，本仓不用。
+zip 里**没有 v68**，骁龙 888（SM8350）需要自行从 QAIRT SDK 取 dispatch。
 
 部署时把对应目录里的 `libLiteRtDispatch_Qualcomm.so` 放到设备上的某个目录，并让
 `LITERT_DISPATCH_LIB_DIR` 环境变量指向它。放错版本 → `LiteRtCreateCompiledModel`
@@ -79,8 +83,11 @@ bash scripts/fetch-litert-sdk.sh
 ### 高通 QNN 运行库
 
 `libQnnHtp.so` / `libQnnHtpV<NN>Skel.so` 是**高通专有**，不随本仓分发，设备上
-`/vendor/lib64/` 一般已有；没有时需从 QAIRT SDK 取，推到 `/data/local/tmp/` 并设
-`ADSP_LIBRARY_PATH`。
+`/vendor/lib64/` 与 `/vendor/lib/rfsa/adsp/` 一般已有；缺失时从 QAIRT SDK 取，
+推到设备并设 `ADSP_LIBRARY_PATH`。
+
+完整库清单、SoC 对应表、官方下载入口见
+[`README.md` §运行库与官方来源](../README.md#运行库与官方来源)。
 
 ## 4. 踩过的坑
 

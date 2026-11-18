@@ -78,13 +78,72 @@ LiteRT SDK 三件套（头文件 / `libLiteRt.so` / dispatch 库）都锁在 **v
 - 已修改的上游文件：`cpp/CMakeLists.txt`（新增 `HYBRID` 后端分支）、`README.md`（本文件）。
   其余均为新增文件。
 
+## 运行库与官方来源
+
+分构建期和运行期两件事，别混。
+
+### 构建期（本仓库脚本已覆盖）
+
+| 组件 | 用途 | 许可 | 来源 |
+| --- | --- | --- | --- |
+| LiteRT SDK v2.2.0：`libLiteRt.so` + C API 头文件 + `libLiteRtDispatch_*.so` | LiteRT 后端本体与 dispatch | Apache-2.0 | `scripts/fetch-litert-sdk.sh` 自动拉取，版本锁定原因见 [`docs/building.md`](docs/building.md) §3 |
+| Eigen 3.4.0 | Eigen（纯 CPU）后端 | MPL2 | 自行安装 |
+
+LiteRT 是 Google 的，可直接从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
+NPU 用法见[官方文档](https://ai.google.dev/edge/litert/next/npu)。本仓库锁 v2.2.0，不要混用其他版本。
+
+### 运行期（高通专有，仓库不分发，也不进构建产物）
+
+**手机上通常已经预装，不需要下载任何东西。** 引擎在运行时按 SoC 自动挑对应的 Stub：
+
+| 库 | 作用 | 设备上的位置 |
+| --- | --- | --- |
+| `libQnnHtp.so` | QNN HTP 总入口，运行时按环境加载对应 Stub | `/vendor/lib64/` |
+| `libQnnHtpV<NN>Stub.so` | 该 SoC 的 HTP 代理库（CPU 侧） | `/vendor/lib64/` |
+| `libQnnHtpV<NN>Skel.so` | 在 Hexagon 上执行的骨架库 | `/vendor/lib/rfsa/adsp/` |
+| `libQnnHtpPrepare.so` | 图准备；若已有有效缓存可不装 | `/vendor/lib64/` |
+| `libSNPE.so` / `libSnpeHtpV<NN>Stub.so` / `libSnpeHtpV<NN>Skel.so` | SNPE 后端（`.dlc`） | `/vendor/lib64/`、`/vendor/lib/rfsa/adsp/` |
+
+先查自己的设备要哪个版本：
+
+```bash
+adb shell getprop ro.soc.model      # 例如 SM8550
+adb shell ls /vendor/lib64/libQnnHtpV*.so
+```
+
+HTP 版本与 SoC 对应（来源：高通 QAIRT 文档、pytorch/executorch `qc_schema.py`）：
+
+| HTP | 代表 SoC |
+| --- | --- |
+| v68 | SM8350（骁龙 888）、SA8295、QCM6490、SC7280X / SC8280X |
+| v69 | SM8450（8 Gen 1）、SM8475（8+ Gen 1）、SM7450 |
+| **v73** | **SM8550（8 Gen 2）**、SM8635、SC8380XP（X Elite）、SA8255、QCS9100 |
+| v75 | SM8650（8 Gen 3）、SA8620、SA7255 |
+| v79 | SM8750（8 Elite） |
+| v81 | SM8850（8 Elite Gen 5）、SA8797、SC8480XP（X2 Elite） |
+
+本仓库真机验证在 **SM8550 / HTP v73** 上完成。
+
+### 设备缺失时怎么补
+
+从高通官方 SDK 取对应文件后 `adb push`：
+
+| 要什么 | 官方页面 |
+| --- | --- |
+| QNN 运行库（`libQnnHtp*.so`、Skel） | [Qualcomm AI Runtime SDK (QAIRT)](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt) |
+| SNPE 运行库（`libSNPE.so`、`libSnpeHtp*.so`） | [Qualcomm Neural Processing SDK](https://www.qualcomm.com/developer/software/neural-processing-sdk-for-ai) |
+| 安装与目录结构 | [QAIRT 安装文档](https://docs.qualcomm.com/doc/80-70033-15B/topic/qairt-install.html) |
+
+注意两点：QAIRT 已把 SNPE 与 QNN 合并进同一个 SDK（不再单独发 SNPE 包）；
+SDK 要求 **Ubuntu 22.04** 主机，Windows / macOS 需先在虚拟机里跑。
+
 ## 许可
 
 上游 KataGo 为 MIT（Copyright 2025 David J Wu），见 [`LICENSE`](LICENSE) 与 [`CONTRIBUTORS`](CONTRIBUTORS)。
 本仓库新增代码同样采用 MIT。
 
-**高通运行库不随仓库分发**：`libSNPE.so`、`libQnn*.so`、`libhta_*`、Skel 库均为高通专有，
-构建产物不包含，需使用者自行从 QAIRT SDK 获取并在运行时提供。
+LiteRT 为 Apache-2.0。高通运行库（`libSNPE.so`、`libQnn*.so`、`libhta_*`、Skel）为专有，
+**不得随本仓库或构建产物再分发**，来源与获取方式见上一节。
 
 ## 硬件
 

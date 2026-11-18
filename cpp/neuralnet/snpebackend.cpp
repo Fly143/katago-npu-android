@@ -70,7 +70,7 @@ void printDevices() {
 
 std::string getRuntimeBackendDetail(ConfigParser& cfg) { return "snpe"; }
 
-NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) { return NeuralNet::BatchPolicy::FixedShape; }
+NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) { return NeuralNet::BatchPolicy::CpuLocal; }
 
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) { return 1; }
 
@@ -78,6 +78,10 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
   // The descriptor is parsed the same way as the other backends, so the failure
   // mode for a malformed file matches them. Everything after that needs the
   // QAIRT runtime and is stage 3.
+  //
+  // Stage 3 must switch to the same two-step load the LiteRT backend uses: try the
+  // full parser, and on failure fall back to SidecarDesc::readHeader, because the
+  // .dlc sidecars declare a version newer than this engine implements.
   (void)expectedSha256;
   auto model = std::make_unique<LoadedModel>();
   ModelDesc::loadFromFileMaybeGZipped(file, model->desc, expectedSha256);

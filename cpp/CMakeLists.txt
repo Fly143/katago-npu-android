@@ -861,6 +861,7 @@ elseif(USE_BACKEND STREQUAL "HYBRID")
     neuralnet/hybridbackend.cpp
     neuralnet/hybridbackend_tests.cpp
     neuralnet/litertbackend.cpp
+    neuralnet/sidecardesc.cpp
     neuralnet/snpebackend.cpp
     neuralnet/eigenbackend.cpp
     )
