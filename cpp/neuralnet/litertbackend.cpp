@@ -365,18 +365,39 @@ void packRaw(ComputeHandle* h) {
   const int area = h->nnXLen * h->nnYLen;
   if (h->outputTensors.empty()) return;
 
-  const std::vector<float>& pol = h->outputTensors[0];
+  // Identify each output by its element count rather than by position. Converters do not
+  // agree on order: one export emits (pass, policy, value, score, ownership), another emits
+  // (policy, pass, value, score, ownership). Reading positionally picks the pass tensor as
+  // the policy, which is a single float, so the policy comes out almost all zeros and the
+  // engine plays legal but meaningless moves.
+  int iPol = -1, iPass = -1, iValue = -1, iScore = -1, iOwn = -1;
+  for (size_t i = 0; i < h->outputTensors.size(); i++) {
+    const size_t n = h->outputTensors[i].size();
+    if (n == (size_t)area) {
+      // Policy and ownership are both one value per point; exports list policy first.
+      if (iPol < 0) iPol = (int)i;
+      else if (iOwn < 0) iOwn = (int)i;
+    } else if (n == 1) {
+      if (iPass < 0) iPass = (int)i;
+    } else if (n == 3) {
+      if (iValue < 0) iValue = (int)i;
+    } else if (n == 4 || n == 6) {
+      if (iScore < 0) iScore = (int)i;
+    }
+  }
+
+  const std::vector<float> empty;
+  const std::vector<float>& pol = iPol >= 0 ? h->outputTensors[iPol] : empty;
   const size_t polCount = pol.size();
 
-  auto copyInto = [&](int offset, size_t tensorIdx, size_t maxCount) {
-    if (tensorIdx >= h->outputTensors.size()) return;
+  auto copyInto = [&](int offset, int tensorIdx, size_t maxCount) {
+    if (tensorIdx < 0 || (size_t)tensorIdx >= h->outputTensors.size()) return;
     const std::vector<float>& src = h->outputTensors[tensorIdx];
     const size_t n = src.size() < maxCount ? src.size() : maxCount;
     std::copy(src.begin(), src.begin() + n, h->raw.begin() + offset);
   };
 
   if (!h->pytorchLayout) {
-    // ONNX order: policy, pass, value, scoreValue, ownership
     const int P = h->numPolicyChannels > 0 ? h->numPolicyChannels : 1;
     if (P <= 1) {
       const size_t n = polCount < (size_t)area ? polCount : (size_t)area;
@@ -389,13 +410,12 @@ void packRaw(ComputeHandle* h) {
         h->raw[kOptimisticPolicyOffset + i] = pol[(size_t)i * P + 1];
       }
     }
-    const float pass =
-      (h->outputTensors.size() > 1 && !h->outputTensors[1].empty()) ? h->outputTensors[1][0] : 0.0f;
+    const float pass = (iPass >= 0 && !h->outputTensors[iPass].empty()) ? h->outputTensors[iPass][0] : 0.0f;
     h->raw[kPolicyOffset + area] = pass;
     h->raw[kOptimisticPolicyOffset + area] = pass;
-    copyInto(kValueOffset, 2, 3);
-    copyInto(kScoreOffset, 3, 6);
-    copyInto(kOwnershipOffset, 4, (size_t)area);
+    copyInto(kValueOffset, iValue, 3);
+    copyInto(kScoreOffset, iScore, 6);
+    copyInto(kOwnershipOffset, iOwn, (size_t)area);
     return;
   }
 
@@ -801,8 +821,15 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
       if (i) line += ", ";
       line += elementTypeName(h->inputs[i].elementType);
     }
-    line += "], " + std::to_string(h->outputs.size()) + " outputs";
+    line += "], spatialInput=" + std::to_string(h->spatialInputIdx) +
+           " globalInput=" + std::to_string(h->globalInputIdx) + ", " +
+           std::to_string(h->outputs.size()) + " outputs";
+    for (size_t i = 0; i < h->inputs.size(); i++) {
+      line += " [in" + std::to_string(i) + " elems=" +
+              std::to_string(h->inputs[i].size / (elementSize(h->inputs[i].elementType) ? elementSize(h->inputs[i].elementType) : 1)) + "]";
+    }
     logLine(logger, line);
+    fprintf(stderr, "LiteRT: %s\n", line.c_str());
   }
 
   return h.release();
