@@ -392,6 +392,21 @@ void packRaw(ComputeHandle* h) {
     }
   }
 
+  // 找不到 policy 张量时绝不能静默返回全 0 —— policy 全零会让引擎下出合法但毫无意义的
+  // 着法，而且日志里一个字都没有，只能靠对拍才查得出来。把实际拿到的输出尺寸全列出来。
+  if (iPol < 0) {
+    std::string sizes;
+    for (size_t i = 0; i < h->outputTensors.size(); i++) {
+      if (i) sizes += ",";
+      sizes += std::to_string(h->outputTensors[i].size());
+    }
+    fprintf(stderr,
+            "LiteRT: ERROR: no policy tensor among %zu output(s) (sizes: %s) for a %dx%d "
+            "board (expect %d elements). This is not a recognised KataGo export - policy "
+            "would be all zeros and moves would be meaningless.\n",
+            h->outputTensors.size(), sizes.c_str(), h->nnXLen, h->nnYLen, area);
+  }
+
   const std::vector<float> empty;
   const std::vector<float>& pol = iPol >= 0 ? h->outputTensors[iPol] : empty;
   const size_t polCount = pol.size();
@@ -769,17 +784,6 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     std::string headErr;
     if (kago::loadNNHeadWeights(loadedModel->descriptorPath, &h->headWeights, &headErr)) {
       h->hasHead = true;
-      // 校验全局嵌入候选：元素数必须正好是 cTrunk，否则它只是别的悬空常量。
-      if (h->gEmbedInputIdx >= 0) {
-        const size_t es = elementSize(h->inputs[h->gEmbedInputIdx].elementType);
-        const size_t cnt = es > 0 ? h->inputs[h->gEmbedInputIdx].size / es : 0;
-        if (cnt != (size_t)h->headWeights.cTrunk) {
-          if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
-            memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
-          }
-          h->gEmbedInputIdx = -1;
-        }
-      }
       fprintf(stderr, "LiteRT: split model detected, head weights loaded: %s\n",
               kago::describeNNHead(h->headWeights).c_str());
     }
@@ -809,62 +813,94 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     h->inputs.push_back(slot);
   }
 
-  // Match inputs by element count instead of trusting the export order. A quantized
-  // export can put a padded global tensor and mask-normalisation scalars ahead of the
-  // spatial tensor; feeding by position then writes the board into a 256-element tensor.
+  // ---- KataGo 图契约 ----
+  // 图的每个输入都由 (rowSpatialBuf, rowGlobalBuf) 唯一确定，角色由 KataGo 的图定义，
+  // 不按模型特判——20b / 40b 走同一张图，只是宽度不同：
+  //   spatial   = rowSpatialBuf            numInputChannels x nnY x nnX
+  //   global    = rowGlobalBuf             numInputGlobalChannels
+  //   gEmbed    = rowGlobalBuf . ginputw   cTrunk（导出把 initialMatMul 切成了外部输入）
+  //   maskSqrt  = sqrt(sum(mask))          mask = spatial 第 0 通道
+  //   invMask   = 1 / sum(mask)
+  // 认不出角色的输入说明这不是我们认识的 KataGo 导出：直接拒绝加载。
+  // 绝不静默清零——清零正是 mask 标量那个 bug 的成因，图在除零、主干整个算错，
+  // 而日志一片安静，只能靠对拍才查得出来。
   {
     const size_t spatialCount = (size_t)h->nnXLen * (size_t)h->nnYLen * (size_t)h->numSpatialFeatures;
+    std::vector<size_t> scalars;
+    std::vector<size_t> unknown;
+
     for (size_t i = 0; i < h->inputs.size(); i++) {
       const size_t esize = elementSize(h->inputs[i].elementType);
       const size_t count = esize > 0 ? h->inputs[i].size / esize : 0;
-      if (h->spatialInputIdx < 0 && count == spatialCount && spatialCount > 0) {
-        h->spatialInputIdx = (int)i;
-        continue;
+      if (spatialCount > 0 && count == spatialCount) {
+        if (h->spatialInputIdx >= 0) unknown.push_back(i);
+        else h->spatialInputIdx = (int)i;
+      } else if (h->numGlobalFeatures > 0 && count == (size_t)h->numGlobalFeatures) {
+        if (h->globalInputIdx >= 0) unknown.push_back(i);
+        else h->globalInputIdx = (int)i;
+      } else if (count == 1) {
+        scalars.push_back(i);
+      } else if (h->hasHead && count == (size_t)h->headWeights.cTrunk) {
+        if (h->gEmbedInputIdx >= 0) unknown.push_back(i);
+        else h->gEmbedInputIdx = (int)i;
+      } else {
+        unknown.push_back(i);
       }
-      if (h->globalInputIdx < 0 && count == (size_t)h->numGlobalFeatures && h->numGlobalFeatures > 0) {
-        h->globalInputIdx = (int)i;
-        continue;
+    }
+
+    // 两个 mask 标量的 shape 都是 [1]，形状分不开。用量化 scale：sqrt(sum) 量级 ~19、
+    // 1/sum 量级 ~0.003，量化器标定出的 scale 差几个数量级，直接可比（scale 大 = 值大）。
+    // float32 图没有 scale，退回契约里的节点名——那是 KataGo 自己的 TF 节点名，
+    // 同一导出管线产出的所有模型一致。
+    if (scalars.size() == 2) {
+      size_t a = scalars[0], b = scalars[1];
+      bool resolved = false;
+      if (h->inputs[a].perTensorQuantized && h->inputs[b].perTensorQuantized &&
+          h->inputs[a].scale > 0.0f && h->inputs[b].scale > 0.0f) {
+        if (h->inputs[a].scale < h->inputs[b].scale) std::swap(a, b);
+        h->maskSqrtInputIdx = (int)a;
+        h->invMaskInputIdx = (int)b;
+        resolved = true;
+      } else {
+        const std::string& na = h->inputs[a].name;
+        const std::string& nb = h->inputs[b].name;
+        const bool aSqrt = na.find("sqrt") != std::string::npos;
+        const bool bSqrt = nb.find("sqrt") != std::string::npos;
+        const bool aInv = na.find("inv_mask") != std::string::npos;
+        const bool bInv = nb.find("inv_mask") != std::string::npos;
+        if (aSqrt && bInv) { h->maskSqrtInputIdx = (int)a; h->invMaskInputIdx = (int)b; resolved = true; }
+        else if (bSqrt && aInv) { h->maskSqrtInputIdx = (int)b; h->invMaskInputIdx = (int)a; resolved = true; }
       }
-      // Anything left is either a scalar the export left dangling, or the global
-      // embedding input (the export cut the trunk right after initialMatMul, so
-      // globalFeatures*ginputw arrives as an external tensor of cTrunk floats).
-      // Scalars stay zeroed; the embedding candidate is filled per run once the head
-      // weights are loaded. Zeroing it would silently delete the whole global pathway.
-      if (count == 1) {
-        // Two 1-element inputs (mask_sum_hw_sqrt / inv_mask_sum_hw) cannot be told
-        // apart by element count. Zeroing them makes the graph divide by zero and
-        // the trunk comes out wrong, so identify them by name and fill them per run.
-        const std::string& nm = h->inputs[i].name;
-        if (h->maskSqrtInputIdx < 0 && nm.find("sqrt") != std::string::npos) {
-          h->maskSqrtInputIdx = (int)i;
-          fprintf(stderr, "LiteRT: mask sqrt input = #%zu (%s)\n", i, nm.c_str());
-          continue;
-        }
-        if (h->invMaskInputIdx < 0 && nm.find("inv_mask") != std::string::npos) {
-          h->invMaskInputIdx = (int)i;
-          fprintf(stderr, "LiteRT: inv mask input = #%zu (%s)\n", i, nm.c_str());
-          continue;
-        }
-        // Unrecognised scalar: zero it, but say so loudly. Silently zeroing a
-        // graph input is how the mask-sum bug stayed hidden -- a model whose
-        // scalar inputs are named differently would otherwise just play badly
-        // with nothing in the log to explain why.
-        fprintf(stderr, "LiteRT: WARNING: zeroing unrecognised 1-element input "
-                        "#%zu name=%s -- if this model needs it, moves will be wrong\n",
-                i, h->inputs[i].name.empty() ? "<unnamed>" : h->inputs[i].name.c_str());
-        if (h->inputs[i].host != nullptr && esize > 0) {
-          memset(h->inputs[i].host, 0, h->inputs[i].size);
-        }
-        continue;
+      if (!resolved) {
+        throw std::runtime_error(
+            "LiteRT: the two 1-element inputs are not identifiable as (sqrt(sum mask), "
+            "1/sum mask) by quantization scale or by name. names: '" +
+            h->inputs[a].name + "', '" + h->inputs[b].name +
+            "' -- not a KataGo export this engine understands.");
       }
-      if (h->gEmbedInputIdx >= 0) {
-        if (h->inputs[i].host != nullptr && esize > 0) {
-          memset(h->inputs[i].host, 0, h->inputs[i].size);
-        }
-        continue;
+    } else if (scalars.size() == 1) {
+      const std::string& n = h->inputs[scalars[0]].name;
+      if (n.find("sqrt") != std::string::npos) h->maskSqrtInputIdx = (int)scalars[0];
+      else if (n.find("inv_mask") != std::string::npos) h->invMaskInputIdx = (int)scalars[0];
+      else throw std::runtime_error(
+          "LiteRT: single 1-element input '" + n +
+          "' is not a known KataGo graph input -- refusing to guess and zero it.");
+    } else if (scalars.size() > 2) {
+      throw std::runtime_error(
+          "LiteRT: " + std::to_string(scalars.size()) +
+          " one-element inputs; KataGo's graph declares at most 2 (sqrt(sum mask), "
+          "1/sum mask). Refusing to guess.");
+    }
+
+    if (!unknown.empty()) {
+      std::string msg = "LiteRT: graph input(s) not covered by the KataGo contract:";
+      for (size_t i : unknown) {
+        const size_t esize = elementSize(h->inputs[i].elementType);
+        msg += " #" + std::to_string(i) + " name='" + h->inputs[i].name + "' elems=" +
+               std::to_string(esize ? h->inputs[i].size / esize : 0);
       }
-      h->gEmbedInputIdx = (int)i;
-      continue;
+      msg += " -- not a KataGo export this engine understands.";
+      throw std::runtime_error(msg);
     }
   }
 
@@ -894,9 +930,15 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
            std::to_string(h->outputs.size()) + " outputs";
     for (size_t i = 0; i < h->inputs.size(); i++) {
       const size_t es = elementSize(h->inputs[i].elementType);
-      line += " [in" + std::to_string(i) + " elems=" +
-              std::to_string(es ? h->inputs[i].size / es : 0) +
-              (h->inputs[i].host != nullptr ? " host" : " NO-HOST") + "]";
+      const size_t cnt = es ? h->inputs[i].size / es : 0;
+      const char* role = "UNASSIGNED";
+      if ((int)i == h->spatialInputIdx) role = "spatial";
+      else if ((int)i == h->globalInputIdx) role = "global";
+      else if ((int)i == h->gEmbedInputIdx) role = "gEmbed";
+      else if ((int)i == h->maskSqrtInputIdx) role = "maskSqrt";
+      else if ((int)i == h->invMaskInputIdx) role = "invMask";
+      line += " [in" + std::to_string(i) + " elems=" + std::to_string(cnt) + " " + role +
+              (h->inputs[i].host != nullptr ? "" : " NO-HOST") + "]";
     }
     logLine(logger, line);
     fprintf(stderr, "LiteRT: %s\n", line.c_str());
