@@ -163,6 +163,51 @@ https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runti
 3. **顺序**。`snpe-tflite-to-dlc` 不吃量化过的 `.tflite`，输入必须是 float32 的 tflite 或 onnx；
    所以 `.dlc` 路线的链条是 `onnx/float32 tflite → .dlc → snpe-dlc-quantize`。
 
+### 官方权重 → `.tflite` 的完整链条（已跑通）
+
+四步，除权重外全是官方公开工具，无需账号：
+
+```bash
+# 1. 权重：katagotraining.org 直链，匿名可下（HEAD 会 302，直接 GET）
+curl -L -o m.bin.gz https://media.katagotraining.org/uploaded/networks/models/kata1/<name>.bin.gz
+#    架构清单与各尺寸最新权重：https://katagotraining.org/networks/
+
+# 2. .bin.gz → ONNX（--model 也可直接吃 .bin.gz 的同一套参数）
+katago dumponnx -model m.bin.gz -out m.onnx -nn-x-len 19 -nn-y-len 19
+
+# 3. ONNX → float32 TFLite（自动转 NHWC）
+python -m onnx2tf -i m.onnx -o m_float.tflite
+
+# 4. int8 量化。必须提供 representative dataset，没有捷径。
+aeq --model_file=m_float.tflite --output_model_path=m.tflite
+```
+
+**`dumponnx` 的两种获取**：
+
+- 上游 release 直接下，选带 **ONNX 后端**的包（`USE_ONNX_BACKEND` 才编了导出器）：
+  `katago-v1.18.1-onnx-openvino2026.2.1-windows-x64.zip`、`katago-v1.18.1-onnx1.24.4-directml-windows-x64.zip`。
+  **v1.18.2 起只发 CUDA 包，没有 ONNX 后端** —— 换版本前先 `gh release view <tag>` 看资产名。
+  注意 CUDA 包**不能**替代：`USE_CUDA_BACKEND` 不满足 `dumponnx` 的编译守卫。
+- 自己编（不想要 ONNX Runtime 时）：`-DUSE_ONNX_EXPORT=ON -DONNX_EXPORT_PROTOBUF_ROOT=<protobuf 前缀>`。
+  只编导出器、不编执行后端，但要 protobuf ≥3.21（`protoc` + `libprotobuf`）和 zlib。
+  MSVC 下另需 `/utf-8`（已加进 CMake），否则中文注释被按 GBK 解码会炸出一串假语法错误。
+
+Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-edge-quantizer`。
+`onnx2tf` 缺 `tf_keras` 会直接 `ModuleNotFoundError`，装 `tf-keras`。
+
+### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
+
+导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
+
+| 来源 | 输入 | `maskSum` 从哪来 |
+| --- | --- | --- |
+| KataGo 官方 `dumponnx` | `InputSpatial` + `InputGlobal` + `InputMask`（3 个） | 图内 `Sqrt`/`ReduceSum`/`Div` 自己算 |
+| BadukAI 那次转换 | spatial + 全局嵌入(`cTrunk`) + 两个 1 元素标量（4 个） | 外部喂 `sqrt(Σmask)`、`1/Σmask` |
+
+`InputMask` 等于 `InputSpatial` 第 0 通道，**不是废弃输入**（40b 上被 101 个节点消费）。
+两个标量 shape 都是 `[1]`，形状分不开——引擎按**量化 scale** 区分（`sqrt(Σ)` 量级 ~19、`1/Σ` ~0.003，
+标定出的 scale 差几个数量级），float32 图才退回节点名。
+
 ## 许可
 
 上游 KataGo 为 MIT（Copyright 2025 David J Wu），见 [`LICENSE`](LICENSE) 与 [`CONTRIBUTORS`](CONTRIBUTORS)。

@@ -335,8 +335,26 @@ void createSlot(ComputeContext* ctx, int index, bool isInput, LiteRtTensor tenso
   size_t bytes = tensorSize * esize;
   if (reqSize > bytes) bytes = reqSize;
 
-  require(LiteRtCreateManagedTensorBuffer(ctx->env, chosen, &rtt, bytes, &slot.buffer),
-          "LiteRtCreateManagedTensorBuffer");
+  {
+    const LiteRtStatus st =
+        LiteRtCreateManagedTensorBuffer(ctx->env, chosen, &rtt, bytes, &slot.buffer);
+    if (st != kLiteRtStatusOk) {
+      // 失败原因全打出来：是哪个张量、什么类型、算出多大——否则只有一句
+      // "RuntimeFailure" 完全无从下手。
+      std::string shape;
+      for (size_t d = 0; d < rtt.layout.rank; d++) {
+        shape += (d ? "x" : "") + std::to_string(rtt.layout.dimensions[d]);
+      }
+      char msg[512];
+      snprintf(msg, sizeof(msg),
+               "LiteRtCreateManagedTensorBuffer failed: %s %s '%s' type=%d shape=%s "
+               "numElements=%zu elementSize=%zu reqSize=%zu bytes=%zu bufType=%d status=%d",
+               isInput ? "input" : "output", std::to_string(index).c_str(),
+               slot.name.c_str(), (int)rtt.element_type, shape.c_str(), tensorSize, esize,
+               reqSize, bytes, (int)chosen, (int)st);
+      throw std::runtime_error(std::string("LiteRT: ") + msg);
+    }
+  }
   slot.size = bytes;
 
   // One lock for the handle's lifetime. Locking per evaluation would re-map on
@@ -840,6 +858,11 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
         else h->globalInputIdx = (int)i;
       } else if (count == 1) {
         scalars.push_back(i);
+      } else if ((size_t)h->nnXLen * (size_t)h->nnYLen == count) {
+        // InputMask。官方 dumponnx 导出把它单列成输入，值等于 spatial 第 0 通道
+        // （eigenbackend: *mask = input->chip(0,0)）。40b 上被 101 个节点消费，不是废弃输入。
+        if (h->maskInputIdx >= 0) unknown.push_back(i);
+        else h->maskInputIdx = (int)i;
       } else if (h->hasHead && count == (size_t)h->headWeights.cTrunk) {
         if (h->gEmbedInputIdx >= 0) unknown.push_back(i);
         else h->gEmbedInputIdx = (int)i;
@@ -934,6 +957,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
       const char* role = "UNASSIGNED";
       if ((int)i == h->spatialInputIdx) role = "spatial";
       else if ((int)i == h->globalInputIdx) role = "global";
+      else if ((int)i == h->maskInputIdx) role = "mask";
       else if ((int)i == h->gEmbedInputIdx) role = "gEmbed";
       else if ((int)i == h->maskSqrtInputIdx) role = "maskSqrt";
       else if ((int)i == h->invMaskInputIdx) role = "invMask";
@@ -1036,6 +1060,19 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // export can leave behind, already bound by the runtime. Writing would throw.
     if (h->inputs[h->spatialInputIdx].host != nullptr) {
       writeFloats(h->inputs[h->spatialInputIdx], spatial.data(), spatial.size());
+    }
+
+    // InputMask = 已做对称变换的 spatial 第 0 通道，布局与 spatial 的 [y][x] 一致。
+    // 必须和 spatial 同时写，否则图里 101 个消费点全在读未初始化的值。
+    if (h->maskInputIdx >= 0 && h->inputs[h->maskInputIdx].host != nullptr) {
+      const size_t areaM = (size_t)h->nnXLen * (size_t)h->nnYLen;
+      const size_t nchM = (size_t)h->numSpatialFeatures;
+      std::vector<float> maskBuf(areaM);
+      if (h->useNHWC)
+        for (size_t i = 0; i < areaM; i++) maskBuf[i] = spatial[i * nchM];
+      else
+        for (size_t i = 0; i < areaM; i++) maskBuf[i] = spatial[i];
+      writeFloats(h->inputs[h->maskInputIdx], maskBuf.data(), maskBuf.size());
     }
 
     // Mask-normalisation scalars. The graph divides by them, so zeroing is not

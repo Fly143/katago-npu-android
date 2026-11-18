@@ -4,7 +4,7 @@
 #include "../command/commandline.h"
 #include "../main.h"
 
-#if defined(USE_TENSORRT_BACKEND) || defined(USE_ONNX_BACKEND)
+#if defined(USE_TENSORRT_BACKEND) || defined(USE_ONNX_BACKEND) || defined(USE_ONNX_EXPORT)
 #include "../neuralnet/desc.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/onnxmodelbuilder.h"
@@ -21,7 +21,7 @@ using namespace std;
 // The board size and the masking mode are baked into the graph and checked when it is loaded, so a
 // dump is only usable at the settings it was made with. The defaults here match a normal 19x19 run.
 int MainCmds::dumponnx(const vector<string>& args) {
-#if !defined(USE_TENSORRT_BACKEND) && !defined(USE_ONNX_BACKEND)
+#if !defined(USE_TENSORRT_BACKEND) && !defined(USE_ONNX_BACKEND) && !defined(USE_ONNX_EXPORT)
   (void)args;
   cerr << "dumponnx is only available in builds with the TensorRT or ONNX backend, since those are "
        << "the backends that build ONNX graphs. Compile with -DUSE_BACKEND=TENSORRT or -DUSE_BACKEND=ONNX."

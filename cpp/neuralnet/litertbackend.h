@@ -146,6 +146,7 @@ struct ComputeHandle {
   // Mask-normalisation scalars the export leaves as graph inputs. Zeroing them
   // makes the graph divide by zero and the trunk comes out wrong (measured:
   // cos vs reference 0.47 with zeros vs 0.85 with the real values).
+  int maskInputIdx = -1;      // InputMask：官方导出单列，等于 spatial 第 0 通道
   int maskSqrtInputIdx = -1;
   int invMaskInputIdx = -1;
 

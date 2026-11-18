@@ -551,6 +551,13 @@ else()
   endif()
 endif()
 
+# 本仓库源码是 UTF-8 且含中文注释。MSVC 在中文 Windows 上默认按代码页 936(GBK) 解码源文件，
+# 会把多字节序列读坏并连带吞掉后面的语法——表现为 C4819 警告加上一堆莫名其妙的语法错误
+# （例如 C3927 "->": 不是函数或成员函数的尾随返回类型）。统一强制 UTF-8 源码/执行字符集。
+if(MSVC)
+  add_compile_options(/utf-8)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 # HYBRID stays on 17. Only LiteRT's C++ API (litert/cc/*.h) needs C++20; this
 # backend uses the C API (litert/c/*.h), which is plain C headers. Raising the
@@ -1798,6 +1805,41 @@ if(USE_BACKEND STREQUAL "TENSORRT" OR USE_BACKEND STREQUAL "ONNX")
   # Link the imported target rather than ${Protobuf_LIBRARIES}: when protobuf comes from a CMake
   # package config (e.g. vcpkg), the variable can resolve to the DLL itself rather than the import
   # lib, and it also omits protobuf's own dependencies such as abseil.
+  target_link_libraries(katago protobuf::libprotobuf)
+endif()
+
+# dumponnx 只*写* ONNX 图（neuralnet/onnxmodelbuilder.cpp），从不跑模型，所以不需要
+# ONNX Runtime 或 TensorRT。只为拿 dumponnx 而开 USE_BACKEND=ONNX 会白白拖进 ORT。
+# 这个选项用一份普通 protobuf 单独编出导出器，后端仍是 EIGEN/LiteRT。
+# 用法: -DUSE_ONNX_EXPORT=ON -DONNX_EXPORT_PROTOBUF_ROOT=<protobuf 安装前缀>
+option(USE_ONNX_EXPORT "Build the dumponnx ONNX exporter without an ONNX/TensorRT backend" OFF)
+if(USE_ONNX_EXPORT)
+  set(ONNX_EXPORT_PROTOBUF_ROOT "" CACHE PATH "protobuf prefix (include/, lib/, bin/protoc.exe)")
+  if(NOT EXISTS "${ONNX_EXPORT_PROTOBUF_ROOT}/include/google/protobuf/message.h")
+    message(FATAL_ERROR "USE_ONNX_EXPORT needs -DONNX_EXPORT_PROTOBUF_ROOT=<protobuf prefix> "
+                        "containing include/google/protobuf/message.h")
+  endif()
+  set(Protobuf_INCLUDE_DIR "${ONNX_EXPORT_PROTOBUF_ROOT}/include")
+  if(WIN32)
+    set(Protobuf_LIBRARY "${ONNX_EXPORT_PROTOBUF_ROOT}/lib/libprotobuf.lib")
+  else()
+    set(Protobuf_LIBRARY "${ONNX_EXPORT_PROTOBUF_ROOT}/lib/libprotobuf.a")
+  endif()
+  set(Protobuf_PROTOC_EXECUTABLE "${ONNX_EXPORT_PROTOBUF_ROOT}/bin/protoc")
+  if(WIN32 AND EXISTS "${ONNX_EXPORT_PROTOBUF_ROOT}/bin/protoc.exe")
+    set(Protobuf_PROTOC_EXECUTABLE "${ONNX_EXPORT_PROTOBUF_ROOT}/bin/protoc.exe")
+  endif()
+  # 我们链接的是静态 libprotobuf.lib。不设这个 FindProtobuf 会按 DLL 导入库处理，给生成的
+  # onnx.pb.cc 打上 PROTOBUF_USE_DLLS(dllimport)，最后 LNK1120 解析不到符号。
+  set(Protobuf_USE_STATIC_LIBS TRUE)
+  find_package(Protobuf REQUIRED)
+  message(STATUS "USE_ONNX_EXPORT: protobuf ${Protobuf_VERSION} at ${ONNX_EXPORT_PROTOBUF_ROOT}")
+  target_compile_definitions(katago PRIVATE USE_ONNX_EXPORT)
+  set(ONNX_PROTO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/onnx")
+  protobuf_generate_cpp(ONNX_PROTO_SRCS ONNX_PROTO_HDRS "${ONNX_PROTO_DIR}/onnx.proto")
+  set_source_files_properties(${ONNX_PROTO_SRCS} PROPERTIES COMPILE_OPTIONS "-w")
+  target_sources(katago PRIVATE ${ONNX_PROTO_SRCS} neuralnet/onnxmodelbuilder.cpp)
+  target_include_directories(katago SYSTEM PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${Protobuf_INCLUDE_DIRS})
   target_link_libraries(katago protobuf::libprotobuf)
 endif()
 
