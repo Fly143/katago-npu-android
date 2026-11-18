@@ -137,6 +137,32 @@ HTP 版本与 SoC 对应（来源：高通 QAIRT 文档、pytorch/executorch `qc
 注意两点：QAIRT 已把 SNPE 与 QNN 合并进同一个 SDK（不再单独发 SNPE 包）；
 SDK 要求 **Ubuntu 22.04** 主机，Windows / macOS 需先在虚拟机里跑。
 
+### 模型转换与量化工具（`.tflite` / `.dlc` 的产出方）
+
+引擎只读转换好的模型，不做转换。两条路线的产出工具都是官方公开的，**不需要任何账号**：
+
+| 产物 | 工具 | 许可 | 平台 | 获取 |
+| --- | --- | --- | --- | --- |
+| `.tflite`（int8） | **AI Edge Quantizer**（旧名，官方已改名 **LiteRT Quantizer**） | Apache-2.0 | Linux / Windows / macOS | `pip install ai-edge-quantizer`，或 [`google-ai-edge/ai-edge-quantizer`](https://github.com/google-ai-edge/ai-edge-quantizer) |
+| `.dlc`（float32） | QAIRT 的 `snpe-tflite-to-dlc` | 高通专有 | 仅 Linux x86_64 | 见下方直链 |
+| `.dlc`（int8） | QAIRT 的 `snpe-dlc-quantize`（上一步产出 float dlc 后再量化） | 高通专有 | 仅 Linux x86_64 | 同上 |
+
+QAIRT 直链（Qualcomm 官方 softwarecenter，**匿名可下**，已验证返回 `PK\x03\x04`）：
+
+```
+https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.47.0.260601/v2.47.0.260601.zip
+```
+
+用 `scripts/fetch-quant-tools.sh` 一并拉取。配套还有官方 [AIMET](https://github.com/quic/aimet)（量化感知训练）与 [QIDK](https://github.com/qualcomm/qidk)（示例，含把 SDK 打成镜像的 `qairt_docker`）。
+
+三条硬约束：
+
+1. **版本必须对齐**。`.tflite` 的 flatbuffer 里烧着编译时的 SDK 版本（`Context binary SDK version: 2.47.0`），
+   运行期 LiteRT 与 QNN 主版本不一致会告警甚至编译失败。换 QAIRT 大版本前先确认模型的版本号。
+2. **平台**。QAIRT 转换器只有 Linux x86_64，Windows 需 WSL/虚拟机；AI Edge Quantizer 是纯 Python，各平台通用。
+3. **顺序**。`snpe-tflite-to-dlc` 不吃量化过的 `.tflite`，输入必须是 float32 的 tflite 或 onnx；
+   所以 `.dlc` 路线的链条是 `onnx/float32 tflite → .dlc → snpe-dlc-quantize`。
+
 ## 许可
 
 上游 KataGo 为 MIT（Copyright 2025 David J Wu），见 [`LICENSE`](LICENSE) 与 [`CONTRIBUTORS`](CONTRIBUTORS)。
