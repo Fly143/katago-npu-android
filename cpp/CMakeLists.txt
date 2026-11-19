@@ -548,6 +548,11 @@ else()
   # probing with a compile test.
   if(ANDROID)
     add_compile_definitions(LITTLE_ENDIAN=1234 BYTE_ORDER=1234)
+    # 头部卷积按输出通道并行（见 neuralnet/nnhead.cpp）。KataGo 原生的头是
+    # Eigen + 多线程，我们这个手写的头原来是单线程，实测慢 8 倍。
+    # -static-openmp 把运行库静态链进来，不新增 .so 依赖（NDK r27 自带 libomp.a）。
+    add_compile_options(-fopenmp)
+    add_link_options(-fopenmp -static-openmp)
   endif()
 endif()
 

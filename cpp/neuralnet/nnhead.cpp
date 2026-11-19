@@ -1,6 +1,7 @@
 #include "nnhead.h"
 
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -437,6 +438,23 @@ inline float tk(const float* t, int nnX, int C, int y, int x, int c) {
 // 这一点必须和 bnRelu / addNCBias / poolRows* 保持同一套轴序，否则 BN 会把
 // 通道维当成空间维来索引，结果看起来"有结构但全错"。
 // 权重是文件顺序 (ic, oc)，oc 最快 -> w[ic*outC + oc]。
+// 头部并行线程数。默认 2。
+//
+// 实测（SM8550，App 的配置 numSearchThreads=8）：头线程 2 时 total 20.6ms /
+// 42.5 evals/s，4 线程 28.8ms / 35.1，8 线程 30.6ms / 32.0 —— 8 个搜索线程
+// 已经吃满核心，头的线程再多只会互相抢。搜索线程少的场景可以调大，
+// 例如 t=1 时 8 线程略优（12.9ms vs 13.5ms）。KATAGO_HEAD_THREADS 覆盖。
+int headNumThreads() {
+  static const int n = [] {
+    if (const char* e = getenv("KATAGO_HEAD_THREADS")) {
+      const int v = atoi(e);
+      if (v > 0) return v;
+    }
+    return 2;
+  }();
+  return n;
+}
+
 // 1x1 卷积。循环顺序 (ic, oc, p)：内层 p 连续可向量化，输出（48x361=69KB）
 // 常驻 L1，输入只流一遍。原来的 (oc, p, ic) 内层按 ic 取数、步长 plane（1444字节），
 // 每步跨缓存行，实测比现在慢 8 倍。数值逐位一致：固定 (oc,p) 后仍按 ic 升序累加，
@@ -448,13 +466,16 @@ __attribute__((noinline)) void conv1x1(
 ) {
   const size_t plane = (size_t)nnX * nnY;
   out->assign(plane * (size_t)outC, 0.0f);
-  float* const __restrict dstBase = out->data();
-  for (int ic = 0; ic < inC; ic++) {
-    const float* const __restrict src = in + (size_t)ic * plane;
-    const float* const __restrict wrow = w.data() + (size_t)ic * (size_t)outC;
-    for (int oc = 0; oc < outC; oc++) {
-      float* const __restrict d = dstBase + (size_t)oc * plane;
-      const float wv = wrow[oc];
+  // 按输出通道并行：各 oc 的累加互不相干，并行不改变结果。
+  // 固定 oc 后仍按 ic 升序累加、初值同为 0 —— 与串行版逐位一致。
+  float* const dstBase = out->data();
+  const int nt = headNumThreads();
+#pragma omp parallel for schedule(static) num_threads(nt)
+  for (int oc = 0; oc < outC; oc++) {
+    float* const __restrict d = dstBase + (size_t)oc * plane;
+    for (int ic = 0; ic < inC; ic++) {
+      const float* const __restrict src = in + (size_t)ic * plane;
+      const float wv = w[(size_t)ic * (size_t)outC + (size_t)oc];
       for (size_t p = 0; p < plane; p++) d[p] += src[p] * wv;
     }
   }
@@ -571,11 +592,14 @@ void computeNNHead(
   // 主干末端 BN+激活。
   // .tflite 的输出是最后一个卷积的 bias-add，还没过 trunk/norm + trunk/actv；
   // 头必须吃归一化并激活之后的结果，否则 policy/value 会整体失真（着法会偏向角上）。
-  std::vector<float> trunkBuf;
+  // 主干转换缓冲同样常驻：原来每次 eval 新分配 370KB（超过 mmap 阈值），
+  // t 指向全新页、缓存全冷 —— 实测 conv 单次从 0.43ms 掉到 1.8ms。
+  static thread_local std::vector<float> trunkBuf;
   const float* t = trunk;
   // 图输出是 NHWC [y][x][C]；头内部统一用通道优先 [c][y][x]，先转一次。
   {
-    std::vector<float> chw((size_t)area * (size_t)C);
+    static thread_local std::vector<float> chw;
+    chw.resize((size_t)area * (size_t)C);
     for (int y = 0; y < nnY; y++) {
       for (int x = 0; x < nnX; x++) {
         const float* src = trunk + ((size_t)y * nnX + x) * (size_t)C;
