@@ -1676,27 +1676,17 @@ elseif(USE_BACKEND STREQUAL "ROCM")
   endif()
 elseif(USE_BACKEND STREQUAL "EIGEN" OR USE_BACKEND STREQUAL "HYBRID")
   if(USE_BACKEND STREQUAL "HYBRID")
-    # LiteRT C API. Headers and libLiteRt.so come from the SDK tree that
-    # scripts/fetch-litert-sdk.sh lays out; both it and the dispatch library are
-    # Apache-2.0, so they can ship inside the APK.
-    set(LITERT_SDK_DIR "" CACHE PATH "LiteRT C API SDK root (see scripts/fetch-litert-sdk.sh)")
-    if(NOT LITERT_SDK_DIR AND DEFINED ENV{LITERT_SDK_DIR})
-      set(LITERT_SDK_DIR "$ENV{LITERT_SDK_DIR}")
-    endif()
-    if(NOT EXISTS "${LITERT_SDK_DIR}/litert/c/litert_model.h")
-      message(FATAL_ERROR
-        "USE_BACKEND=HYBRID needs the LiteRT C API SDK. Run scripts/fetch-litert-sdk.sh, "
-        "then pass -DLITERT_SDK_DIR=<path> (it must contain litert/c/*.h and libLiteRt.so).")
-    endif()
-    message(STATUS "Using LiteRT C API SDK at ${LITERT_SDK_DIR}")
+    # 执行层 = 原生 TensorFlow Lite（libtensorflowlite.so）+ libQnnTFLiteDelegate.so，
+    # 两个库都在运行期 dlopen（见 litertbackend.cpp 的 TfApi / initTfExec），
+    # 所以不需要任何 LiteRT 头文件或链接。宏名沿用 USE_LITERT_BACKEND，只用于
+    # 选中这个后端文件。
+    #
+    # 不再用 LiteRT 的原因：一个进程里只能有一份 TFLite 运行时（libLiteRt.so 自带
+    # 207 个全局 TfLite*，与原生 libtensorflowlite.so 同进程必 segfault），而
+    # LiteRT 的 dispatch/compiler 插件在 2.2.0 和 2.3.2 上各有一个 ABI 坑
+    # （android::base::MappedFile::Create / android::BBinder::setTransactionCodeMap），
+    # 都会让引擎在真机上直接崩。
     target_compile_definitions(katago PRIVATE USE_LITERT_BACKEND USE_SNPE_BACKEND)
-    # Plain signature, matching the rest of this file: upstream calls
-    # target_link_libraries without a keyword, and CMake refuses to mix the two
-    # forms on one target.
-    include_directories("${LITERT_SDK_DIR}")
-    # Linked by absolute path on purpose: the SDK is an unpacked release tree,
-    # not an installed library, so there is no -lLiteRt to find.
-    target_link_libraries(katago "${LITERT_SDK_DIR}/libLiteRt.so")
   endif()
   target_compile_definitions(katago PRIVATE USE_EIGEN_BACKEND)
   # Allow EIGEN3_INCLUDE_DIRS as a manual override (for users who downloaded

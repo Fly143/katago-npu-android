@@ -23,10 +23,6 @@
 #include "../neuralnet/nneval.h"
 #include "../neuralnet/sidecardesc.h"
 
-// Not part of the public C API, but exported by libLiteRt.so and needed to see why
-// LiteRtCreateCompiledModel fails: the compiler's own diagnostics are logged at debug
-// level, which is below the default threshold and otherwise lost.
-#include "litert/c/internal/litert_logging.h"
 
 namespace NeuralNetLiteRT {
 
@@ -124,145 +120,26 @@ std::string siblingTflite(const std::string& modelPath) {
   return base + ".tflite";
 }
 
-size_t elementSize(LiteRtElementType t) {
+// 取值同 TfLiteType：float32=1 / uint8=3 / int8=9。只列本引擎实际会遇到的。
+size_t elementSize(TfElementType t) {
   switch (t) {
-    case kLiteRtElementTypeFloat32:
-    case kLiteRtElementTypeInt32:
-    case kLiteRtElementTypeUInt32:
-      return 4;
-    case kLiteRtElementTypeFloat16:
-    case kLiteRtElementTypeInt16:
-    case kLiteRtElementTypeUInt16:
-    case kLiteRtElementTypeBFloat16:
-      return 2;
-    case kLiteRtElementTypeInt8:
-    case kLiteRtElementTypeUInt8:
-      return 1;
-    case kLiteRtElementTypeInt64:
-    case kLiteRtElementTypeUInt64:
-    case kLiteRtElementTypeFloat64:
-      return 8;
-    default:
-      return 0;
+    case kElemFloat32: return 4;
+    case kElemUInt8:
+    case kElemInt8:    return 1;
+    default:           return 0;
   }
 }
 
-const char* elementTypeName(LiteRtElementType t) {
+const char* elementTypeName(TfElementType t) {
   switch (t) {
-    case kLiteRtElementTypeFloat32: return "float32";
-    case kLiteRtElementTypeFloat16: return "float16";
-    case kLiteRtElementTypeInt8: return "int8";
-    case kLiteRtElementTypeUInt8: return "uint8";
-    case kLiteRtElementTypeInt32: return "int32";
-    case kLiteRtElementTypeInt64: return "int64";
-    default: return "other";
+    case kElemFloat32: return "float32";
+    case kElemInt8:    return "int8";
+    case kElemUInt8:   return "uint8";
+    default:           return "other";
   }
 }
 
 // Logs the model's signature tensors with their real shapes. Gated by
-// KATAGO_LITERT_DUMP because it is a diagnostic, not part of normal operation: a
-// graph that fails to compile still has a readable signature, and that is often the
-// only clue why. Writes to stderr rather than through Logger, which is null in GTP
-// mode and would swallow it.
-void logModelIO(LiteRtModel model) {
-  LiteRtParamIndex numSubgraphs = 0;
-  if(LiteRtGetNumModelSubgraphs(model, &numSubgraphs) != kLiteRtStatusOk || numSubgraphs == 0) {
-    fprintf(stderr, "LiteRT dump: model has no subgraph\n");
-    return;
-  }
-  LiteRtParamIndex mainIdx = 0;
-  const bool haveMain = (LiteRtGetMainModelSubgraphIndex(model, &mainIdx) == kLiteRtStatusOk);
-  for(LiteRtParamIndex s = 0; s < numSubgraphs; s++) {
-    LiteRtSubgraph sg = nullptr;
-    if(LiteRtGetModelSubgraph(model, s, &sg) != kLiteRtStatusOk || sg == nullptr) continue;
-    const char* sgName = nullptr;
-    LiteRtGetSubgraphName(sg, &sgName);
-    fprintf(stderr, "LiteRT dump: subgraph %u '%s'%s\n", (unsigned)s, sgName != nullptr ? sgName : "?",
-            (haveMain && s == mainIdx) ? " (main)" : "");
-
-    LiteRtParamIndex numOps = 0;
-    if(LiteRtGetNumSubgraphOps(sg, &numOps) == kLiteRtStatusOk) {
-      int hist[512];
-      for(int k = 0; k < 512; k++) hist[k] = 0;
-      for(LiteRtParamIndex k = 0; k < numOps; k++) {
-        LiteRtOp op = nullptr;
-        if(LiteRtGetSubgraphOp(sg, k, &op) != kLiteRtStatusOk || op == nullptr) continue;
-        LiteRtOpCode code;
-        if(LiteRtGetOpCode(op, &code) != kLiteRtStatusOk) continue;
-        const int c = (int)code;
-        if(c >= 0 && c < 512) hist[c]++;
-      }
-      fprintf(stderr, "LiteRT dump:   ops=%u :", (unsigned)numOps);
-      for(int k = 0; k < 512; k++) {
-        if(hist[k] > 0) fprintf(stderr, " %d x%d", k, hist[k]);
-      }
-      fprintf(stderr, "\n");
-    }
-    for(int pass = 0; pass < 2; pass++) {
-      const bool isInput = (pass == 0);
-      LiteRtParamIndex n = 0;
-      LiteRtStatus st =
-        isInput ? LiteRtGetNumSubgraphInputs(sg, &n) : LiteRtGetNumSubgraphOutputs(sg, &n);
-      if(st != kLiteRtStatusOk) continue;
-      for(LiteRtParamIndex i = 0; i < n; i++) {
-        LiteRtTensor tensor = nullptr;
-        LiteRtStatus tst =
-          isInput ? LiteRtGetSubgraphInput(sg, i, &tensor) : LiteRtGetSubgraphOutput(sg, i, &tensor);
-        if(tst != kLiteRtStatusOk || tensor == nullptr) {
-          fprintf(stderr, "LiteRT dump:   %s %u (no tensor)\n", isInput ? "in " : "out", (unsigned)i);
-          continue;
-        }
-        const char* nm = nullptr;
-        LiteRtGetTensorName(tensor, &nm);
-        std::string shape;
-        LiteRtRankedTensorType rtt;
-        rtt.element_type = kLiteRtElementTypeNone;
-        if(LiteRtGetRankedTensorType(tensor, &rtt) == kLiteRtStatusOk) {
-          shape = std::string(elementTypeName(rtt.element_type)) + "[";
-          for(unsigned int d = 0; d < rtt.layout.rank; d++) {
-            if(d) shape += ",";
-            shape += std::to_string(rtt.layout.dimensions[d]);
-          }
-          shape += "]";
-        }
-        else shape = "(unranked)";
-        fprintf(stderr, "LiteRT dump:   %s %u %s %s\n", isInput ? "in " : "out", (unsigned)i,
-                nm != nullptr ? nm : "?", shape.c_str());
-      }
-    }
-  }
-}
-
-
-
-
-const char* bufferTypeName(LiteRtTensorBufferType t) {
-  switch (t) {
-    case kLiteRtTensorBufferTypeHostMemory: return "host";
-    case kLiteRtTensorBufferTypeAhwb: return "ahwb";
-    case kLiteRtTensorBufferTypeIon: return "ion";
-    case kLiteRtTensorBufferTypeDmaBuf: return "dmabuf";
-    case kLiteRtTensorBufferTypeFastRpc: return "fastrpc";
-    case kLiteRtTensorBufferTypeOpenClBuffer: return "opencl";
-    case kLiteRtTensorBufferTypeGlBuffer: return "gl";
-    default: return "other";
-  }
-}
-
-// Every LiteRt call returns a status; a non-OK status is never recoverable here
-// (no partial state to roll back), so turn it into an exception with the
-// human-readable string the library provides.
-[[noreturn]] void fail(const std::string& what, LiteRtStatus st) {
-  std::string msg = "LiteRT: " + what;
-  const char* s = (st == kLiteRtStatusOk) ? nullptr : LiteRtGetStatusString(st);
-  if (s != nullptr) msg += ": ";
-  if (s != nullptr) msg += s;
-  throw std::runtime_error(msg);
-}
-
-void require(LiteRtStatus st, const std::string& what) {
-  if (st != kLiteRtStatusOk) fail(what, st);
-}
 
 float quantize(float x, float scale, int64_t zeroPoint) {
   if (scale <= 0.0f) return x;  // unquantized tensor
@@ -278,12 +155,12 @@ float quantize(float x, float scale, int64_t zeroPoint) {
 // what it is doing, so the conversion is mandatory, not an optimisation.
 void writeFloats(BufferSlot& slot, const float* src, size_t n) {
   if (slot.host == nullptr) throw std::runtime_error("LiteRT: cannot write to a non-host-addressable buffer");
-  if (slot.elementType == kLiteRtElementTypeFloat32) {
+  if (slot.elementType == kElemFloat32) {
     if (n > slot.size / sizeof(float)) throw std::runtime_error("LiteRT: input buffer too small");
     memcpy(slot.host, src, n * sizeof(float));
     return;
   }
-  if (slot.elementType == kLiteRtElementTypeInt8 || slot.elementType == kLiteRtElementTypeUInt8) {
+  if (slot.elementType == kElemInt8 || slot.elementType == kElemUInt8) {
     if (n > slot.size) throw std::runtime_error("LiteRT: input buffer too small");
     int8_t* d = (int8_t*)slot.host;
     for (size_t i = 0; i < n; i++) {
@@ -298,11 +175,11 @@ void writeFloats(BufferSlot& slot, const float* src, size_t n) {
 
 void readFloats(const BufferSlot& slot, float* dst, size_t n) {
   if (slot.host == nullptr) throw std::runtime_error("LiteRT: cannot read from a non-host-addressable buffer");
-  if (slot.elementType == kLiteRtElementTypeFloat32) {
+  if (slot.elementType == kElemFloat32) {
     memcpy(dst, slot.host, n * sizeof(float));
     return;
   }
-  if (slot.elementType == kLiteRtElementTypeInt8 || slot.elementType == kLiteRtElementTypeUInt8) {
+  if (slot.elementType == kElemInt8 || slot.elementType == kElemUInt8) {
     const int8_t* s = (const int8_t*)slot.host;
     for (size_t i = 0; i < n; i++) {
       if (!slot.perTensorQuantized) {
@@ -360,6 +237,10 @@ struct TfApi {
   int (*TensorType)(const void*) = nullptr;
   TfQuantParams (*QuantParams)(const void*) = nullptr;
   void* (*PluginCreateDelegate)(const char**, const char**, size_t) = nullptr;
+  void (*InterpOptionsDelete)(void*) = nullptr;
+  void (*InterpDelete)(void*) = nullptr;
+  void (*ModelDelete)(void*) = nullptr;
+  void (*DelegateDelete)(void*) = nullptr;
 };
 
 template <typename T>
@@ -440,6 +321,12 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   ok &= tfSym(api->hLib, "TfLiteTensorName", &api->TensorName);
   ok &= tfSym(api->hLib, "TfLiteTensorType", &api->TensorType);
   ok &= tfSym(api->hLib, "TfLiteTensorQuantizationParams", &api->QuantParams);
+  // 释放函数「取到就用、取不到就跳过」：个别版本没导出（2.16.1 就没有
+  // TfLiteDelegateDelete），不该让整个执行层起不来。进程退出时系统会回收。
+  tfSym(api->hLib, "TfLiteInterpreterOptionsDelete", &api->InterpOptionsDelete);
+  tfSym(api->hLib, "TfLiteInterpreterDelete", &api->InterpDelete);
+  tfSym(api->hLib, "TfLiteModelDelete", &api->ModelDelete);
+  tfSym(api->hLib, "TfLiteDelegateDelete", &api->DelegateDelete);
   if (!ok) return false;
 
   // delegate 库：和 libLiteRt.so 放一起
@@ -460,12 +347,24 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   } else {
     struct stat st;
     const std::string graphDir = dirOf(graphPath);
-    const std::string cands[] = {
-        graphDir + "/hexagon",
-        dirOf(graphDir) + "/hexagon",
-        dispatchDir + "/hexagon",
-        dirOf(dispatchDir) + "/hexagon",
-    };
+    // skel 必须和加载到的那份 QNN 后端库配套：版本不匹配时 delegate 会报
+    // "Qnn backend library version X is mismatched" 然后 "Failed to load skel 1002"，
+    // 挂上就失败。所以优先用「libtensorflowlite.so 所在运行库」旁边的 hexagon
+    // （我们的 runtime/ 是 lib/ 与 hexagon/ 并列），其次才是模型目录里那份
+    // （App 内置时模型目录的 skel 与 APK 自带的 QNN 库配套，也能用）。
+    std::vector<std::string> cands;
+    {
+      Dl_info di;
+      void* sym = dlsym(api->hLib, "TfLiteModelCreateFromFile");
+      if (sym != nullptr && dladdr(sym, &di) != 0 && di.dli_fname != nullptr) {
+        const std::string libDir = dirOf(di.dli_fname);
+        cands.push_back(dirOf(libDir) + "/hexagon");
+        cands.push_back(libDir + "/hexagon");
+      }
+    }
+    cands.push_back(graphDir + "/hexagon");
+    cands.push_back(dirOf(graphDir) + "/hexagon");
+    cands.push_back(dispatchDir + "/hexagon");
     for (const std::string& c : cands) {
       if (stat(c.c_str(), &st) == 0) { skelDir = c; break; }
     }
@@ -537,133 +436,27 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   return true;
 }
 
-void createSlot(ComputeContext* ctx, int index, bool isInput, LiteRtTensor tensor, BufferSlot& slot) {
-  // TFLite 执行层：缓冲就是 interpreter 自己的张量内存，直接拿，不需要 managed buffer。
-  if (ctx->useTfExec) {
-    auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
-    void* t = isInput ? api->GetIn(ctx->tfInterp, index) : api->GetOut(ctx->tfInterp, index);
-    if (t == nullptr) throw std::runtime_error("LiteRT: TFLite 张量取不到");
-    slot.elementType = (LiteRtElementType)api->TensorType(t);
-    slot.size = api->TensorByteSize(t);
-    slot.host = api->TensorData(t);
-    const char* nm = api->TensorName(t);
-    if (nm != nullptr) slot.name = nm;
-    const TfQuantParams q = api->QuantParams(t);
-    slot.scale = q.scale;
-    slot.zeroPoint = q.zero_point;
-    slot.perTensorQuantized = (q.scale != 1.0f || q.zero_point != 0);
-    slot.buffer = nullptr;
-    slot.locked = false;
-    if (slot.host == nullptr) throw std::runtime_error("LiteRT: TFLite 张量没有可写内存");
-    return;
-  }
-  LiteRtRankedTensorType rtt;
-  rtt.element_type = kLiteRtElementTypeNone;
-  require(LiteRtGetRankedTensorType(tensor, &rtt), "LiteRtGetRankedTensorType");
-  slot.elementType = rtt.element_type;
-  {
-    const char* nm = nullptr;
-    if (LiteRtGetTensorName(tensor, &nm) == kLiteRtStatusOk && nm != nullptr) {
-      slot.name = nm;
-    }
-  }
-
-  LiteRtQuantizationPerTensor q;
-  q.scale = 1.0f;
-  q.zero_point = 0;
-  if (LiteRtGetPerTensorQuantization(tensor, &q) == kLiteRtStatusOk) {
-    slot.scale = q.scale;
-    slot.zeroPoint = q.zero_point;
-    slot.perTensorQuantized = (q.scale != 1.0f || q.zero_point != 0);
-  }
-
-  LiteRtTensorBufferRequirements reqs = nullptr;
-  if (isInput) {
-    require(LiteRtGetCompiledModelInputBufferRequirements(ctx->compiled, ctx->signatureIndex, index, &reqs),
-            "LiteRtGetCompiledModelInputBufferRequirements");
-  } else {
-    require(LiteRtGetCompiledModelOutputBufferRequirements(ctx->compiled, ctx->signatureIndex, index, &reqs),
-            "LiteRtGetCompiledModelOutputBufferRequirements");
-  }
-
-  int numTypes = 0;
-  require(LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(reqs, &numTypes),
-          "LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes");
-
-  // Host memory first: no mapping needed, and it is what the CPU path wants.
-  static const LiteRtTensorBufferType kPreference[] = {
-    kLiteRtTensorBufferTypeHostMemory,
-    kLiteRtTensorBufferTypeAhwb,
-    kLiteRtTensorBufferTypeDmaBuf,
-    kLiteRtTensorBufferTypeFastRpc,
-    kLiteRtTensorBufferTypeIon,
-  };
-
-  LiteRtTensorBufferType chosen = kLiteRtTensorBufferTypeUnknown;
-  for (size_t p = 0; p < sizeof(kPreference) / sizeof(kPreference[0]) && chosen == kLiteRtTensorBufferTypeUnknown;
-       p++) {
-    for (int i = 0; i < numTypes; i++) {
-      LiteRtTensorBufferType t = kLiteRtTensorBufferTypeUnknown;
-      if (LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(reqs, i, &t) == kLiteRtStatusOk && t == kPreference[p]) {
-        chosen = t;
-        break;
-      }
-    }
-  }
-  if (chosen == kLiteRtTensorBufferTypeUnknown) {
-    throw std::runtime_error("LiteRT: no usable buffer type among the ones the compiled model advertises");
-  }
-
-  size_t reqSize = 0;
-  require(LiteRtGetTensorBufferRequirementsBufferSize(reqs, &reqSize), "LiteRtGetTensorBufferRequirementsBufferSize");
-  size_t tensorSize = 0;
-  LiteRtGetNumLayoutElements(&rtt.layout, &tensorSize);
-  size_t esize = elementSize(rtt.element_type);
-  if (esize == 0) throw std::runtime_error("LiteRT: tensor has an unsupported element type");
-  size_t bytes = tensorSize * esize;
-  if (reqSize > bytes) bytes = reqSize;
-
-  {
-    const LiteRtStatus st =
-        LiteRtCreateManagedTensorBuffer(ctx->env, chosen, &rtt, bytes, &slot.buffer);
-    if (st != kLiteRtStatusOk) {
-      // 失败原因全打出来：是哪个张量、什么类型、算出多大——否则只有一句
-      // "RuntimeFailure" 完全无从下手。
-      std::string shape;
-      for (size_t d = 0; d < rtt.layout.rank; d++) {
-        shape += (d ? "x" : "") + std::to_string(rtt.layout.dimensions[d]);
-      }
-      char msg[512];
-      snprintf(msg, sizeof(msg),
-               "LiteRtCreateManagedTensorBuffer failed: %s %s '%s' type=%d shape=%s "
-               "numElements=%zu elementSize=%zu reqSize=%zu bytes=%zu bufType=%d status=%d",
-               isInput ? "input" : "output", std::to_string(index).c_str(),
-               slot.name.c_str(), (int)rtt.element_type, shape.c_str(), tensorSize, esize,
-               reqSize, bytes, (int)chosen, (int)st);
-      throw std::runtime_error(std::string("LiteRT: ") + msg);
-    }
-  }
-  slot.size = bytes;
-
-  // One lock for the handle's lifetime. Locking per evaluation would re-map on
-  // every move; the accelerator path is dominated by the run itself, so the
-  // saving is small, but the per-eval lock/unlock pair is not free either.
-  void* addr = nullptr;
-  require(LiteRtLockTensorBuffer(slot.buffer, &addr, kLiteRtTensorBufferLockModeReadWrite),
-          "LiteRtLockTensorBuffer");
-  slot.host = addr;
-  slot.locked = (addr != nullptr);
+void createSlot(ComputeContext* ctx, int index, bool isInput, BufferSlot& slot) {
+  // TFLite 的 interpreter 张量内存本来就是 host 可寻址的：直接拿来用，
+  // 不需要 managed buffer / lock / requirements 那一套。
+  auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
+  void* t = isInput ? api->GetIn(ctx->tfInterp, index) : api->GetOut(ctx->tfInterp, index);
+  if (t == nullptr) throw std::runtime_error("TFLite: 张量取不到");
+  slot.elementType = (TfElementType)api->TensorType(t);
+  slot.size = api->TensorByteSize(t);
+  slot.host = api->TensorData(t);
+  const char* nm = api->TensorName(t);
+  if (nm != nullptr) slot.name = nm;
+  const TfQuantParams q = api->QuantParams(t);
+  slot.scale = q.scale;
+  slot.zeroPoint = q.zero_point;
+  slot.perTensorQuantized = (q.scale != 1.0f || q.zero_point != 0);
+  if (slot.host == nullptr) throw std::runtime_error("TFLite: 张量没有可写的 host 内存");
 }
 
 void destroySlots(std::vector<BufferSlot>& slots) {
-  for (size_t i = 0; i < slots.size(); i++) {
-    if (slots[i].buffer != nullptr) {
-      if (slots[i].locked) LiteRtUnlockTensorBuffer(slots[i].buffer);
-      LiteRtDestroyTensorBuffer(slots[i].buffer);
-      slots[i].buffer = nullptr;
-      slots[i].host = nullptr;
-    }
-  }
+  // 张量内存归 interpreter 所有，这里只清本引擎持有的指针，不释放。
+  for (size_t i = 0; i < slots.size(); i++) slots[i].host = nullptr;
 }
 
 // Assembles the per-tensor read results into the 1094-float layout every
@@ -879,197 +672,70 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   (void)cfg;
 
   auto ctx = std::make_unique<ComputeContext>();
+  ctx->nnXLen = nnXLen;
+  ctx->nnYLen = nnYLen;
+  ctx->acceleratorName = "NPU";
 
-  // KATAGO_LITERT_VERBOSE=1 raises LiteRT's log threshold. Without it the compiler's
-  // diagnostics for a failed LiteRtCreateCompiledModel are logged below the default
-  // level and never reach logcat, so the failure has no visible cause.
-  if(getenv("KATAGO_LITERT_VERBOSE") != nullptr) {
-    // A real logger is required: passing nullptr to LiteRtSetMinLoggerSeverity is
-    // rejected, and the default threshold then hides the compiler's diagnostics.
-    LiteRtLogger lg = nullptr;
-    if(LiteRtCreateLogger(&lg) == kLiteRtStatusOk && lg != nullptr) {
-      LiteRtSetMinLoggerSeverity(lg, kLiteRtLogSeverityVerbose);
-      LiteRtSetDefaultLogger(lg);
-    }
-  }
-
-  // Where libLiteRt dlopen's the vendor libraries from. Default to the model's own
-  // directory: on device the model, the dispatch library and the QNN runtime are
-  // normally pushed together.
-  //
-  // Two separate directories, not one: the dispatch library runs the graph, the
-  // compiler plugin turns a graph into an accelerator-executable one. The plugin is
-  // only shipped in the _jit NPU runtime archive; without it LiteRtCreateCompiledModel
-  // fails for every graph, including trivial ones, and QNN is never reached.
-  // Where the vendor libraries live. The order matters when this engine is dropped into an
-  // app that launches it by path: the env var wins, then a litert/ subdirectory beside the
-  // executable (self-contained bundle, no environment needed), then the executable's own
-  // directory, then the model's directory.
+  // 运行库目录：dlopen 原生 libtensorflowlite.so / libQnnTFLiteDelegate.so 用，
+  // 也用来给 delegate 定位 hexagon skel。顺序：环境变量 -> 可执行文件旁的 litert/ ->
+  // 可执行文件目录 -> 模型目录。
   auto hasFile = [](const std::string& dir, const char* name) {
     struct stat st;
     return !dir.empty() && stat((dir + "/" + name).c_str(), &st) == 0;
   };
   const std::string exeDir = dirOf(selfExePath());
   const std::string modelDir = dirOf(loadedModel->graphPath);
-  std::string dispatchDir = envOrEmpty("LITERT_DISPATCH_LIB_DIR");
-  if (dispatchDir.empty() && hasFile(exeDir + "/litert", "libLiteRtDispatch_Qualcomm.so"))
-    dispatchDir = exeDir + "/litert";
-  if (dispatchDir.empty() && hasFile(exeDir, "libLiteRtDispatch_Qualcomm.so")) dispatchDir = exeDir;
-  if (dispatchDir.empty() && hasFile(modelDir, "libLiteRtDispatch_Qualcomm.so")) dispatchDir = modelDir;
+  std::string dispatchDir = envOrEmpty("KATAGO_TFLITE_LIB_DIR");
+  if (dispatchDir.empty() && hasFile(exeDir + "/litert", "libtensorflowlite.so")) dispatchDir = exeDir + "/litert";
+  if (dispatchDir.empty() && hasFile(exeDir, "libtensorflowlite.so")) dispatchDir = exeDir;
+  if (dispatchDir.empty() && hasFile(modelDir, "libtensorflowlite.so")) dispatchDir = modelDir;
   if (dispatchDir.empty()) dispatchDir = modelDir;
 
-  std::string pluginDir = envOrEmpty("LITERT_COMPILER_PLUGIN_LIB_DIR");
-  if (pluginDir.empty()) pluginDir = dispatchDir;
-
-  LiteRtEnvOption opts[2];
-  opts[0].tag = kLiteRtEnvOptionTagCompilerPluginLibraryDir;
-  opts[0].value.type = kLiteRtAnyTypeString;
-  opts[0].value.str_value = pluginDir.c_str();
-  opts[1].tag = kLiteRtEnvOptionTagDispatchLibraryDir;
-  opts[1].value.type = kLiteRtAnyTypeString;
-  opts[1].value.str_value = dispatchDir.c_str();
-
-  require(LiteRtCreateEnvironment(2, opts, &ctx->env), "LiteRtCreateEnvironment");
-
-  require(LiteRtCreateModelFromFile(ctx->env, loadedModel->graphPath.c_str(), &ctx->model),
-          "LiteRtCreateModelFromFile");
-
-  if(getenv("KATAGO_LITERT_DUMP") != nullptr) logModelIO(ctx->model);
-
-  require(LiteRtCreateOptions(&ctx->options), "LiteRtCreateOptions");
-  // NPU only. CPU is the fallback, and it is reachable without going through
-  // this backend at all (hybrid dispatches to Eigen for that).
-  //
-  // KATAGO_LITERT_FORCE_CPU compiles with the default accelerator set instead, which
-  // separates "the NPU path cannot compile this graph" from "the graph cannot compile".
-  if(getenv("KATAGO_LITERT_FORCE_CPU") != nullptr) {
-    // Diagnostic: compile for the CPU so a failure here means the graph itself is the
-    // problem, not the NPU path.
-    require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorCpu),
-            "LiteRtSetOptionsHardwareAccelerators(Cpu)");
+  // 执行层：原生 libtensorflowlite.so + QnnTFLiteDelegate。这条后端只有这一条执行
+  // 路径，所以失败就是硬错误（initTfExec 里会把 dlopen 结果、delegate 键、skel
+  // 目录全部打出来）。
+  if (!initTfExec(ctx.get(), loadedModel->graphPath, dispatchDir, logger)) {
+    throw std::runtime_error(
+        "TFLite: 执行层初始化失败（需要 libtensorflowlite.so + libQnnTFLiteDelegate.so "
+        "+ 与 QNN 后端库配套的 hexagon skel 目录）。具体原因见上面 LiteRT: 开头的诊断行。");
   }
-  else {
-    require(LiteRtSetOptionsHardwareAccelerators(ctx->options, kLiteRtHwAcceleratorNpu),
-            "LiteRtSetOptionsHardwareAccelerators(Npu)");
+  logLine(logger, "TFLite: dispatch dir " + dispatchDir);
+
+  // 张量名、个数、policy 通道数全部从 interpreter 读，不依赖任何签名元数据。
+  auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
+  const int numInputs = (int)api->GetInCount(ctx->tfInterp);
+  const int numOutputs = (int)api->GetOutCount(ctx->tfInterp);
+  for (int i = 0; i < numInputs; i++) {
+    const char* nm = api->TensorName(api->GetIn(ctx->tfInterp, i));
+    ctx->inputNames.push_back(nm != nullptr ? nm : "");
   }
-
-  // 执行层二选一。必须在任何 LiteRT 编译动作之前决定，否则默认路径会被
-  // dispatch 带崩：
-  //   - TFLite delegate（默认）：只需要 model，完全不碰 dispatch，因此不会触发
-  //     dispatch/plugin 在不同 Android 上的加载/ABI 失败
-  //     （2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用新版 Android 已移除的
-  //      android::base::MappedFile::Create；2.3.2 修了这个，但 dispatch 初始化
-  //      在 SM8550 上仍会在 QNN 后端初始化阶段挂掉）；
-  //   - LiteRT dispatch（KATAGO_EXEC=litert 或 TFLite 初始化失败时才走）。
-  const char* execEnv = getenv("KATAGO_EXEC");
-  const bool wantTf = (execEnv == nullptr) || (std::string(execEnv) != "litert");
-  if (wantTf) {
-    ctx->useTfExec = initTfExec(ctx.get(), loadedModel->graphPath, dispatchDir, logger);
+  for (int i = 0; i < numOutputs; i++) {
+    const char* nm = api->TensorName(api->GetOut(ctx->tfInterp, i));
+    ctx->outputNames.push_back(nm != nullptr ? nm : "");
   }
-  logLine(logger, "LiteRT: dispatch dir " + dispatchDir);
-
-  if (!ctx->useTfExec) {
-    require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
-            "LiteRtCreateCompiledModel");
-  } else {
-    logLine(logger, "LiteRT: 跳过 compiled model（走 TFLite delegate）");
-  }
-
-  bool fully = false;
-  if (!ctx->useTfExec && LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk) {
-    // stderr rather than Logger: logger is null in GTP mode, and this is the one line that
-    // says whether the graph is on the accelerator or partly on the CPU.
-    fprintf(stderr, "LiteRT: compiled %s, fully accelerated: %s\n", loadedModel->graphPath.c_str(),
-            fully ? "yes" : "no");
-    if (!fully) {
-      fprintf(stderr,
-              "LiteRT: warning: the graph is only partly on the NPU; some ops fell back to the CPU. "
-              "Check that libLiteRtDispatch_Qualcomm.so matches this SoC's Hexagon version.\n");
-    }
-  }
-  ctx->acceleratorName = "NPU";
-  ctx->nnXLen = nnXLen;
-  ctx->nnYLen = nnYLen;
-
-  // 执行层已在前面决定（必须早于 LiteRtCreateCompiledModel，见那里的注释）。
-
-  // Pick the signature and record the real tensor names. This is also where the
-  // export convention is decided, because the names are ground truth.
-  LiteRtParamIndex numSignatures = 0;
-  require(LiteRtGetNumModelSignatures(ctx->model, &numSignatures), "LiteRtGetNumModelSignatures");
-  if (numSignatures == 0) throw std::runtime_error("LiteRT: graph has no signature");
-
-  LiteRtSignature signature = nullptr;
-  require(LiteRtGetModelSignature(ctx->model, 0, &signature), "LiteRtGetModelSignature");
-  ctx->signatureIndex = 0;
-
-  LiteRtParamIndex numInputs = 0;
-  require(LiteRtGetNumSignatureInputs(signature, &numInputs), "LiteRtGetNumSignatureInputs");
-  for (LiteRtParamIndex i = 0; i < numInputs; i++) {
-    const char* name = nullptr;
-    require(LiteRtGetSignatureInputName(signature, i, &name), "LiteRtGetSignatureInputName");
-    ctx->inputNames.push_back(name != nullptr ? name : "");
-  }
-
-  LiteRtParamIndex numOutputs = 0;
-  require(LiteRtGetNumSignatureOutputs(signature, &numOutputs), "LiteRtGetNumSignatureOutputs");
-  for (LiteRtParamIndex i = 0; i < numOutputs; i++) {
-    const char* name = nullptr;
-    require(LiteRtGetSignatureOutputName(signature, i, &name), "LiteRtGetSignatureOutputName");
-    ctx->outputNames.push_back(name != nullptr ? name : "");
-  }
-
-  // PyTorch exports name outputs output_*; ONNX exports use Output*.
   ctx->pytorchLayout = !ctx->outputNames.empty() && ctx->outputNames[0].rfind("output_", 0) == 0;
 
-  // The policy channel count comes off the graph, not the descriptor: a sidecar
-  // descriptor has no room for it, and packRaw needs it to split the policy tensor into
-  // policy and optimistic policy. Output 0 is the policy tensor in both conventions, and
-  // its element count is channels * (area + 1).
+  // policy 通道数 = 输出 0 的元素数 / (area + 1)。输出是 float32，用字节数推即可。
   {
     const int plane = nnXLen * nnYLen + 1;
-    LiteRtTensor tensor = nullptr;
-    bool haveShape = false;
-    if(plane > 0 && LiteRtGetSignatureOutputTensorByIndex(signature, 0, &tensor) == kLiteRtStatusOk &&
-       tensor != nullptr) {
-      LiteRtRankedTensorType rtt;
-      rtt.element_type = kLiteRtElementTypeNone;
-      if(LiteRtGetRankedTensorType(tensor, &rtt) == kLiteRtStatusOk && rtt.layout.rank > 0) {
-        int64_t count = 1;
-        haveShape = true;
-        for(unsigned int d = 0; d < rtt.layout.rank; d++) {
-          if(rtt.layout.dimensions[d] <= 0) { haveShape = false; break; }
-          count *= (int64_t)rtt.layout.dimensions[d];
-        }
-        if(haveShape && count > 0 && (count % plane) == 0) {
-          const int64_t channels = count / plane;
-          if(channels >= 1 && channels <= 8) ctx->numPolicyChannels = (int)channels;
-        }
-        else {
-          haveShape = false;
-        }
+    void* t = api->GetOut(ctx->tfInterp, 0);
+    if (plane > 0 && t != nullptr) {
+      const int64_t count = (int64_t)(api->TensorByteSize(t) / sizeof(float));
+      if (count > 0 && (count % plane) == 0) {
+        const int64_t channels = count / plane;
+        if (channels >= 1 && channels <= 8) ctx->numPolicyChannels = (int)channels;
       }
-    }
-    if(!haveShape && logger != nullptr) {
-      logLine(logger,
-              "LiteRT: could not read a static shape for the policy output; assuming 1 policy channel");
     }
   }
 
-  if(logger != nullptr) {
+  if (logger != nullptr) {
     std::string inNames, outNames;
-    for(size_t i = 0; i < ctx->inputNames.size(); i++) {
-      if(i) inNames += ", ";
-      inNames += ctx->inputNames[i];
-    }
-    for(size_t i = 0; i < ctx->outputNames.size(); i++) {
-      if(i) outNames += ", ";
-      outNames += ctx->outputNames[i];
-    }
-    logLine(logger, "LiteRT: " + std::string(ctx->pytorchLayout ? "pytorch" : "onnx") + " layout, inputs [" +
-                      inNames + "], outputs [" + outNames + "]");
-    logLine(logger, "LiteRT: policy channels " + std::to_string(ctx->numPolicyChannels));
-    if(!loadedModel->loadNote.empty()) logLine(logger, "LiteRT: " + loadedModel->loadNote);
+    for (size_t i = 0; i < ctx->inputNames.size(); i++) { if (i) inNames += ", "; inNames += ctx->inputNames[i]; }
+    for (size_t i = 0; i < ctx->outputNames.size(); i++) { if (i) outNames += ", "; outNames += ctx->outputNames[i]; }
+    logLine(logger, "TFLite: " + std::string(ctx->pytorchLayout ? "pytorch" : "onnx") + " layout, inputs [" +
+                        inNames + "], outputs [" + outNames + "]");
+    logLine(logger, "TFLite: policy channels " + std::to_string(ctx->numPolicyChannels));
+    if (!loadedModel->loadNote.empty()) logLine(logger, "TFLite: " + loadedModel->loadNote);
   }
 
   return ctx.release();
@@ -1077,10 +743,17 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
 
 void freeComputeContext(ComputeContext* computeContext) {
   if (computeContext == nullptr) return;
-  if (computeContext->compiled != nullptr) LiteRtDestroyCompiledModel(computeContext->compiled);
-  if (computeContext->options != nullptr) LiteRtDestroyOptions(computeContext->options);
-  if (computeContext->model != nullptr) LiteRtDestroyModel(computeContext->model);
-  if (computeContext->env != nullptr) LiteRtDestroyEnvironment(computeContext->env);
+  // 释放顺序：interpreter -> delegate -> model（delegate 在 interpreter 之后销毁，
+  // 否则 interpreter 析构时还会访问已经没了的 delegate）。
+  if (computeContext->tfApi != nullptr) {
+    auto* api = reinterpret_cast<TfApi*>(computeContext->tfApi);
+    if (computeContext->tfInterp != nullptr && api->InterpDelete != nullptr)
+      api->InterpDelete(computeContext->tfInterp);
+    if (computeContext->tfDelegate != nullptr && api->DelegateDelete != nullptr)
+      api->DelegateDelete(computeContext->tfDelegate);
+    if (computeContext->tfModel != nullptr && api->ModelDelete != nullptr)
+      api->ModelDelete(computeContext->tfModel);
+  }
   delete computeContext;
 }
 
@@ -1092,7 +765,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   (void)gpuIdxForThisThread;
   (void)serverThreadIdx;
 
-  if (context->compiled == nullptr) throw std::runtime_error("LiteRT: no compiled model");
+  // 这条后端没有 compiled model（不编译，直接 interpreter + delegate）。
 
   // createComputeHandle 由每个 NN server thread 各调用一次，正好在这里绑核。
   pinCurrentThreadToBigCores(logger);
@@ -1128,18 +801,15 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   h->numPolicyChannels = context->numPolicyChannels;
   h->outputNames = context->outputNames;
 
-  // One signature, one subgraph: the graphs we export are batch-1 and single.
-  LiteRtSignature signature = nullptr;
-  require(LiteRtGetModelSignature(context->model, context->signatureIndex, &signature), "LiteRtGetModelSignature");
-
-  LiteRtParamIndex numInputs = 0;
-  require(LiteRtGetNumSignatureInputs(signature, &numInputs), "LiteRtGetNumSignatureInputs");
-  for (LiteRtParamIndex i = 0; i < numInputs; i++) {
-    LiteRtTensor tensor = nullptr;
-    require(LiteRtGetSignatureInputTensorByIndex(signature, i, &tensor), "LiteRtGetSignatureInputTensorByIndex");
-    BufferSlot slot;
-    createSlot(context, (int)i, true, tensor, slot);
-    h->inputs.push_back(slot);
+  // 输入张量：个数与视图都从 interpreter 取（同一个 .tflite，顺序稳定）。
+  {
+    auto* tfApi = reinterpret_cast<TfApi*>(context->tfApi);
+    const int numInputs = (int)tfApi->GetInCount(context->tfInterp);
+    for (int i = 0; i < numInputs; i++) {
+      BufferSlot slot;
+      createSlot(context, i, true, slot);
+      h->inputs.push_back(slot);
+    }
   }
 
   // ---- KataGo 图契约 ----
@@ -1238,14 +908,14 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     }
   }
 
-  LiteRtParamIndex numOutputs = 0;
-  require(LiteRtGetNumSignatureOutputs(signature, &numOutputs), "LiteRtGetNumSignatureOutputs");
-  for (LiteRtParamIndex i = 0; i < numOutputs; i++) {
-    LiteRtTensor tensor = nullptr;
-    require(LiteRtGetSignatureOutputTensorByIndex(signature, i, &tensor), "LiteRtGetSignatureOutputTensorByIndex");
-    BufferSlot slot;
-    createSlot(context, (int)i, false, tensor, slot);
-    h->outputs.push_back(slot);
+  {
+    auto* tfApi = reinterpret_cast<TfApi*>(context->tfApi);
+    const int numOutputs = (int)tfApi->GetOutCount(context->tfInterp);
+    for (int i = 0; i < numOutputs; i++) {
+      BufferSlot slot;
+      createSlot(context, i, false, slot);
+      h->outputs.push_back(slot);
+    }
   }
 
   h->raw.assign(kRawOutputs, 0.0f);
@@ -1337,14 +1007,6 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
                              " rows requested but only " + std::to_string(outputs.size()) +
                              " output slots available");
   }
-
-  std::vector<LiteRtTensorBuffer> inBufs;
-  inBufs.reserve(h->inputs.size());
-  for(size_t i = 0; i < h->inputs.size(); i++) inBufs.push_back(h->inputs[i].buffer);
-
-  std::vector<LiteRtTensorBuffer> outBufs;
-  outBufs.reserve(h->outputs.size());
-  for(size_t i = 0; i < h->outputs.size(); i++) outBufs.push_back(h->outputs[i].buffer);
 
   const int area = h->nnXLen * h->nnYLen;
 
@@ -1475,17 +1137,14 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     const auto tStage2 = clk::now();
     accInput += std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count();
     tMark = tStage2;
-    if (h->context->useTfExec) {
-      // TFLite 执行层：输入已经直接写进 interpreter 的张量内存，这里只要 Invoke。
-      // 省掉了 dispatch 通路每次调用的 QnnMem_register/deRegister。
+    // 输入已经直接写进 interpreter 的张量内存（BufferSlot.host 就是它），这里只要
+    // Invoke。没有 managed buffer 的 lock/unlock，也没有 dispatch 的
+    // QnnMem_register/deRegister。
+    {
       auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
       if (api->Invoke(h->context->tfInterp) != 0) {
-        throw std::runtime_error("LiteRT: TfLiteInterpreterInvoke 失败");
+        throw std::runtime_error("TFLite: TfLiteInterpreterInvoke 失败");
       }
-    } else {
-      require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(),
-                                     inBufs.data(), outBufs.size(), outBufs.data()),
-              "LiteRtRunCompiledModel");
     }
     const auto tStage3 = clk::now();
     accInvoke += std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count();

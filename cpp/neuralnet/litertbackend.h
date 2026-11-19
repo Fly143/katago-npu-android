@@ -10,33 +10,36 @@
 #include <string>
 #include <vector>
 
-// LiteRT C API (litert/c/*.h).
+// 这个后端以前是「LiteRT C API + libLiteRtDispatch_Qualcomm.so」。现在改成
+// 「原生 TensorFlow Lite（libtensorflowlite.so）+ libQnnTFLiteDelegate.so」，
+// 与 BadukAI / 阿Q 同构。宏名沿用 USE_LITERT_BACKEND，它只用于选中本文件。
 //
-// Deliberately NOT the C++ API (litert/cc/*.h): those wrappers pull in absl
-// (status, statusor, span, strings) and flatbuffers, which would add roughly a
-// hundred build targets and a configure-time git clone to every build. The C
-// headers are self-contained (libc plus EGL/GLES type declarations), so this
-// backend has zero external dependencies and links straight against
-// libLiteRt.so, which exports 694 LiteRt* symbols.
+// 为什么彻底不用 LiteRT：
+//   1. 一个进程里只能有一个 TFLite 运行时。libLiteRt.so 是 DT_NEEDED 链进来的、
+//      自带 207 个全局 TfLite*，再 dlopen 一份原生 libtensorflowlite.so 就会
+//      符号互相打岔 → segfault；bionic 不支持 RTLD_DEEPBIND，无法隔离。
+//   2. LiteRT 的 dispatch/compiler 插件各有一个 ABI 坑，两个版本都在这台机器上
+//      加载失败并把引擎带崩：2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用
+//      新版 Android 已移除的 android::base::MappedFile::Create；2.3.2 的引用
+//      android::BBinder::setTransactionCodeMap（旧设备上没有）。
+//   3. QnnTFLiteDelegate 自己实现 TfLiteDelegate 接口，不 import 任何 TFLite
+//      符号（未定义 TfLite* 符号数 = 0），所以耦合点只有 TfLiteDelegate 结构体
+//      ABI。原生 TFLite 2.12.0 / 2.14.0 / 2.15.0 / 2.16.1 实测都能 191/191
+//      全量委托、0.851-0.869 ms/次（SM8550 / 20b）。
 //
-// libLiteRt.so is Apache-2.0 and ships inside the APK. The Qualcomm dispatch
-// library is dlopen'd by libLiteRt at runtime from the directory named by
-// kLiteRtEnvOptionTagDispatchLibraryDir; it is SoC specific
-// (v69/v73/v75/v79/v81) and is chosen at deploy time via LITERT_DISPATCH_LIB_DIR.
-#include "litert/c/litert_any.h"
-#include "litert/c/litert_common.h"
-#include "litert/c/litert_compiled_model.h"
-#include "litert/c/litert_environment.h"
-#include "litert/c/litert_environment_options.h"
-#include "litert/c/litert_layout.h"
-#include "litert/c/litert_model.h"
-#include "litert/c/litert_model_types.h"
-#include "litert/c/litert_options.h"
-#include "litert/c/litert_tensor_buffer.h"
-#include "litert/c/litert_tensor_buffer_requirements.h"
-#include "litert/c/litert_tensor_buffer_types.h"
+// 所以只 dlopen 原生 libtensorflowlite.so 拿 TFLite C API，建 interpreter 时挂
+// QNN delegate。库全部运行时加载，编译期零外部依赖。
 
 namespace NeuralNetLiteRT {
+
+// 张量元素类型。取值与 TFLite 的 TfLiteType 一致（float32=1 / uint8=3 / int8=9），
+// 量化转换逻辑只关心这三类。原来直接用 kLiteRtElementType*，数值不变。
+enum TfElementType {
+  kElemNone = 0,
+  kElemFloat32 = 1,
+  kElemUInt8 = 3,
+  kElemInt8 = 9,
+};
 
 // Every exported KataGo graph emits a single default signature.
 constexpr const char* kDefaultSignatureName = "serving_default";
@@ -80,26 +83,17 @@ struct LoadedModel {
 };
 
 struct ComputeContext {
-  LiteRtEnvironment env = nullptr;
-  LiteRtModel model = nullptr;
-  LiteRtOptions options = nullptr;
-  LiteRtCompiledModel compiled = nullptr;
   std::string acceleratorName;  // resolved at create time, for the log
-  int signatureIndex = 0;
 
-  // 执行层。libLiteRt.so 内部就是 TFLite 运行时，并导出了完整的 TFLite C API
-  // （TfLiteModelCreateFromFile / TfLiteInterpreterOptionsAddDelegate / Invoke ...），
-  // 所以可以挂 QnnTFLiteDelegate 这条通路。而 LiteRT 自己的 accelerator/dispatch：
-  //   - 每次 invoke 都重新 QnnMem_register/deRegister 张量缓冲
-  //   - 没有任何 QNN 调优旋钮（Lrt*QualcommOptions 只存在于头文件，发布的
-  //     libLiteRt.so / libLiteRtDispatch_Qualcomm.so 都不导出）
-  // 实测同一份 20b.tflite：dispatch 17ms/次，delegate 0.85ms/次。
-  // KATAGO_EXEC=litert 可回退到 dispatch 通路做对照。
+  // 执行层：tfApi 是 dlopen 原生 libtensorflowlite.so 后 dlsym 出来的函数表
+  // （见 cpp 里的 TfApi）；其余是 TfLiteModel / TfLiteInterpreter /
+  // TfLiteDelegate 的不透明指针。
   void* tfApi = nullptr;      // TfApi*
   void* tfModel = nullptr;    // TfLiteModel*
   void* tfInterp = nullptr;   // TfLiteInterpreter*
   void* tfDelegate = nullptr; // TfLiteDelegate*
-  bool useTfExec = false;
+  void* tfLib = nullptr;      // dlopen 原生 libtensorflowlite.so 的句柄
+
 
   // Board size is not in ModelDesc: the engine passes it in per context, so the
   // context owns it and handles read it back from there.
@@ -124,14 +118,15 @@ struct ComputeContext {
 // One tensor buffer plus, when the buffer is host-addressable, where its bytes
 // live. For buffers the accelerator owns (AHWB / FastRPC), `host` is a mapping
 // kept locked for the handle's lifetime so getOutput can memcpy in and out.
+// 一个张量的 host 侧视图。TFLite 的 interpreter 张量内存本来就是 host 可寻址的，
+// 所以这里只是 {指针, 字节数, 元素类型, 量化参数} 的打包。
 struct BufferSlot {
-  LiteRtTensorBuffer buffer = nullptr;
   void* host = nullptr;
   size_t size = 0;
   bool locked = false;
   // Element type of the tensor this slot serves. int8 tensors need the input
   // quantized on the way in and the output dequantized on the way out.
-  LiteRtElementType elementType = kLiteRtElementTypeNone;
+  TfElementType elementType = kElemNone;
   float scale = 1.0f;
   int64_t zeroPoint = 0;
   bool perTensorQuantized = false;
