@@ -438,6 +438,24 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     keys.push_back("skel_library_dir");
     vals.push_back(skelDir.c_str());
   }
+  // delegate 库里还有这些键（从 libQnnTFLiteDelegate.so 的字符串里挖出来的），
+  // 默认不传，用环境变量逐个试。htp_use_conv_hmx 最可疑：HMX 是骁龙 NPU 里
+  // 专门跑卷积的硬件单元，不走它等于用通用单元。
+  static std::string optBuf[4];
+  const struct { const char* env; const char* key; int slot; } extra[] = {
+      {"KATAGO_HTP_HMX", "htp_use_conv_hmx", 0},
+      {"KATAGO_HTP_OPT", "htp_optimization_strategy", 1},
+      {"KATAGO_HTP_PREC", "htp_precision", 2},
+      {"KATAGO_QNN_CACHE", "cache_dir", 3},
+  };
+  for (const auto& e : extra) {
+    if (const char* v = getenv(e.env)) {
+      optBuf[e.slot] = v;
+      keys.push_back(e.key);
+      vals.push_back(optBuf[e.slot].c_str());
+      fprintf(stderr, "LiteRT: delegate %s=%s\n", e.key, v);
+    }
+  }
   ctx->tfDelegate = api->PluginCreateDelegate(keys.data(), vals.data(), keys.size());
   if (ctx->tfDelegate == nullptr) {
     fprintf(stderr, "LiteRT: QnnTFLiteDelegate 创建失败\n");
