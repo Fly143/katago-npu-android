@@ -9,6 +9,7 @@
 #include <fstream>
 #include <mutex>
 #include <sched.h>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -324,7 +325,167 @@ void readFloats(const BufferSlot& slot, float* dst, size_t n) {
 // and asking for the wrong one fails at run time rather than here. We take the
 // first type the compiled model says it supports, preferring host memory
 // because that is the only one that needs no further mapping.
+// ---- TFLite delegate 执行层 -------------------------------------------------
+//
+// libLiteRt.so 就是 TFLite 运行时，并导出了完整的 TFLite C API（207 个 TfLite*），
+// 所以不需要引入 libtensorflowlite.so：直接用 libLiteRt.so 建 interpreter，
+// 再挂 libQnnTFLiteDelegate.so 提供的 delegate。
+//
+// 全部通过 dlopen/dlsym 取符号：TFLite 的 C API 头在 litert SDK 里没有，
+// 而签名是稳定的 ABI，自己声明即可，避免多引一份头文件依赖。
+// TfLiteType 的枚举值和 LiteRtElementType 完全一致（Float32=1 / Int8=9 / UInt8=3），
+// 见 litert_model_types.h 里的注释，所以可以直转。
+struct TfQuantParams {
+  float scale;
+  int32_t zero_point;
+};
+
+struct TfApi {
+  void* hLib = nullptr;
+  void* hDel = nullptr;
+  void* (*ModelCreateFromFile)(const char*) = nullptr;
+  void* (*OptionsCreate)(void) = nullptr;
+  void (*OptionsAddDelegate)(void*, void*) = nullptr;
+  void (*OptionsSetNumThreads)(void*, int32_t) = nullptr;
+  void* (*InterpCreate)(const void*, const void*) = nullptr;
+  int32_t (*AllocateTensors)(void*) = nullptr;
+  int32_t (*Invoke)(void*) = nullptr;
+  int32_t (*GetInCount)(const void*) = nullptr;
+  int32_t (*GetOutCount)(const void*) = nullptr;
+  void* (*GetIn)(const void*, int32_t) = nullptr;
+  void* (*GetOut)(const void*, int32_t) = nullptr;
+  size_t (*TensorByteSize)(const void*) = nullptr;
+  void* (*TensorData)(const void*) = nullptr;
+  const char* (*TensorName)(const void*) = nullptr;
+  int (*TensorType)(const void*) = nullptr;
+  TfQuantParams (*QuantParams)(const void*) = nullptr;
+  void* (*PluginCreateDelegate)(const char**, const char**, size_t) = nullptr;
+};
+
+template <typename T>
+static bool tfSym(void* h, const char* name, T* out) {
+  void* p = dlsym(h, name);
+  if (p == nullptr) {
+    fprintf(stderr, "LiteRT: TFLite 执行层缺少符号 %s\n", name);
+    return false;
+  }
+  *out = reinterpret_cast<T>(p);
+  return true;
+}
+
+// 建 TFLite interpreter + QNN delegate。失败返回 false，调用方回退到 dispatch 通路。
+static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
+                       const std::string& dispatchDir, Logger* logger) {
+  auto* api = new TfApi();
+  ctx->tfApi = api;
+
+  // dlopen 优先用裸名：部署脚本会把它放进 LD_LIBRARY_PATH，这样 dispatch dir
+  // 解析不准（比如引擎被单独拷到别的目录）时也能找到。再退回 dispatchDir。
+  auto openLib = [](const char* name, const std::string& dir, int flags) -> void* {
+    void* h = dlopen(name, flags);
+    if (h != nullptr) return h;
+    const std::string p = dir + "/" + name;
+    h = dlopen(p.c_str(), flags);
+    if (h == nullptr) {
+      fprintf(stderr, "LiteRT: dlopen %s 失败: %s\n", p.c_str(), dlerror());
+    }
+    return h;
+  };
+  api->hLib = openLib("libLiteRt.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
+  if (api->hLib == nullptr) return false;
+  bool ok = true;
+  ok &= tfSym(api->hLib, "TfLiteModelCreateFromFile", &api->ModelCreateFromFile);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsCreate", &api->OptionsCreate);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsAddDelegate", &api->OptionsAddDelegate);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsSetNumThreads", &api->OptionsSetNumThreads);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterCreate", &api->InterpCreate);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterAllocateTensors", &api->AllocateTensors);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterInvoke", &api->Invoke);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterGetInputTensorCount", &api->GetInCount);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterGetOutputTensorCount", &api->GetOutCount);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterGetInputTensor", &api->GetIn);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterGetOutputTensor", &api->GetOut);
+  ok &= tfSym(api->hLib, "TfLiteTensorByteSize", &api->TensorByteSize);
+  ok &= tfSym(api->hLib, "TfLiteTensorData", &api->TensorData);
+  ok &= tfSym(api->hLib, "TfLiteTensorName", &api->TensorName);
+  ok &= tfSym(api->hLib, "TfLiteTensorType", &api->TensorType);
+  ok &= tfSym(api->hLib, "TfLiteTensorQuantizationParams", &api->QuantParams);
+  if (!ok) return false;
+
+  // delegate 库：和 libLiteRt.so 放一起
+  api->hDel = openLib("libQnnTFLiteDelegate.so", dispatchDir, RTLD_NOW | RTLD_LOCAL);
+  if (api->hDel == nullptr) return false;
+  if (!tfSym(api->hDel, "tflite_plugin_create_delegate", &api->PluginCreateDelegate)) return false;
+
+  // 键名必须和 QnnTFLiteDelegate 内部一致；写错会走到 "requires valid backend"
+  // 然后空指针崩溃（踩过）。perf mode: 1=burst 2=sustained_high 3=high_perf 8=balanced。
+  // 实测 20b：2 -> 0.846ms/次，8 -> 1.859ms/次，所以默认 2。
+  const char* perf = getenv("KATAGO_HTP_PERF");
+  // skel 目录只在确实存在时才显式传；否则交给 ADSP_LIBRARY_PATH（部署脚本会设）。
+  std::string skelDir;
+  if (const char* e = getenv("KATAGO_SKEL_DIR")) {
+    skelDir = e;
+  } else {
+    struct stat st;
+    const std::string a = dirOf(dispatchDir) + "/hexagon";
+    const std::string b = dispatchDir + "/hexagon";
+    if (stat(a.c_str(), &st) == 0) skelDir = a;
+    else if (stat(b.c_str(), &st) == 0) skelDir = b;
+  }
+  std::vector<const char*> keys = {"backend_type", "htp_performance_mode", "log_level"};
+  std::vector<const char*> vals = {"htp", perf != nullptr ? perf : "2", "0"};
+  if (!skelDir.empty()) {
+    keys.push_back("skel_library_dir");
+    vals.push_back(skelDir.c_str());
+  }
+  ctx->tfDelegate = api->PluginCreateDelegate(keys.data(), vals.data(), keys.size());
+  if (ctx->tfDelegate == nullptr) {
+    fprintf(stderr, "LiteRT: QnnTFLiteDelegate 创建失败\n");
+    return false;
+  }
+
+  ctx->tfModel = api->ModelCreateFromFile(graphPath.c_str());
+  if (ctx->tfModel == nullptr) {
+    fprintf(stderr, "LiteRT: TFLite 模型加载失败 %s\n", graphPath.c_str());
+    return false;
+  }
+  void* opts = api->OptionsCreate();
+  api->OptionsAddDelegate(opts, ctx->tfDelegate);
+  api->OptionsSetNumThreads(opts, 1);
+  ctx->tfInterp = api->InterpCreate(ctx->tfModel, opts);
+  if (ctx->tfInterp == nullptr) {
+    fprintf(stderr, "LiteRT: TFLite interpreter 创建失败\n");
+    return false;
+  }
+  if (api->AllocateTensors(ctx->tfInterp) != 0) {
+    fprintf(stderr, "LiteRT: TFLite AllocateTensors 失败\n");
+    return false;
+  }
+  logLine(logger, "LiteRT: 执行层 = TFLite interpreter + QnnTFLiteDelegate"
+                      "（KATAGO_EXEC=litert 可回退到 dispatch）");
+  return true;
+}
+
 void createSlot(ComputeContext* ctx, int index, bool isInput, LiteRtTensor tensor, BufferSlot& slot) {
+  // TFLite 执行层：缓冲就是 interpreter 自己的张量内存，直接拿，不需要 managed buffer。
+  if (ctx->useTfExec) {
+    auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
+    void* t = isInput ? api->GetIn(ctx->tfInterp, index) : api->GetOut(ctx->tfInterp, index);
+    if (t == nullptr) throw std::runtime_error("LiteRT: TFLite 张量取不到");
+    slot.elementType = (LiteRtElementType)api->TensorType(t);
+    slot.size = api->TensorByteSize(t);
+    slot.host = api->TensorData(t);
+    const char* nm = api->TensorName(t);
+    if (nm != nullptr) slot.name = nm;
+    const TfQuantParams q = api->QuantParams(t);
+    slot.scale = q.scale;
+    slot.zeroPoint = q.zero_point;
+    slot.perTensorQuantized = (q.scale != 1.0f || q.zero_point != 0);
+    slot.buffer = nullptr;
+    slot.locked = false;
+    if (slot.host == nullptr) throw std::runtime_error("LiteRT: TFLite 张量没有可写内存");
+    return;
+  }
   LiteRtRankedTensorType rtt;
   rtt.element_type = kLiteRtElementTypeNone;
   require(LiteRtGetRankedTensorType(tensor, &rtt), "LiteRtGetRankedTensorType");
@@ -739,6 +900,17 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   ctx->acceleratorName = "NPU";
   ctx->nnXLen = nnXLen;
   ctx->nnYLen = nnYLen;
+
+  // 执行层二选一。默认走 TFLite delegate（快 20 倍，见 initTfExec 的注释）；
+  // KATAGO_EXEC=litert 强制用 LiteRT 自己的 dispatch 通路做对照。
+  const char* execEnv = getenv("KATAGO_EXEC");
+  const bool wantTf = (execEnv == nullptr) || (std::string(execEnv) != "litert");
+  if (wantTf) {
+    ctx->useTfExec = initTfExec(ctx.get(), loadedModel->graphPath, dispatchDir, logger);
+    if (!ctx->useTfExec) {
+      logLine(logger, "LiteRT: TFLite 执行层初始化失败，回退到 LiteRT dispatch 通路");
+    }
+  }
   logLine(logger, "LiteRT: dispatch dir " + dispatchDir);
 
   // Pick the signature and record the real tensor names. This is also where the
@@ -1223,9 +1395,18 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     const auto tStage2 = clk::now();
     accInput += std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count();
     tMark = tStage2;
-    require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(),
-                                   inBufs.data(), outBufs.size(), outBufs.data()),
-            "LiteRtRunCompiledModel");
+    if (h->context->useTfExec) {
+      // TFLite 执行层：输入已经直接写进 interpreter 的张量内存，这里只要 Invoke。
+      // 省掉了 dispatch 通路每次调用的 QnnMem_register/deRegister。
+      auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
+      if (api->Invoke(h->context->tfInterp) != 0) {
+        throw std::runtime_error("LiteRT: TfLiteInterpreterInvoke 失败");
+      }
+    } else {
+      require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(),
+                                     inBufs.data(), outBufs.size(), outBufs.data()),
+              "LiteRtRunCompiledModel");
+    }
     const auto tStage3 = clk::now();
     accInvoke += std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count();
     tMark = tStage3;

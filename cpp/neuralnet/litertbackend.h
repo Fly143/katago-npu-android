@@ -87,6 +87,20 @@ struct ComputeContext {
   std::string acceleratorName;  // resolved at create time, for the log
   int signatureIndex = 0;
 
+  // 执行层。libLiteRt.so 内部就是 TFLite 运行时，并导出了完整的 TFLite C API
+  // （TfLiteModelCreateFromFile / TfLiteInterpreterOptionsAddDelegate / Invoke ...），
+  // 所以可以挂 QnnTFLiteDelegate 这条通路。而 LiteRT 自己的 accelerator/dispatch：
+  //   - 每次 invoke 都重新 QnnMem_register/deRegister 张量缓冲
+  //   - 没有任何 QNN 调优旋钮（Lrt*QualcommOptions 只存在于头文件，发布的
+  //     libLiteRt.so / libLiteRtDispatch_Qualcomm.so 都不导出）
+  // 实测同一份 20b.tflite：dispatch 17ms/次，delegate 0.85ms/次。
+  // KATAGO_EXEC=litert 可回退到 dispatch 通路做对照。
+  void* tfApi = nullptr;      // TfApi*
+  void* tfModel = nullptr;    // TfLiteModel*
+  void* tfInterp = nullptr;   // TfLiteInterpreter*
+  void* tfDelegate = nullptr; // TfLiteDelegate*
+  bool useTfExec = false;
+
   // Board size is not in ModelDesc: the engine passes it in per context, so the
   // context owns it and handles read it back from there.
   int nnXLen = 0;
