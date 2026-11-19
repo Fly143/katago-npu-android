@@ -900,8 +900,17 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
             "LiteRtSetOptionsHardwareAccelerators(Npu)");
   }
 
-  require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
-          "LiteRtCreateCompiledModel");
+  // TFLite 通路可用时跳过编译：它只需要 model，不需要 dispatch。
+  // LiteRT 的 dispatch/plugin 在不同 Android 版本上会因 ABI 不兼容初始化失败
+  // （K90 Pro Max 上 2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用了新版
+  //  Android 已移除的 android::base::MappedFile::Create），那时再调用编译会让
+  // 整个引擎抛异常退出 —— 而 TFLite delegate 通路本来就能正常工作。
+  if (!ctx->useTfExec) {
+    require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
+            "LiteRtCreateCompiledModel");
+  } else {
+    logLine(logger, "LiteRT: 跳过 compiled model（走 TFLite delegate）");
+  }
 
   bool fully = false;
   if (LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk) {
