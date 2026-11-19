@@ -173,7 +173,8 @@ curl -L -o m.bin.gz https://media.katagotraining.org/uploaded/networks/models/ka
 #    架构清单与各尺寸最新权重：https://katagotraining.org/networks/
 
 # 2. .bin.gz → ONNX（--model 也可直接吃 .bin.gz 的同一套参数）
-katago dumponnx -model m.bin.gz -out m.onnx -nn-x-len 19 -nn-y-len 19
+#    -skip-scale8 必加，见下方「scale8 陷阱」
+katago dumponnx -model m.bin.gz -out m.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
 
 # 3. ONNX → float32 TFLite（自动转 NHWC）
 python -m onnx2tf -i m.onnx -o m_float.tflite
@@ -194,6 +195,20 @@ aeq --model_file=m_float.tflite --output_model_path=m.tflite
 
 Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-edge-quantizer`。
 `onnx2tf` 缺 `tf_keras` 会直接 `ModuleNotFoundError`，装 `tf-keras`。
+
+**scale8 陷阱（拆分式链路必加 `-skip-scale8`，否则差 8 倍）**：
+
+`dumponnx` 默认调 `applyScale8ToReduceActivations()`（`desc.cpp:355`），把整网重参数化成
+「激活÷8」的等价形式供 CUDA 内核用；`eigenbackend` **不调它**，`nnhead` 又从 `.bin.gz` 读
+**未变换**的头权重。两边尺度不一致 → 主干÷8、头不变。
+
+| 判据 | 加了 `-skip-scale8` | 没加 |
+| --- | --- | --- |
+| 主干输出范围 | `-32.2 .. 25.7` | `-4.0 .. 3.2`（正好 ÷8） |
+| 过 `bnRelu` 后 vs Eigen | **cos=1.000000** maxdiff=0.0001 | cos=0.967 maxdiff=20.6 |
+
+调用点只有 `dumponnx.cpp:123` 和 `cudaandrocmbackend.inc:4653`；`-skip-scale8` 时日志会打
+`scale8Applied=false`，**看到 `true` 就是错的**。转换前先用这条判据自检，别等跑完棋才发现。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
