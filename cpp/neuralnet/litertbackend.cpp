@@ -2,11 +2,13 @@
 
 #ifdef USE_LITERT_BACKEND
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdexcept>
@@ -33,6 +35,60 @@ namespace {
 // printf-style overload, so every message is formatted first.
 void logLine(Logger* logger, const std::string& s) {
   if (logger != nullptr) logger->write(s);
+}
+
+// 把当前线程绑到本机频率最高的一档核心。
+//
+// NN 线程做的是纯计算（CPU 头）,被调度到小核或低频核上会直接慢 2 倍以上
+// （实测 SM8550：全核 6.0ms/次 vs 绑大核 2.7ms/次）。降优先级的 nice 值在
+// 普通 App 权限下改不了（需要 CAP_SYS_NICE），但 sched_setaffinity 对自己
+// 线程是允许的，所以这里只做亲和性。失败就静默跳过，绝不因为绑核失败而不跑。
+// 设 KATAGO_NO_PIN=1 可关闭，便于对照测试。
+void pinCurrentThreadToBigCores(Logger* logger) {
+  if (getenv("KATAGO_NO_PIN") != nullptr) return;
+  const int kMaxCores = getenv("KATAGO_PIN_CORES") ? atoi(getenv("KATAGO_PIN_CORES")) : 4;
+  const double kFrac = 0.85;
+
+  long maxFreq = 0;
+  long freq[CPU_SETSIZE];
+  int n = 0;
+  for (int i = 0; i < CPU_SETSIZE && n < CPU_SETSIZE; i++) {
+    std::string path =
+        "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
+    std::ifstream in(path);
+    long v = 0;
+    if (!(in >> v) || v <= 0) continue;
+    freq[n++] = v;
+    if (v > maxFreq) maxFreq = v;
+  }
+  if (maxFreq <= 0) return;
+
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  int chosen = 0;
+  // 从高到低挑，保证只取最高的一档。
+  const long threshold = (long)(maxFreq * kFrac);
+  for (long want = maxFreq; want >= threshold && chosen < kMaxCores;) {
+    long nextWant = 0;
+    for (int i = 0; i < n; i++) {
+      if (freq[i] <= want && freq[i] >= threshold && !CPU_ISSET(i, &set)) {
+        CPU_SET(i, &set);
+        if (freq[i] > nextWant) nextWant = freq[i];
+        chosen++;
+      }
+    }
+    if (nextWant == 0 || nextWant >= want) break;
+    want = nextWant;
+  }
+  if (chosen <= 0) return;
+
+  if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+    std::string cpus;
+    for (int i = 0; i < CPU_SETSIZE; i++)
+      if (CPU_ISSET(i, &set)) cpus += (cpus.empty() ? "" : ",") + std::to_string(i);
+    logLine(logger, "LiteRT: NN thread pinned to CPU " + cpus + " (max_freq=" +
+                        std::to_string(maxFreq) + " kHz)");
+  }
 }
 
 std::string envOrEmpty(const char* name) {
@@ -786,6 +842,9 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 
   if (context->compiled == nullptr) throw std::runtime_error("LiteRT: no compiled model");
 
+  // createComputeHandle 由每个 NN server thread 各调用一次，正好在这里绑核。
+  pinCurrentThreadToBigCores(logger);
+
   auto h = std::make_unique<ComputeHandle>();
   h->context = context;
   // ModelDesc does not carry the board size; it is a per-call parameter of
@@ -1008,6 +1067,15 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   static std::mutex runMutex;
   std::lock_guard<std::mutex> runLock(runMutex);
 
+  // 分段计时：一次推理的耗时要拆开看，否则只知道"慢"不知道慢在哪。
+  // runMutex 已经把并发挡在外面，所以这些 static 累加器不需要原子操作。
+  // 每 64 次打一行汇总，避免日志淹没真正的搜索输出。
+  using clk = std::chrono::steady_clock;
+  static long long accInput = 0, accInvoke = 0, accRead = 0, accHead = 0;
+  static long long nCalls = 0;
+  const auto tRowBegin = clk::now();
+  auto tMark = tRowBegin;
+
   (void)buffers;
   if (numBatchEltsFilled < 1) throw std::runtime_error("LiteRT: getOutput called with an empty batch");
   if (h->spatialInputIdx < 0) throw std::runtime_error("LiteRT: graph has no input shaped like the board");
@@ -1152,9 +1220,15 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     }
 
     // Stage 2: one inference call.
+    const auto tStage2 = clk::now();
+    accInput += std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count();
+    tMark = tStage2;
     require(LiteRtRunCompiledModel(h->context->compiled, h->context->signatureIndex, inBufs.size(),
                                    inBufs.data(), outBufs.size(), outBufs.data()),
             "LiteRtRunCompiledModel");
+    const auto tStage3 = clk::now();
+    accInvoke += std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count();
+    tMark = tStage3;
 
     // Stage 3: read the outputs back as floats, one vector per graph output in graph
     // order. Keeping them separate rather than concatenating is what lets packRaw tell
@@ -1167,6 +1241,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       h->outputTensors[i].assign(count, 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
     }
+    accRead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
+    tMark = clk::now();
 
     // One-shot structural dump of the raw graph outputs. A converted graph does not
     // advertise which channel is the policy and which is the value; printing per-channel
@@ -1233,6 +1309,17 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
           fprintf(stderr, "LiteRT: split model, head computed on CPU (cTrunk=%d cP1=%d cV2=%d numScore=%d)\n",
                   h->headWeights.cTrunk, h->headWeights.cP1,
                   h->headWeights.cV2, h->headWeights.numScore);
+        }
+        accHead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
+        nCalls++;
+        if (nCalls >= 64) {
+          const double k = 64.0 * 1000.0;
+          fprintf(stderr,
+                  "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms read=%.2fms head=%.2fms total=%.2fms\n",
+                  accInput / k, accInvoke / k, accRead / k, accHead / k,
+                  (accInput + accInvoke + accRead + accHead) / k);
+          accInput = accInvoke = accRead = accHead = 0;
+          nCalls = 0;
         }
       }
     }

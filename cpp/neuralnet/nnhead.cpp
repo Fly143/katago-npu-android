@@ -437,23 +437,25 @@ inline float tk(const float* t, int nnX, int C, int y, int x, int c) {
 // 这一点必须和 bnRelu / addNCBias / poolRows* 保持同一套轴序，否则 BN 会把
 // 通道维当成空间维来索引，结果看起来"有结构但全错"。
 // 权重是文件顺序 (ic, oc)，oc 最快 -> w[ic*outC + oc]。
-void conv1x1(
-  const float* in, int inC, int nnX, int nnY,
+// 1x1 卷积。循环顺序 (ic, oc, p)：内层 p 连续可向量化，输出（48x361=69KB）
+// 常驻 L1，输入只流一遍。原来的 (oc, p, ic) 内层按 ic 取数、步长 plane（1444字节），
+// 每步跨缓存行，实测比现在慢 8 倍。数值逐位一致：固定 (oc,p) 后仍按 ic 升序累加，
+// 初值同为 0。
+__attribute__((noinline)) void conv1x1(
+  const float* __restrict in, int inC, int nnX, int nnY,
   const std::vector<float>& w, int outC,
   std::vector<float>* out
 ) {
   const size_t plane = (size_t)nnX * nnY;
   out->assign(plane * (size_t)outC, 0.0f);
-  for (int oc = 0; oc < outC; oc++) {
-    float* dst = out->data() + (size_t)oc * plane;
-    for (int p = 0; p < (int)plane; p++) {
-      float s = 0.0f;
-      for (int ic = 0; ic < inC; ic++) {
-        const float xv = in[(size_t)ic * plane + (size_t)p];
-        const float wv = w[(size_t)ic * outC + oc];
-        s += xv * wv;
-      }
-      dst[p] = s;
+  float* const __restrict dstBase = out->data();
+  for (int ic = 0; ic < inC; ic++) {
+    const float* const __restrict src = in + (size_t)ic * plane;
+    const float* const __restrict wrow = w.data() + (size_t)ic * (size_t)outC;
+    for (int oc = 0; oc < outC; oc++) {
+      float* const __restrict d = dstBase + (size_t)oc * plane;
+      const float wv = wrow[oc];
+      for (size_t p = 0; p < plane; p++) d[p] += src[p] * wv;
     }
   }
 }
@@ -563,7 +565,8 @@ void computeNNHead(
 ) {
   const int area = nnX * nnY;
   const int C = w.cTrunk;
-  std::vector<float> p1, g1, gp, g1Bias, v1, vp, v2;
+  // 缓冲常驻复用，避免每次 eval 重新分配 + 清零。
+  static thread_local std::vector<float> p1, g1, gp, g1Bias, v1, vp, v2;
 
   // 主干末端 BN+激活。
   // .tflite 的输出是最后一个卷积的 bias-add，还没过 trunk/norm + trunk/actv；
