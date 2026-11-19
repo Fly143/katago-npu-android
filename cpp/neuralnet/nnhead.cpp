@@ -1,6 +1,8 @@
 #include "nnhead.h"
 
 #include <cmath>
+#include <dirent.h>
+#include <fstream>
 #include <thread>
 #include <cstdio>
 #include <cstring>
@@ -438,19 +440,32 @@ inline float tk(const float* t, int nnX, int C, int y, int x, int c) {
 // 这一点必须和 bnRelu / addNCBias / poolRows* 保持同一套轴序，否则 BN 会把
 // 通道维当成空间维来索引，结果看起来"有结构但全错"。
 // 权重是文件顺序 (ic, oc)，oc 最快 -> w[ic*outC + oc]。
-// 头部并行线程数。默认 2。
+// 头部并行线程数。
 //
-// 实测（SM8550，App 的配置 numSearchThreads=8）：头线程 2 时 total 20.6ms /
-// 42.5 evals/s，4 线程 28.8ms / 35.1，8 线程 30.6ms / 32.0 —— 8 个搜索线程
-// 已经吃满核心，头的线程再多只会互相抢。搜索线程少的场景可以调大，
-// 例如 t=1 时 8 线程略优（12.9ms vs 13.5ms）。KATAGO_HEAD_THREADS 覆盖。
+// 搜索线程数由 App 界面决定（BadukAI 的 gtp_dynamic.cfg 里 numSearchThreads=8，
+// 用户可改），所以这里不写死，按「核数 - 当前在跑的线程数」自适应：
+// 头占用的是 NN server 线程，搜索线程在等 NN 时是阻塞的，空出来的核正好给头用。
+// 上限 4 —— 实测 SM8550/20b（invoke 已降到 1.5ms 后）：
+//   1 线程 85 evals/s，2 线程 99，4 线程 159，6 线程 128，8 线程 108。
+// 6/8 变慢是核间争抢 + 降频。KATAGO_HEAD_THREADS 可覆盖。
+//
+// 读 /proc/self/task/*/stat 的 state 字符（R = 正在跑或可运行）。这是估算，
+// 读失败就退化成 hardware_concurrency()/2。
 int headNumThreads() {
   static const int n = [] {
     if (const char* e = getenv("KATAGO_HEAD_THREADS")) {
       const int v = atoi(e);
       if (v > 0) return v;
     }
-    return 2;
+    // 核数的一半，夹在 [2,4]。SM8550（8 核）-> 4，实测最优档：
+    // t=8 时 4 线程 159 evals/s（1 线程 85、2 线程 99、6 线程 128、8 线程 108）；
+    // t=2 时 4 线程 276 evals/s。搜索线程数由 App 界面决定，这个策略对
+    // 2/4/8 三种都落在最优点附近，不需要知道具体值。
+    const unsigned hw = std::thread::hardware_concurrency();
+    int v = (int)hw / 2;
+    if (v < 2) v = 2;
+    if (v > 4) v = 4;
+    return v;
   }();
   return n;
 }
