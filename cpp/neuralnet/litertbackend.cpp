@@ -391,7 +391,17 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     }
     return h;
   };
-  api->hLib = openLib("libLiteRt.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
+  // 优先用原生的 libtensorflowlite.so（BadukAI / 阿Q 就是这么做的）。
+  // 原因：QnnTFLiteDelegate 自己实现 TfLiteDelegate 接口，不 import 任何 TFLite
+  // 符号（未定义 TfLite* 符号数 = 0），所以耦合点是 TfLiteDelegate 结构体 ABI
+  // 而不是符号。LiteRT 2.3.2 内部的 TFLite 改过这个结构体布局，delegate 挂上
+  // 去会 "delegate application failure"；原生 TFLite 2.12~2.16.1 实测都能
+  // 191/191 全量委托、0.85ms/次。
+  // 找不到 libtensorflowlite.so 时退回 libLiteRt.so（它内部也是 TFLite 运行时）。
+  api->hLib = openLib("libtensorflowlite.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
+  if (api->hLib == nullptr) {
+    api->hLib = openLib("libLiteRt.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
+  }
   if (api->hLib == nullptr) return false;
   bool ok = true;
   ok &= tfSym(api->hLib, "TfLiteModelCreateFromFile", &api->ModelCreateFromFile);
@@ -422,15 +432,26 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 实测 20b：2 -> 0.846ms/次，8 -> 1.859ms/次，所以默认 2。
   const char* perf = getenv("KATAGO_HTP_PERF");
   // skel 目录只在确实存在时才显式传；否则交给 ADSP_LIBRARY_PATH（部署脚本会设）。
+  // skel 目录必须显式传给 delegate。只靠 ADSP_LIBRARY_PATH 不够 —— 实测不传
+  // 就会 "delegate application failure"（探针传了所以能跑，引擎没传所以挂不上）。
   std::string skelDir;
   if (const char* e = getenv("KATAGO_SKEL_DIR")) {
     skelDir = e;
   } else {
     struct stat st;
-    const std::string a = dirOf(dispatchDir) + "/hexagon";
-    const std::string b = dispatchDir + "/hexagon";
-    if (stat(a.c_str(), &st) == 0) skelDir = a;
-    else if (stat(b.c_str(), &st) == 0) skelDir = b;
+    const std::string graphDir = dirOf(graphPath);
+    const std::string cands[] = {
+        graphDir + "/hexagon",
+        dirOf(graphDir) + "/hexagon",
+        dispatchDir + "/hexagon",
+        dirOf(dispatchDir) + "/hexagon",
+    };
+    for (const std::string& c : cands) {
+      if (stat(c.c_str(), &st) == 0) { skelDir = c; break; }
+    }
+  }
+  if (!skelDir.empty()) {
+    fprintf(stderr, "LiteRT: delegate skel dir = %s\n", skelDir.c_str());
   }
   std::vector<const char*> keys = {"backend_type", "htp_performance_mode", "log_level"};
   std::vector<const char*> vals = {"htp", perf != nullptr ? perf : "2", "0"};
@@ -469,10 +490,22 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   }
   void* opts = api->OptionsCreate();
   api->OptionsAddDelegate(opts, ctx->tfDelegate);
-  api->OptionsSetNumThreads(opts, 1);
+  // 线程数与探针一致（探针用 4 能跑通，这里原来写 1）。可用 KATAGO_TFLITE_THREADS 覆盖。
+  int tfThreads = 4;
+  if (const char* e = getenv("KATAGO_TFLITE_THREADS")) {
+    const int v = atoi(e);
+    if (v > 0) tfThreads = v;
+  }
+  api->OptionsSetNumThreads(opts, tfThreads);
+  fprintf(stderr, "LiteRT: TFLite exec: model=%s threads=%d delegateKeys=%d\n",
+          graphPath.c_str(), tfThreads, (int)keys.size());
+  for (size_t i = 0; i < keys.size(); i++) {
+    fprintf(stderr, "LiteRT:   %s=%s\n", keys[i], vals[i]);
+  }
   ctx->tfInterp = api->InterpCreate(ctx->tfModel, opts);
   if (ctx->tfInterp == nullptr) {
-    fprintf(stderr, "LiteRT: TFLite interpreter 创建失败\n");
+    fprintf(stderr, "LiteRT: TFLite interpreter 创建失败 (in=%d out=%d)\n",
+            api->GetInCount(ctx->tfModel), api->GetOutCount(ctx->tfModel));
     return false;
   }
   if (api->AllocateTensors(ctx->tfInterp) != 0) {
@@ -900,11 +933,21 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
             "LiteRtSetOptionsHardwareAccelerators(Npu)");
   }
 
-  // TFLite 通路可用时跳过编译：它只需要 model，不需要 dispatch。
-  // LiteRT 的 dispatch/plugin 在不同 Android 版本上会因 ABI 不兼容初始化失败
-  // （K90 Pro Max 上 2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用了新版
-  //  Android 已移除的 android::base::MappedFile::Create），那时再调用编译会让
-  // 整个引擎抛异常退出 —— 而 TFLite delegate 通路本来就能正常工作。
+  // 执行层二选一。必须在任何 LiteRT 编译动作之前决定，否则默认路径会被
+  // dispatch 带崩：
+  //   - TFLite delegate（默认）：只需要 model，完全不碰 dispatch，因此不会触发
+  //     dispatch/plugin 在不同 Android 上的加载/ABI 失败
+  //     （2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用新版 Android 已移除的
+  //      android::base::MappedFile::Create；2.3.2 修了这个，但 dispatch 初始化
+  //      在 SM8550 上仍会在 QNN 后端初始化阶段挂掉）；
+  //   - LiteRT dispatch（KATAGO_EXEC=litert 或 TFLite 初始化失败时才走）。
+  const char* execEnv = getenv("KATAGO_EXEC");
+  const bool wantTf = (execEnv == nullptr) || (std::string(execEnv) != "litert");
+  if (wantTf) {
+    ctx->useTfExec = initTfExec(ctx.get(), loadedModel->graphPath, dispatchDir, logger);
+  }
+  logLine(logger, "LiteRT: dispatch dir " + dispatchDir);
+
   if (!ctx->useTfExec) {
     require(LiteRtCreateCompiledModel(ctx->env, ctx->model, ctx->options, &ctx->compiled),
             "LiteRtCreateCompiledModel");
@@ -913,7 +956,7 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   }
 
   bool fully = false;
-  if (LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk) {
+  if (!ctx->useTfExec && LiteRtCompiledModelIsFullyAccelerated(ctx->compiled, &fully) == kLiteRtStatusOk) {
     // stderr rather than Logger: logger is null in GTP mode, and this is the one line that
     // says whether the graph is on the accelerator or partly on the CPU.
     fprintf(stderr, "LiteRT: compiled %s, fully accelerated: %s\n", loadedModel->graphPath.c_str(),
@@ -928,17 +971,7 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   ctx->nnXLen = nnXLen;
   ctx->nnYLen = nnYLen;
 
-  // 执行层二选一。默认走 TFLite delegate（快 20 倍，见 initTfExec 的注释）；
-  // KATAGO_EXEC=litert 强制用 LiteRT 自己的 dispatch 通路做对照。
-  const char* execEnv = getenv("KATAGO_EXEC");
-  const bool wantTf = (execEnv == nullptr) || (std::string(execEnv) != "litert");
-  if (wantTf) {
-    ctx->useTfExec = initTfExec(ctx.get(), loadedModel->graphPath, dispatchDir, logger);
-    if (!ctx->useTfExec) {
-      logLine(logger, "LiteRT: TFLite 执行层初始化失败，回退到 LiteRT dispatch 通路");
-    }
-  }
-  logLine(logger, "LiteRT: dispatch dir " + dispatchDir);
+  // 执行层已在前面决定（必须早于 LiteRtCreateCompiledModel，见那里的注释）。
 
   // Pick the signature and record the real tensor names. This is also where the
   // export convention is decided, because the names are ground truth.
