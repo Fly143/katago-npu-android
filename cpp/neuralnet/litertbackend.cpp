@@ -381,15 +381,35 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
 
   // dlopen 优先用裸名：部署脚本会把它放进 LD_LIBRARY_PATH，这样 dispatch dir
   // 解析不准（比如引擎被单独拷到别的目录）时也能找到。再退回 dispatchDir。
+  // 找库顺序：裸名（走 LD_LIBRARY_PATH）-> 调用方给的目录 -> LD_LIBRARY_PATH 里
+  // 的每一段。之前只试前两个，而 dispatchDir 是「模型目录」不是「库目录」，
+  // 于是原生 libtensorflowlite.so 一直找不到、静默回退到 libLiteRt.so，
+  // 表现为各种 delegate application failure / interpreter 创建失败 / segfault。
   auto openLib = [](const char* name, const std::string& dir, int flags) -> void* {
     void* h = dlopen(name, flags);
     if (h != nullptr) return h;
-    const std::string p = dir + "/" + name;
-    h = dlopen(p.c_str(), flags);
-    if (h == nullptr) {
-      fprintf(stderr, "LiteRT: dlopen %s 失败: %s\n", p.c_str(), dlerror());
+    std::vector<std::string> cands;
+    cands.push_back(dir + "/" + name);
+    if (const char* lp = getenv("LD_LIBRARY_PATH")) {
+      std::string s(lp);
+      size_t pos = 0;
+      while (pos <= s.size()) {
+        const size_t colon = s.find(':', pos);
+        const std::string part = s.substr(pos, colon == std::string::npos ? std::string::npos : colon - pos);
+        if (!part.empty()) cands.push_back(part + "/" + name);
+        if (colon == std::string::npos) break;
+        pos = colon + 1;
+      }
     }
-    return h;
+    for (const std::string& c : cands) {
+      h = dlopen(c.c_str(), flags);
+      if (h != nullptr) {
+        fprintf(stderr, "LiteRT: 已加载 %s\n", c.c_str());
+        return h;
+      }
+    }
+    fprintf(stderr, "LiteRT: dlopen %s 失败（试了 %zu 个路径）: %s\n", name, cands.size(), dlerror());
+    return nullptr;
   };
   // 优先用原生的 libtensorflowlite.so（BadukAI / 阿Q 就是这么做的）。
   // 原因：QnnTFLiteDelegate 自己实现 TfLiteDelegate 接口，不 import 任何 TFLite
