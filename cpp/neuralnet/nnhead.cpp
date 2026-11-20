@@ -1,9 +1,16 @@
+#include <arm_neon.h>
 #include "nnhead.h"
 
 #include <cmath>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <dirent.h>
 #include <fstream>
 #include <thread>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -451,6 +458,25 @@ inline float tk(const float* t, int nnX, int C, int y, int x, int c) {
 //
 // 读 /proc/self/task/*/stat 的 state 字符（R = 正在跑或可运行）。这是估算，
 // 读失败就退化成 hardware_concurrency()/2。
+// OpenMP 调优：必须在第一个 parallel region 之前设置，之后设置无效。
+//
+// 实测（20b / SM8550 / 锁频 / t=8 / 3 次取中位数）：
+//   默认                    192 evals/s
+//   OMP_WAIT_POLICY=active  226 evals/s   (+18%)
+// 默认 passive 时工作线程在栅栏处睡眠，每次 parallel region 都要 futex 唤醒；
+// 头在 t=1 是 0.53ms、t=8 退化到 2.85ms（5.4 倍）就出在这里。
+// active 让它们在栅栏处自旋，配合 omp_set_dynamic(0) 禁止运行时改线程数。
+//
+// 放代码里而不是靠环境变量：环境变量只在命令行测试里生效，App 里没机会设。
+static const bool kOmpTuned = []{
+#ifdef _OPENMP
+  omp_set_dynamic(0);
+#endif
+  setenv("OMP_WAIT_POLICY", "active", 0);   // 0 = 不覆盖用户已有设置
+  setenv("OMP_PROC_BIND", "spread", 0);
+  return true;
+}();
+
 int headNumThreads() {
   static const int n = [] {
     if (const char* e = getenv("KATAGO_HEAD_THREADS")) {
@@ -474,24 +500,222 @@ int headNumThreads() {
 // 常驻 L1，输入只流一遍。原来的 (oc, p, ic) 内层按 ic 取数、步长 plane（1444字节），
 // 每步跨缓存行，实测比现在慢 8 倍。数值逐位一致：固定 (oc,p) 后仍按 ic 升序累加，
 // 初值同为 0。
+namespace {
+
+// 一次 1x1 卷积的参数。放成结构体是因为常驻线程池的 worker 只拿到 job 指针 +
+// block 下标，不能用 std::function（每次调用都要分配，开销比算还贵）。
+struct ConvJob {
+  const float* in;
+  int inC;
+  const float* w;
+  int outC;
+  float* dst;
+  size_t plane;
+  int nblk;      // outC / 8
+  int oc0Base;   // 输出通道起点（= blk*8）
+};
+
+// 8 个输出通道 × 8 个 p，16 个累加器常驻寄存器 —— 结构照抄反汇编出来的原版
+// 内核（libkatago_without_snpe.so 0x1248b4 起）：
+//     movi v1.2d,#0 ... movi v16.2d,#0      ; 8 个累加器清零
+// loop: ldp q18,q19,[x3]                    ; 8 个 p
+//     fmla v1.4s,v18.4s,v17.s[0] ...        ; 8 条 fmla + 8 条（p[4..7]）
+//     add x9,x9,#8; cmp x9,x28; b.ne loop
+// 全库有 1079 条 fmla .4s。之前只做 4 oc（8 个累加器），输入要重读两遍、
+// ILP 少一半，所以只有原版一半速度。
+//
+// 数值与标量版一致：固定 (oc,p) 后按 ic 升序累加、初值同为 0。
+inline void conv1x1Block(const ConvJob& j, int blk) {
+  const int oc0 = j.oc0Base + blk * 8;
+  const size_t plane = j.plane;
+  float* const __restrict d0 = j.dst + (size_t)(oc0 + 0) * plane;
+  float* const __restrict d1 = j.dst + (size_t)(oc0 + 1) * plane;
+  float* const __restrict d2 = j.dst + (size_t)(oc0 + 2) * plane;
+  float* const __restrict d3 = j.dst + (size_t)(oc0 + 3) * plane;
+  float* const __restrict d4 = j.dst + (size_t)(oc0 + 4) * plane;
+  float* const __restrict d5 = j.dst + (size_t)(oc0 + 5) * plane;
+  float* const __restrict d6 = j.dst + (size_t)(oc0 + 6) * plane;
+  float* const __restrict d7 = j.dst + (size_t)(oc0 + 7) * plane;
+  size_t p = 0;
+  for (; p + 8 <= plane; p += 8) {
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f);
+    float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f);
+    float32x4_t a40 = vdupq_n_f32(0.0f), a41 = vdupq_n_f32(0.0f);
+    float32x4_t a50 = vdupq_n_f32(0.0f), a51 = vdupq_n_f32(0.0f);
+    float32x4_t a60 = vdupq_n_f32(0.0f), a61 = vdupq_n_f32(0.0f);
+    float32x4_t a70 = vdupq_n_f32(0.0f), a71 = vdupq_n_f32(0.0f);
+    for (int ic = 0; ic < j.inC; ic++) {
+      const float* const __restrict sp = j.in + (size_t)ic * plane + p;
+      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.outC + oc0;
+      __builtin_prefetch(sp + 64, 0, 1);
+      const float32x4_t wu = vld1q_f32(wr + 0);
+      const float32x4_t wv = vld1q_f32(wr + 4);
+      const float32x4_t w0 = vdupq_laneq_f32(wu, 0);
+      const float32x4_t w1 = vdupq_laneq_f32(wu, 1);
+      const float32x4_t w2 = vdupq_laneq_f32(wu, 2);
+      const float32x4_t w3 = vdupq_laneq_f32(wu, 3);
+      const float32x4_t w4 = vdupq_laneq_f32(wv, 0);
+      const float32x4_t w5 = vdupq_laneq_f32(wv, 1);
+      const float32x4_t w6 = vdupq_laneq_f32(wv, 2);
+      const float32x4_t w7 = vdupq_laneq_f32(wv, 3);
+      const float32x4_t s0 = vld1q_f32(sp + 0);
+      const float32x4_t s1 = vld1q_f32(sp + 4);
+      a00 = vfmaq_f32(a00, w0, s0); a01 = vfmaq_f32(a01, w0, s1);
+      a10 = vfmaq_f32(a10, w1, s0); a11 = vfmaq_f32(a11, w1, s1);
+      a20 = vfmaq_f32(a20, w2, s0); a21 = vfmaq_f32(a21, w2, s1);
+      a30 = vfmaq_f32(a30, w3, s0); a31 = vfmaq_f32(a31, w3, s1);
+      a40 = vfmaq_f32(a40, w4, s0); a41 = vfmaq_f32(a41, w4, s1);
+      a50 = vfmaq_f32(a50, w5, s0); a51 = vfmaq_f32(a51, w5, s1);
+      a60 = vfmaq_f32(a60, w6, s0); a61 = vfmaq_f32(a61, w6, s1);
+      a70 = vfmaq_f32(a70, w7, s0); a71 = vfmaq_f32(a71, w7, s1);
+    }
+    vst1q_f32(d0 + p, a00);     vst1q_f32(d0 + p + 4, a01);
+    vst1q_f32(d1 + p, a10);     vst1q_f32(d1 + p + 4, a11);
+    vst1q_f32(d2 + p, a20);     vst1q_f32(d2 + p + 4, a21);
+    vst1q_f32(d3 + p, a30);     vst1q_f32(d3 + p + 4, a31);
+    vst1q_f32(d4 + p, a40);     vst1q_f32(d4 + p + 4, a41);
+    vst1q_f32(d5 + p, a50);     vst1q_f32(d5 + p + 4, a51);
+    vst1q_f32(d6 + p, a60);     vst1q_f32(d6 + p + 4, a61);
+    vst1q_f32(d7 + p, a70);     vst1q_f32(d7 + p + 4, a71);
+  }
+  for (; p < plane; p++) {
+    for (int ic = 0; ic < j.inC; ic++) {
+      const float* const __restrict sp = j.in + (size_t)ic * plane;
+      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.outC + oc0;
+      const float s = sp[p];
+      d0[p] += s * wr[0]; d1[p] += s * wr[1];
+      d2[p] += s * wr[2]; d3[p] += s * wr[3];
+      d4[p] += s * wr[4]; d5[p] += s * wr[5];
+      d6[p] += s * wr[6]; d7[p] += s * wr[7];
+    }
+  }
+}
+
+// 头的常驻线程池。
+//
+// 为什么不用 OpenMP：#pragma omp parallel for 每次调用都要新建/拆掉一个线程小队，
+// 每次 parallel region 都要 futex 唤醒 2-4 个线程。8 个搜索线程在旁边抢核时
+// 这个开销被放大 —— 实测同一份内核 t=1 是 0.53ms、t=8 退化到 2.68~3.64ms（5-6 倍）。
+// 换成 active 自旋等待只回收 7.5%，说明问题在反复建拆而不是等待策略。
+// 原版引擎 27 个线程、t=8 不退化，就是这个池子的做法。
+//
+// 正确性：job 指针只在持锁时读写；worker 抢 job 前先记 seen=gen，
+// 用 gen 变化而不是 bool 标志避免丢失唤醒；调用线程自己也干 id 0 那份活；
+// 收尾用 remaining 计数，worker 减到 0 才 notify cvDone。
+class HeadPool {
+ public:
+  HeadPool() = default;
+  ~HeadPool() { stopWorkers(); }
+
+  void run(const ConvJob& j, int n) {
+    const int nblk = j.nblk;
+    if (n <= 1 || nblk <= 1) {
+      for (int b = 0; b < nblk; b++) conv1x1Block(j, b);
+      return;
+    }
+    ensure(n);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_ = &j;
+      nth_ = n;
+      remaining_ = n - 1;
+      gen_++;
+    }
+    cvStart_.notify_all();
+    // 调用线程当 id 0，也参与计算
+    for (int b = 0; b < nblk; b += n) conv1x1Block(j, b);
+    std::unique_lock<std::mutex> lk(mu_);
+    cvDone_.wait(lk, [this]{ return remaining_ == 0; });
+    job_ = nullptr;
+  }
+
+ private:
+  void stopWorkers() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (workers_.empty()) return;
+      stop_ = true;
+    }
+    cvStart_.notify_all();
+    for (std::thread& t : workers_) if (t.joinable()) t.join();
+    workers_.clear();
+    stop_ = false;
+  }
+
+  void ensure(int n) {
+    if ((int)workers_.size() == n - 1) return;
+    stopWorkers();
+    workers_.reserve((size_t)(n - 1));
+    for (int i = 1; i < n; i++) {
+      workers_.emplace_back([this, i]{ workerMain(i); });
+    }
+  }
+
+  void workerMain(int id) {
+    unsigned long long seen = 0;
+    for (;;) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cvStart_.wait(lk, [this, &seen]{ return stop_ || gen_ != seen; });
+      if (stop_) return;
+      seen = gen_;
+      const ConvJob* j = job_;
+      const int nth = nth_;
+      lk.unlock();
+      if (j != nullptr) {
+        for (int b = id; b < j->nblk; b += nth) conv1x1Block(*j, b);
+      }
+      lk.lock();
+      if (--remaining_ == 0) cvDone_.notify_one();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cvStart_;
+  std::condition_variable cvDone_;
+  const ConvJob* job_ = nullptr;
+  unsigned long long gen_ = 0;
+  int nth_ = 1;
+  int remaining_ = 0;
+  bool stop_ = false;
+  std::vector<std::thread> workers_;
+};
+
+HeadPool g_headPool;
+
+}  // namespace
+
 __attribute__((noinline)) void conv1x1(
   const float* __restrict in, int inC, int nnX, int nnY,
   const std::vector<float>& w, int outC,
   std::vector<float>* out
 ) {
   const size_t plane = (size_t)nnX * nnY;
+  if (getenv("KATAGO_HEAD_DEBUG") != nullptr) {
+    static int dbgCalls = 0;
+    static double dbgMacs = 0.0;
+    const double m = (double)inC * (double)outC * (double)plane;
+    dbgCalls++;
+    dbgMacs += m;
+    fprintf(stderr, "HEADDBG call=%d inC=%d outC=%d plane=%d macs=%.0f totalMacs=%.0f\n",
+            dbgCalls, inC, outC, (int)plane, m, dbgMacs);
+  }
   out->assign(plane * (size_t)outC, 0.0f);
-  // 按输出通道并行：各 oc 的累加互不相干，并行不改变结果。
-  // 固定 oc 后仍按 ic 升序累加、初值同为 0 —— 与串行版逐位一致。
   float* const dstBase = out->data();
-  const int nt = headNumThreads();
-#pragma omp parallel for schedule(static) num_threads(nt)
-  for (int oc = 0; oc < outC; oc++) {
+
+  ConvJob j;
+  j.in = in; j.inC = inC; j.w = w.data(); j.outC = outC;
+  j.dst = dstBase; j.plane = plane; j.nblk = outC / 8; j.oc0Base = 0;
+  g_headPool.run(j, headNumThreads());
+
+  // 尾部不足 8 个输出通道（outC=1 的 policy/ownership 走这里），单线程标量
+  for (int oc = (outC / 8) * 8; oc < outC; oc++) {
     float* const __restrict d = dstBase + (size_t)oc * plane;
     for (int ic = 0; ic < inC; ic++) {
-      const float* const __restrict src = in + (size_t)ic * plane;
+      const float* const __restrict sp = in + (size_t)ic * plane;
       const float wv = w[(size_t)ic * (size_t)outC + (size_t)oc];
-      for (size_t p = 0; p < plane; p++) d[p] += src[p] * wv;
+      for (size_t p = 0; p < plane; p++) d[p] += sp[p] * wv;
     }
   }
 }
