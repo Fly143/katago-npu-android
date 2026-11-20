@@ -876,6 +876,7 @@ elseif(USE_BACKEND STREQUAL "HYBRID")
     neuralnet/nnhead.cpp
     neuralnet/sidecardesc.cpp
     neuralnet/snpebackend.cpp
+    neuralnet/snpeapi.cpp
     neuralnet/eigenbackend.cpp
     )
   # The Eigen backend keeps its own global LoadedModel / ComputeContext /
