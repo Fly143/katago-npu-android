@@ -13,16 +13,44 @@
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
-| 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a，91.8 MB） |
-| 2 | LiteRT 后端（int8 `.tflite`，QNN NPU） | 已实现，真机未验证 |
+| 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
+| 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 已实现，真机实测跑通（不再用 LiteRT） |
 | 3 | SNPE 后端（`.dlc`，HTP v73） | 骨架（接口完整，实现抛异常） |
-| 4 | 性能调优 / int8 vs FP16 对照 | 未开始 |
-| 5 | 模型转换流水线 | 未开始 |
+| 4 | 性能调优 | 部分完成，仍有 3.0 倍差距，见下 |
+| 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
 `arm64-v8a` 上编译通过；LiteRT C API 头文件在 NDK 下零依赖编译通过。
 HYBRID 构建（`arm64-v8a`）129/129 通过，产物 92.6 MB，三个后端符号齐全，
 `DT_NEEDED` 含 `libLiteRt.so`。未完成：真机未验证；SNPE 后端实现待补。
+
+### 已知问题：与 BadukAI 原版仍有 3.0 倍性能差距（暂时搁置）
+
+同机对照（小米 13 Pro / SM8550 / 20b 权重）。**CPU 频率已锁死**（`performance` governor，min=max），
+每项测 3 次取中位数：
+
+| | 我们 | BadukAI 原版 |
+| --- | --- | --- |
+| t=8 吞吐 | 544 evals/s | 1637 evals/s |
+| 每次 eval | 1.80 ms（invoke 0.89 + head 0.88） | 0.61 ms |
+
+**已定位并解决**：头的 `#pragma omp parallel for` 每次调用都重建线程小队，8 个搜索线程抢核时
+head 从 t=1 的 0.53ms 退化到 t=8 的 3.0ms（5-6 倍）。换成常驻线程池后 head 回到 0.88ms，
+吞吐 192 → 544 evals/s。另外从原版反汇编出向量内核（`libkatago_without_snpe.so` 的 `0x1248b4`，
+8 oc × 8 p、16 个累加器、`prfm` 预取，全库 1079 条 `fmla .4s`），按其重写后 t=1 的 head 从
+3.72ms 降到 0.53ms。
+
+**剩余差距**：
+
+- `invoke` 0.89ms vs 原版约 0.5ms —— 主干本身差 1.7 倍，候选原因是 QNN delegate 参数
+  （`htp_performance_mode` / `htp_use_conv_hmx`）
+- head 0.88ms vs 原版约 0.1ms —— 内核已同构，差在流水线与头线程数（原版进程共 27 个线程）
+- 用 `simpleperf` 数过 cycles/eval：我们 47.7M、原版 5.44M，且我们 52% 的周期在 `__schedule`
+  （原版 1.5%）—— 那是慢 NN 的症状（搜索线程全阻塞在 NN 队列上），不是独立问题
+
+**测量方法上的坑（重要）**：安卓默认 `walt` 调度器 + DVFS + 热降频，**不锁频的 benchmark 没有参考价值**
+—— 同一二进制、同一配置连跑三次能差 2 倍（实测 192/192/234 evals/s，另有 186 vs 361 的更夸张情况）。
+锁频脚本和 cycles/eval 定位法记在 skill `android-npu-tflite-delegate`。
 
 ## 架构
 
@@ -209,6 +237,41 @@ Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-
 
 调用点只有 `dumponnx.cpp:123` 和 `cudaandrocmbackend.inc:4653`；`-skip-scale8` 时日志会打
 `scale8Applied=false`，**看到 `true` 就是错的**。转换前先用这条判据自检，别等跑完棋才发现。
+
+### SNPE 后端：运行库与已验证的调用序列
+
+**运行库有两份，差别很大**：
+
+| 来源 | 大小 | 实测 |
+| --- | --- | --- |
+| 设备 `/vendor/lib64/libSNPE.so` | 11 MB（精简版） | `Snpe_DlContainer_Open` **段错误** ✗ |
+| 原版 APK 内 `lib/arm64-v8a/libSNPE.so` | 27.5 MB（完整版） | 正常，31/32 符号 ✓ |
+
+引擎按裸名 `dlopen("libSNPE.so")`，所以谁在前取决于 `LD_LIBRARY_PATH`。
+**必须让完整版在前**，否则一调 `DlContainer_Open` 就崩。
+
+**调用约定已用探针验证**（`Snpe_Util_IsRuntimeAvailable` 返回
+`cpu=yes gpu=yes dsp=yes aip=no`）—— 这一条同时证明了枚举值（`kRuntimeDsp = 3`）
+和函数签名都是对的，因为签名错了会直接崩或读到垃圾。探针在 `D:/DS/_tensors/snpe_probe.cpp`。
+
+**可用的调用序列**（逐步跑通）：
+
+```
+DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
+-> SNPEBuilder_SetRuntimeProcessorOrder -> SetPerformanceProfile -> Build
+-> SNPE_SNPE_GetInput/OutputTensorNames -> SNPE_ExecuteUserBuffers
+```
+
+用户缓冲走 `Snpe_ApplicationBufferMap_AddFloat`（直接吃 `float*`，量化在 SNPE 内部按
+张量编码做）。这份库里**没有**旧式的 `Snpe_UserBufferMap_Create` / `Snpe_UserBuffer_Create`。
+
+**这份库缺的符号**：`Snpe_SNPEBuilder_Save`（缓存落盘这条路走不通，不影响推理）。
+`Snpe_SNPEBuilder_ValidateCache` 只在完整版里有。
+
+**还没打通的**：手上那份 `.dlc`（160.5 MB）头部是 `axgoJupdj905cbks...`，
+**没有 `PK` 魔数**、内容高熵，不是可直接加载的 SNPE 容器，所以 `DlContainer_Open`
+返回 NULL（这是正确行为，不是 bug）。正规产出方式见上文「模型转换与量化工具」：
+`float32 tflite/onnx → snpe-tflite-to-dlc → snpe-dlc-quantize`。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
