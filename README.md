@@ -1,6 +1,6 @@
 # katago-npu-android
 
-在 Android 上跑 KataGo 的 NPU 引擎。一个 `libkatago.so` 同时读 `.tflite`（LiteRT / QNN）和 `.dlc`（SNPE），
+在 Android 上跑 KataGo 的 NPU 引擎。一个 `libkatago.so` 同时读 `.tflite`（TFLite / QNN）和 `.dlc`（SNPE），
 缺加速文件时回落 Eigen CPU。以子进程 + GTP 的方式被 App 调用。
 
 基于 [KataGo](https://github.com/lightvector/KataGo) **v1.18.2**（MIT）。完整上游历史已保留，
@@ -15,14 +15,15 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 已实现，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | 机制**已在真机验证**（原版引擎，DSP 加载 `.dlc` 成功）；自建 `snpebackend.cpp` 仍为骨架 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | 自建 `snpebackend.cpp` 已按原版引擎反汇编补全为完整实现，编译链接通过；端到端推理待真机验证 |
 | 4 | 性能调优 | 部分完成，仍有 3.0 倍差距，见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
-`arm64-v8a` 上编译通过；LiteRT C API 头文件在 NDK 下零依赖编译通过。
-HYBRID 构建（`arm64-v8a`）129/129 通过，产物 92.6 MB，三个后端符号齐全，
-`DT_NEEDED` 含 `libLiteRt.so`。未完成：真机未验证；SNPE 后端实现待补。
+`arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
+HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符号齐全，
+`DT_NEEDED` 只含 `libz/libm/libdl/libc`（TFLite 与 SNPE 均运行期 dlopen，不链接）。
+未完成：SNPE 后端端到端推理尚未在真机验证。
 
 ### 已知问题：与 BadukAI 原版仍有 3.0 倍性能差距（暂时搁置）
 
@@ -60,7 +61,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
                         ├── MCTS 搜索（上游 cpp/search）
                         └── NNInterface 分派（nneval.cpp）
                              ├── 真权重 .bin.gz  → Eigen      （NeuralNetEigen）
-                             ├── 存根 + .tflite  → LiteRT/QNN  （NeuralNetLiteRT）
+                             ├── 存根 + .tflite  → TFLite/QNN   （NeuralNetLiteRT）
                              └── 存根 + .dlc     → SNPE/HTP   （NeuralNetSNPE）
 ```
 
@@ -72,7 +73,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 | 路径 | 说明 |
 | --- | --- |
 | `cpp/` | 上游 KataGo 源码（未改动） |
-| `cpp/neuralnet/litertbackend.{h,cpp}` | **新增**：LiteRT 后端，读 `.tflite` |
+| `cpp/neuralnet/litertbackend.{h,cpp}` | **新增**：TFLite + QNN 后端，读 `.tflite`（文件名与 `USE_LITERT_BACKEND` 宏为历史命名，实际走原生 `libtensorflowlite.so`，非 LiteRT） |
 | `cpp/neuralnet/snpebackend.{h,cpp}` | **新增**：SNPE 后端，读 `.dlc` |
 | `cpp/neuralnet/hybridbackend.{h,cpp}` | **新增**：三后端分派层，提供 `NeuralNet::` |
 | `docs/` | 设计与构建文档 |
@@ -88,15 +89,14 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 # 纯 CPU，先验证工具链
 BACKEND=EIGEN scripts/build-android.sh
 
-# 完整后端（先拉 LiteRT SDK）
-bash scripts/fetch-litert-sdk.sh
+# 完整后端
 scripts/build-android.sh
 ```
 
 输出 `build-android/arm64-v8a/libkatago.so`。
 
-LiteRT SDK 三件套（头文件 / `libLiteRt.so` / dispatch 库）都锁在 **v2.2.0**，
-原因见 `docs/building.md` 第 3 节。
+构建期只需要 NDK + CMake + Ninja + Eigen，不需要任何 LiteRT/TFLite SDK——
+TFLite 与 QNN 运行库都是运行期 `dlopen` 的，不参与编译。
 
 ## 与上游的关系
 
@@ -114,11 +114,18 @@ LiteRT SDK 三件套（头文件 / `libLiteRt.so` / dispatch 库）都锁在 **v
 
 | 组件 | 用途 | 许可 | 来源 |
 | --- | --- | --- | --- |
-| LiteRT SDK v2.2.0：`libLiteRt.so` + C API 头文件 + `libLiteRtDispatch_*.so` | LiteRT 后端本体与 dispatch | Apache-2.0 | `scripts/fetch-litert-sdk.sh` 自动拉取，版本锁定原因见 [`docs/building.md`](docs/building.md) §3 |
+| Android NDK r27c | 交叉编译 | 专有 | 自行安装 |
 | Eigen 3.4.0 | Eigen（纯 CPU）后端 | MPL2 | 自行安装 |
 
-LiteRT 是 Google 的，可直接从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
-NPU 用法见[官方文档](https://ai.google.dev/edge/litert/next/npu)。本仓库锁 v2.2.0，不要混用其他版本。
+TFLite 与 QNN 运行库**不在构建期引入**——后端通过 `dlopen` 在运行期加载，
+CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
+
+> 历史上本仓库用过 Google LiteRT（`libLiteRt.so` + dispatch 库），后已彻底拆除：
+> 一个进程只能有一个 TFLite 运行时，`libLiteRt.so` 自带 207 个全局 `TfLite*`，
+> 与原生 `libtensorflowlite.so` 同进程必 segfault（bionic 不支持 `RTLD_DEEPBIND` 隔离）。
+> 详见 `cpp/neuralnet/litertbackend.h` 顶部注释。LiteRT 本身是 Apache-2.0，
+> 可从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
+> 但本仓库不再使用。
 
 ### 运行期（高通专有，仓库不分发，也不进构建产物）
 
@@ -186,7 +193,7 @@ https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runti
 三条硬约束：
 
 1. **版本必须对齐**。`.tflite` 的 flatbuffer 里烧着编译时的 SDK 版本（`Context binary SDK version: 2.47.0`），
-   运行期 LiteRT 与 QNN 主版本不一致会告警甚至编译失败。换 QAIRT 大版本前先确认模型的版本号。
+   运行期 TFLite 与 QNN 主版本不一致会告警甚至编译失败。换 QAIRT 大版本前先确认模型的版本号。
 2. **平台**。QAIRT 转换器只有 Linux x86_64，Windows 需 WSL/虚拟机；AI Edge Quantizer 是纯 Python，各平台通用。
 3. **顺序**。`snpe-tflite-to-dlc` 不吃量化过的 `.tflite`，输入必须是 float32 的 tflite 或 onnx；
    所以 `.dlc` 路线的链条是 `onnx/float32 tflite → .dlc → snpe-dlc-quantize`。
@@ -262,8 +269,10 @@ DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
 -> SNPE_SNPE_GetInput/OutputTensorNames -> SNPE_ExecuteUserBuffers
 ```
 
-用户缓冲走 `Snpe_ApplicationBufferMap_AddFloat`（直接吃 `float*`，量化在 SNPE 内部按
-张量编码做）。这份库里**没有**旧式的 `Snpe_UserBufferMap_Create` / `Snpe_UserBuffer_Create`。
+用户缓冲走 **量化 UserBufferMap**（`UserBufferMap_Create` → `Util_CreateUserBuffer` →
+`UserBufferMap_Add`），输入侧按每层的 TF-N 编码（`TfN_GetMin` / `GetQuantizedStepSize`）
+做 float→定点转换，输出侧反向还原。这与原版引擎反汇编 `0x11ac24–0x11ade0` 的调用序列一致。
+（此前探针阶段误判"该库没有 `Snpe_UserBufferMap_*`"，实际 `llvm-nm -D libSNPE.so` 已确认全部导出，已更正。）
 
 **这份库缺的符号**：`Snpe_SNPEBuilder_Save`（缓存落盘这条路走不通，不影响推理）。
 `Snpe_SNPEBuilder_ValidateCache` 只在完整版里有。
@@ -301,8 +310,9 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 `.bin.gz` 是**元数据存根**（解压后约 109 字节，含模型名与 `40017 / 22 / 19 / 2 / 3 / 6 / 1`），
 引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
 
-> 注：以上验证用的是原版引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。本仓库自建的
-> `snpebackend.cpp` 仍是骨架，尚未按这套环境跑通端到端。
+> 注：以上验证用的是原版引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
+> 本仓库自建的 `snpebackend.cpp` 已按同一套调用序列（见上）补全为完整实现，
+> 编译链接通过，端到端推理待真机验证。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
@@ -322,14 +332,15 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 上游 KataGo 为 MIT（Copyright 2025 David J Wu），见 [`LICENSE`](LICENSE) 与 [`CONTRIBUTORS`](CONTRIBUTORS)。
 本仓库新增代码同样采用 MIT。
 
-LiteRT 为 Apache-2.0。高通运行库（`libSNPE.so`、`libQnn*.so`、`libhta_*`、Skel）为专有，
+TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库不分发。
+高通运行库（`libSNPE.so`、`libQnn*.so`、`libhta_*`、Skel）为专有，
 **不得随本仓库或构建产物再分发**，来源与获取方式见上一节。
 
 ## 硬件
 
 | 后端 | 运行时 | 目标设备 |
 | --- | --- | --- |
-| LiteRT + QNN | Qualcomm AI Runtime | Snapdragon 8 系（8 Elite 已列为目标） |
+| TFLite + QNN | Qualcomm AI Runtime（QNN HTP） | Snapdragon 8 系（8 Elite 已列为目标） |
 | SNPE | SNPE 2.x + HTP v73 Skel | SM8550 / HTP v73 |
 | Eigen | 无（纯 CPU） | 全部 |
 

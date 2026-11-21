@@ -36,9 +36,9 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
         NeuralNetLiteRT      NeuralNetSNPE        NeuralNetEigen
         (.tflite)            (.dlc)               (.bin.gz 真权重)
               │                   │                   │
-        libLiteRt.so        libSNPE.so (dlopen)    Eigen 模板
+        libtensorflowlite.so  libSNPE.so (dlopen)    Eigen 模板
               │                   │
-        libLiteRtDispatch_Qualcomm.so
+        libQnnTFLiteDelegate.so
         libQnnHtp.so + Skel
 ```
 
@@ -48,7 +48,7 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
 
 1. **`.bin.gz` 且解压后是有效 float32 真权重** → Eigen
 2. 同名 `.dlc` 存在 → SNPE
-3. 同名 `.tflite` 存在 → LiteRT
+3. 同名 `.tflite` 存在 → TFLite（`libtensorflowlite.so` + QNN）
 4. 都没有 → Eigen
 
 真权重优先，这是上游 v1.18.2 的语义：带真权重的 `.bin.gz` 不能被同名加速器文件顶掉。
@@ -56,36 +56,44 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
 真正的判据是「解压后 body 是否是 descriptor 声明长度的合法 float32 数组」，
 文件大小只当快速筛。
 
-## 为什么后端是 C API 而不是 C++ API
+## 为什么后端走 dlopen + C API 而不是静态链接
 
-LiteRT 有两套 API：
+TFLite 后端通过 `dlopen` 加载原生 `libtensorflowlite.so`，用 `dlsym` 取 TFLite C API
+（`TfLiteInterpreter_*` / `TfLiteTensor_*` 等）建解释器，再挂 `libQnnTFLiteDelegate.so`
+做 NPU 加速。SNPE 后端同理（`dlopen libSNPE.so` + `dlsym Snpe_*`）。
 
-| | `litert/cc/*.h`（C++） | `litert/c/*.h`（C） |
+| | 静态链接 TFLite | dlopen + C API |
 | --- | --- | --- |
-| 外部依赖 | absl（status/statusor/span/strings）+ flatbuffers | 无（只有 libc + EGL/GLES 声明） |
-| 构建成本 | 要编 absl 约 100 个目标，配置期 git clone | 只编本仓自己的代码 |
-| 符号 | 走 `litert_cc_api` 静态库 | `libLiteRt.so` 导出 694 个 `LiteRt*` |
+| 外部依赖 | 要带 TFLite 运行时进构建产物 | 运行库外置，不进构建产物 |
+| 部署 | 换模型要重编引擎 | 换运行库文件即可 |
+| 符号隔离 | 与 LiteRT 冲突（见下） | 按需加载，互不干扰 |
 
-选 C API：零外部依赖、配置期不联网、和 SNPE 后端（也是 C API + dlopen）保持一致。
+选 dlopen + C API：高通运行库是专有的、不随仓库分发，必须外置；
+且与 SNPE 后端保持同一模式（都是运行期取符号表）。
 代价是自己写 buffer 管理和 pack 逻辑——那部分本来也要写，因为后端的职责就是把
-上游 1094 浮点布局翻译成引擎能吃的形状。
+上游 1094 浮点布局翻译成加速器能吃的形状。
 
-实测确认：C API 头文件在 NDK r27c + C++20 下零依赖编译通过，
-产物 `ELF 64-bit LSB pie executable, ARM aarch64, for Android 33`。
+**历史上用过 LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），已彻底拆除。**
+一个进程里只能有一个 TFLite 运行时：`libLiteRt.so` 自带 207 个全局 `TfLite*`，
+与原生 `libtensorflowlite.so` 同进程必 segfault；bionic 不支持 `RTLD_DEEPBIND` 隔离。
+详见 `cpp/neuralnet/litertbackend.h` 顶部注释。
+
+产物 `ELF 64-bit LSB pie executable, ARM aarch64, for Android 33`，
+`DT_NEEDED` 只含 `libz/libm/libdl/libc`——TFLite 与 SNPE 运行库全部运行期加载。
 
 ## int8 与量化
 
 **int8 是硬约束**（手机 NPU 上 int8 吞吐显著高于 FP16/FP32）。
 
-LiteRT/QNN 侧的 int8 有两种形态：
+TFLite/QNN 侧的 int8 有两种形态：
 
 - **weight-only 量化**：权重 int8、计算 FP16。体积降到 1/4，算力提升有限。
 - **全 int8**：权重和激活都 int8，NPU 走 INT8 MAC 阵列。这是我们要的。
 
 张量接口的 element type 决定输入怎么写：
 
-- `kLiteRtElementTypeFloat32` → 直接 memcpy float
-- `kLiteRtElementTypeInt8` → 按该张量的 per-tensor scale/zero_point 量化后再 memcpy
+- `kTfLiteFloat32` → 直接 memcpy float
+- `kTfLiteInt8` → 按该张量的 per-tensor scale/zero_point 量化后再 memcpy
 
 **不能假设输入是 float32**。量化模型的输入张量往往就是 int8，按 float 写进去会得到
 一堆垃圾而不是报错——这种错误在测试里表现为「引擎能跑但棋力为零」，极难定位。
@@ -109,8 +117,8 @@ logits 摆到 1094 布局的正确位置。
 | 路径 | 说明 |
 | --- | --- |
 | `cpp/neuralnet/hybridbackend.{h,cpp}` | 分派层，提供上游要的 `NeuralNet::` 18 个函数 |
-| `cpp/neuralnet/litertbackend.{h,cpp}` | LiteRT 后端（`.tflite` → QNN NPU） |
+| `cpp/neuralnet/litertbackend.{h,cpp}` | TFLite 后端（`.tflite` → QNN NPU），运行期 `dlopen libtensorflowlite.so` |
 | `cpp/neuralnet/snpebackend.{h,cpp}` | SNPE 后端（`.dlc` → HTP） |
 | `cpp/CMakeLists.txt` | 上游文件，只加 `HYBRID` 分支和 Android 字节序定义 |
-| `scripts/` | 拉 SDK、交叉编译 |
+| `scripts/` | 交叉编译（构建期零 SDK 依赖） |
 | `docs/upstream/` | 上游原始 README / Compiling.md 快照 |

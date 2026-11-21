@@ -34,60 +34,41 @@ ls ~/AppData/Local/Programs/Python/Python311/Scripts/{cmake,ninja}.exe
 # 纯 CPU（Eigen），无任何外部依赖，用来验证工具链
 BACKEND=EIGEN scripts/build-android.sh
 
-# 完整后端（Eigen + LiteRT + SNPE）
+# 完整后端（Eigen + TFLite/QNN + SNPE）
 scripts/build-android.sh
 ```
 
 产物：`build-android/arm64-v8a/libkatago.so`（PIE 可执行文件，非共享库）。
 
-## 3. LiteRT SDK
+## 3. TFLite / QNN / SNPE 运行库
 
-HYBRID 需要三样东西，**版本必须一致**——LiteRT 的 dispatch API 在不同构建间不保证兼容
-（见 google-ai-edge/LiteRT#6889：`litertlm-android` AAR 与公开仓库构建的 dispatch 库
-`LiteRtDispatchGetApi()` 函数表不匹配）。所以下面统一取 **v2.2.0**。
+**构建期不需要任何 LiteRT/TFLite SDK。** 后端在运行期通过 `dlopen` 加载运行库，
+不参与编译，CMake 里没有相关头文件或链接依赖。
 
-| 组件 | 来源 | 用途 |
+| 组件 | 加载方 | 加载方式 |
 | --- | --- | --- |
-| 头文件 + 源码 | `LiteRT/releases/download/v2.2.0/litert_cc_sdk.zip` | `litert/c/*.h`，本仓只用 C API |
-| `libLiteRt.so` | Google Maven `com.google.ai.edge.litert:litert:2.2.0` 的 AAR，取 `jni/arm64-v8a/` | 运行时本体 |
-| NPU dispatch 库 | `LiteRT/releases/download/v2.2.0/litert_npu_runtime_libraries.zip` | 按 SoC 选 v69/v73/v75/v79/v81 |
+| `libtensorflowlite.so` | `litertbackend.cpp`（TFLite 后端） | `dlopen`，优先裸名，找不到回退绝对路径 |
+| `libQnnTFLiteDelegate.so` | `litertbackend.cpp`（QNN delegate） | `dlopen`，与 `libtensorflowlite.so` 同目录 |
+| `libQnnHtp*.so` / `libQnnHtpV<NN>Skel.so` | QNN HTP 总入口与 Hexagon 骨架 | 高通专有，设备预装 |
+| `libSNPE.so` / `libSnpeHtpV<NN>Stub.so` / `libSnpeHtpV<NN>Skel.so` | `snpebackend.cpp`（SNPE 后端） | `dlopen`，高通专有，设备预装 |
 
-```bash
-bash scripts/fetch-litert-sdk.sh
-```
-
-脚本把 `libLiteRt.so` 放进 SDK 根目录（cc_sdk 的 CMake 就是这么找的），并生成
-`litert/build_common/build_config.h`。`LITERT_BUILD_CONFIG_DISABLE_NPU` 必须是 `0`，
-否则高通路径会被整段编译掉。
-
-### dispatch 库按 SoC 版本选
-
-`litert_npu_runtime_libraries.zip`（v2.2.0）里每个版本一个目录，各有
-`src/main/jni/arm64-v8a/libLiteRtDispatch_Qualcomm.so`：
-
-| 目录 | Hexagon | 典型 SoC |
-| --- | --- | --- |
-| `qualcomm_runtime_v69` | v69 | 骁龙 8 Gen 1 / 8+ Gen 1（SM8450 / SM8475） |
-| `qualcomm_runtime_v73` | v73 | 骁龙 8 Gen 2（SM8550）、X Elite（SC8380XP）、SM8635 |
-| `qualcomm_runtime_v75` | v75 | 骁龙 8 Gen 3（SM8650） |
-| `qualcomm_runtime_v79` | v79 | 骁龙 8 Elite（SM8750） |
-| `qualcomm_runtime_v81` | v81 | 骁龙 8 Elite Gen 5（SM8850） |
-
-另有 `google_tensor_runtime/libLiteRtDispatch_GoogleTensor.so`，本仓不用。
-zip 里**没有 v68**，骁龙 888（SM8350）需要自行从 QAIRT SDK 取 dispatch。
-
-部署时把对应目录里的 `libLiteRtDispatch_Qualcomm.so` 放到设备上的某个目录，并让
-`LITERT_DISPATCH_LIB_DIR` 环境变量指向它。放错版本 → `LiteRtCreateCompiledModel`
-返回非 OK，引擎回落到 Eigen。
-
-### 高通 QNN 运行库
-
-`libQnnHtp.so` / `libQnnHtpV<NN>Skel.so` 是**高通专有**，不随本仓分发，设备上
-`/vendor/lib64/` 与 `/vendor/lib/rfsa/adsp/` 一般已有；缺失时从 QAIRT SDK 取，
-推到设备并设 `ADSP_LIBRARY_PATH`。
-
-完整库清单、SoC 对应表、官方下载入口见
+部署时把 `libtensorflowlite.so` 和 `libQnnTFLiteDelegate.so` 放进引擎同目录
+（或 `lib/` 子目录），引擎启动时自动查找。高通库一般设备已预装，
+缺失时从 QAIRT SDK 取，完整清单和官方下载入口见
 [`README.md` §运行库与官方来源](../README.md#运行库与官方来源)。
+
+### 历史上用过 LiteRT，已拆除
+
+本仓库早期用 Google LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），
+后彻底拆除，原因见 `cpp/neuralnet/litertbackend.h` 顶部注释：
+
+1. **一个进程只能有一个 TFLite 运行时。** `libLiteRt.so` 自带 207 个全局 `TfLite*`，
+   与原生 `libtensorflowlite.so` 同进程必 segfault；bionic 不支持 `RTLD_DEEPBIND` 隔离。
+2. **LiteRT 的 dispatch/compiler 插件各有一个 ABI 坑**（2.2.0 引用
+   `android::base::MappedFile::Create`、2.3.2 引用 `android::BBinder::setTransactionCodeMap`），
+   在真机上直接崩。
+
+`scripts/fetch-litert-sdk.sh` 是历史遗留脚本，当前构建不需要它，保留仅供回溯。
 
 ## 4. 踩过的坑
 
@@ -109,10 +90,11 @@ endif()
 export TMP='D:\DS\tools\tmp' TEMP='D:\DS\tools\tmp'
 ```
 
-**不要为 LiteRT 提 C++ 标准**。LiteRT 的 **C++** 头（`litert/cc/*.h`）要 C++20，而 **C** 头
-（`litert/c/*.h`）是纯 C，C++17 即可。本仓后端只用 C API，所以保持上游的 C++17。
-提标准会直接打断上游 `cpp/core/fileutils.cpp`：C++20 下 `std::filesystem::u8string()`
-返回 `std::u8string`（`char8_t`）而不是 `std::string`，4 处编译错。
+**不要提 C++ 标准。** 上游 KataGo 按 C++17 编译，提到 C++20 会直接打断
+`cpp/core/fileutils.cpp`：C++20 下 `std::filesystem::u8string()` 返回
+`std::u8string`（`char8_t`）而不是 `std::string`，4 处编译错。
+（早期用 LiteRT 时因其 C API 头是纯 C、只需 C++17，本仓库后端现已改用
+原生 TFLite，同样保持 C++17。）
 
 ## 5. 验证
 

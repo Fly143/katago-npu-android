@@ -5,24 +5,32 @@
 # lib/<abi>/，由 App 以子进程方式拉起。理由见 docs/architecture.md。
 #
 # 用法：
-#   scripts/build-android.sh                      # HYBRID（Eigen + LiteRT + SNPE）
+#   scripts/build-android.sh                      # HYBRID（Eigen + TFLite/QNN + SNPE）
 #   BACKEND=EIGEN scripts/build-android.sh        # 纯 CPU，无外部依赖
 #   ABI=arm64-v8a BACKEND=HYBRID scripts/build-android.sh
 #
-# 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / LITERT_SDK_DIR / BUILD_DIR
+# 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / BUILD_DIR
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="$REPO_ROOT/cpp"
 
+# CMake / Ninja / NDK 是原生 Windows 程序，不认 MSYS 的 /d/... 路径，
+# 统一转成 Windows 风格。NDK / Eigen 的默认值已是 Windows 风格，无需转换。
+if command -v cygpath >/dev/null 2>&1; then
+  to_win() { cygpath -w "$1"; }
+else
+  to_win() { echo "$1"; }
+fi
+SRC_DIR="$(to_win "$SRC_DIR")"
+
 ABI="${ABI:-arm64-v8a}"
 BACKEND="${BACKEND:-HYBRID}"
 NDK="${NDK:-D:/DS/tools/android-ndk-r27c}"
 EIGEN3_INCLUDE_DIRS="${EIGEN3_INCLUDE_DIRS:-D:/DS/tools/eigen-3.4.0}"
-LITERT_SDK_DIR="${LITERT_SDK_DIR:-D:/DS/tools/litert/sdk220}"
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-android/$ABI}"
 
-# Android 33 (Android 13)。LiteRT 要求 minSdk 23，NDK r27c 支持到 API 35。
+# Android 33 (Android 13)。NDK r27c 支持到 API 35。
 ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-33}"
 
 CMAKE="${CMAKE:-cmake}"
@@ -47,14 +55,9 @@ CMAKE_ARGS=(
   -DEIGEN3_INCLUDE_DIRS="$EIGEN3_INCLUDE_DIRS"
 )
 
-if [ "$BACKEND" = "HYBRID" ]; then
-  [ -d "$LITERT_SDK_DIR" ] || {
-    echo "错误：LiteRT SDK 不在 $LITERT_SDK_DIR" >&2
-    echo "先跑 scripts/fetch-litert-sdk.sh" >&2
-    exit 1
-  }
-  CMAKE_ARGS+=(-DLITERT_SDK_DIR="$LITERT_SDK_DIR")
-fi
+# HYBRID 分支的 USE_LITERT_BACKEND / USE_SNPE_BACKEND 编译宏由 CMakeLists
+# 在 USE_BACKEND=HYBRID 时自动添加（cpp/CMakeLists.txt 约 1690 行），
+# 脚本不需要额外传参。TFLite 与 SNPE 运行库都是运行期 dlopen，构建期零依赖。
 
 echo "==> 配置 $BACKEND / $ABI -> $BUILD_DIR"
 mkdir -p "$BUILD_DIR"

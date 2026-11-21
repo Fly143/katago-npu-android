@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# 拉取 LiteRT C++ C-API SDK（v2.2.0）并布置成 katago HYBRID 构建可用的样子。
+# 【已弃用，当前构建不需要】本脚本拉取 LiteRT SDK（libLiteRt.so + 头文件 + dispatch 库），
+# 供早期 LiteRT 后端使用。LiteRT 已彻底拆除（详见 cpp/neuralnet/litertbackend.h 顶部注释），
+# 现走原生 libtensorflowlite.so + libQnnTFLiteDelegate.so，构建期零 SDK 依赖。
+# 保留此脚本仅供历史回溯，不要在新构建中使用。
+#
+# 历史说明：以下内容记录了 LiteRT v2.2.0 SDK 的拉取方式。
 #
 # 三样东西都锁在 v2.2.0：dispatch 库只在这个版本发布过，而 dispatch API 在不同
 # 构建间不保证兼容（google-ai-edge/LiteRT#6889）。混版本会链接通过但运行期
