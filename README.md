@@ -127,9 +127,11 @@ CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 > 可从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
 > 但本仓库不再使用。
 
-### 运行期（高通专有，仓库不分发，也不进构建产物）
+### 运行期（仓库不分发，也不进构建产物）
 
-**手机上通常已经预装，不需要下载任何东西。** 引擎在运行时按 SoC 自动挑对应的 Stub：
+运行库分两类：**高通专有**（设备通常预装）和 **Google / 开源**（需自行获取部署）。
+
+**高通专有库——手机上通常已预装，不需要下载任何东西。** 引擎在运行时按 SoC 自动挑对应的 Stub：
 
 | 库 | 作用 | 设备上的位置 |
 | --- | --- | --- |
@@ -139,7 +141,14 @@ CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 | `libQnnHtpPrepare.so` | 图准备；若已有有效缓存可不装 | `/vendor/lib64/` |
 | `libSNPE.so` / `libSnpeHtpV<NN>Stub.so` / `libSnpeHtpV<NN>Skel.so` | SNPE 后端（`.dlc`） | `/vendor/lib64/`、`/vendor/lib/rfsa/adsp/` |
 
-先查自己的设备要哪个版本：
+**开源库——TFLite 后端需要，手机不预装，必须自行部署。** 放在引擎同目录或 `lib/` 子目录：
+
+| 库 | 作用 | 许可 | 获取来源 |
+| --- | --- | --- | --- |
+| `libtensorflowlite.so` | TFLite 运行时，`litertbackend.cpp` 用它建解释器 | Apache-2.0 | [TensorFlow Lite Android SDK](https://github.com/tensorflow/tensorflow/releases)（取对应版本 AAR 里的 `jni/arm64-v8a/`），或从 BadukAI / 阿Q APK 的 `lib/arm64-v8a/` 直接提取 |
+| `libQnnTFLiteDelegate.so` | QNN 的 TFLite delegate，挂到解释器上走 NPU | 高通专有（随 QAIRT 分发） | [Qualcomm AI Runtime SDK (QAIRT)](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt)，与 QNN HTP 库同一套 SDK |
+
+先查自己的设备要哪个 HTP 版本：
 
 ```bash
 adb shell getprop ro.soc.model      # 例如 SM8550
@@ -161,12 +170,12 @@ HTP 版本与 SoC 对应（来源：高通 QAIRT 文档、pytorch/executorch `qc
 
 ### 设备缺失时怎么补
 
-从高通官方 SDK 取对应文件后 `adb push`：
-
 | 要什么 | 官方页面 |
 | --- | --- |
 | QNN 运行库（`libQnnHtp*.so`、Skel） | [Qualcomm AI Runtime SDK (QAIRT)](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt) |
-| SNPE 运行库（`libSNPE.so`、`libSnpeHtp*.so`） | [Qualcomm Neural Processing SDK](https://www.qualcomm.com/developer/software/neural-processing-sdk-for-ai) |
+| `libQnnTFLiteDelegate.so`（QNN TFLite delegate） | 同上，QAIRT SDK 内 |
+| SNPE 运行库（`libSNPE.so`、`libSnpeHtp*.so`） | [Qualcomm Neural Processing SDK](https://www.qualcomm.com/developer/software/neural-processing-sdk-for-ai)（已并入 QAIRT） |
+| `libtensorflowlite.so`（TFLite 运行时） | [TensorFlow Lite Android SDK](https://github.com/tensorflow/tensorflow/releases)，取 AAR 内 `jni/arm64-v8a/`，或从 BadukAI / 阿Q APK 提取 |
 | 安装与目录结构 | [QAIRT 安装文档](https://docs.qualcomm.com/doc/80-70033-15B/topic/qairt-install.html) |
 
 注意两点：QAIRT 已把 SNPE 与 QNN 合并进同一个 SDK（不再单独发 SNPE 包）；

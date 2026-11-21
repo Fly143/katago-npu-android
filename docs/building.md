@@ -68,7 +68,9 @@ scripts/build-android.sh
    `android::base::MappedFile::Create`、2.3.2 引用 `android::BBinder::setTransactionCodeMap`），
    在真机上直接崩。
 
-`scripts/fetch-litert-sdk.sh` 是历史遗留脚本，当前构建不需要它，保留仅供回溯。
+历史上用过 LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），已彻底拆除，
+原因见 `cpp/neuralnet/litertbackend.h` 顶部注释。`fetch-litert-sdk.sh` 已删除，
+git 历史中可回溯。
 
 ## 4. 踩过的坑
 
