@@ -10,10 +10,15 @@
 // 为什么不直接 include SDK 头：写死签名就要求编译期有 SDK。扁平 C API 是稳定 ABI，
 // 运行期只需要「符号存在 + 调用约定一致」。
 //
-// 符号名取自实际库（base.apk 内 lib/arm64-v8a/libSNPE.so，603 个 Snpe_* 导出），
-// 不是凭记忆写的。这份库里没有旧式的 Snpe_UserBufferMap_Create / Snpe_UserBuffer_Create，
-// 用户缓冲走 QAIRT 新一代的 ApplicationBufferMap：AddFloat 直接吃 float*，量化在
-// SNPE 内部做，输出也写回我们自己那块 float 缓冲。
+// 符号名取自实际库（base.apk 内 lib/arm64-v8a/libSNPE.so，导出的 Snpe_* 符号），
+// 不是凭记忆写的。用户缓冲走 **量化 UserBufferMap**，不是 float 直填：
+//   · Snpe_UserBufferMap_Create / Add / Delete
+//   · Snpe_SNPE_GetInputOutputBufferAttributes 取每层的属性
+//   · Snpe_IBufferAttributes_GetEncoding_Ref 拿到编码对象
+//   · Snpe_UserBufferEncodingTfN_GetMin / GetQuantizedStepSize 取量化参数
+//   · Snpe_TensorShape_CreateDimsSize 建形状，Snpe_Util_CreateUserBuffer 建缓冲
+// 参考引擎（libkatago.so）反汇编 0x11ac24–0x11ade0 正是这条链，`.dlc` 是量化容器，
+// 所以必须按 TF-N 编码做 float→定点 的转换，不能直接塞 float*。
 //
 // 句柄与列表一律当不透明指针（void*），与 SDK 头里 Snpe_*_Handle_t 的布局无关。
 // 枚举值集中在本文件并注明出处；改 SDK 版本时只改这里。
@@ -72,6 +77,7 @@ struct SnpeApi {
   bool (*SNPEBuilderSetUseUserSuppliedBuffers)(void* builderHandle, bool useUserSupplied) = nullptr;
   bool (*SNPEBuilderSetOutputLayers)(void* builderHandle, void* outputLayerNames) = nullptr;
   bool (*SNPEBuilderSetInitCacheMode)(void* builderHandle, bool enable) = nullptr;
+  bool (*SNPEBuilderSetCacheCompatibilityMode)(void* builderHandle, bool enable) = nullptr;
   bool (*SNPEBuilderValidateCache)(void* builderHandle) = nullptr;
   void* (*SNPEBuilderBuild)(void* builderHandle) = nullptr;
   bool (*SNPEBuilderSave)(void* builderHandle, const char* path) = nullptr;
@@ -82,10 +88,35 @@ struct SnpeApi {
   // （调用方负责 StringListDelete 释放）。
   unsigned int (*SNPEGetInputTensorNames)(void* snpeHandle, void** outNames) = nullptr;
   unsigned int (*SNPEGetOutputTensorNames)(void* snpeHandle, void** outNames) = nullptr;
+  // 取输入/输出层的属性集（含编码/维度/对齐），返回 Snpe_IBufferAttributes_t*
+  // 数组，调用方逐个 Snpe_IBufferAttributes_Delete 释放。
+  unsigned int (*SNPEGetInputOutputBufferAttributes)(void* snpeHandle, void** outInputs,
+                                                     void** outOutputs) = nullptr;
   bool (*SNPEExecuteUserBuffers)(void* snpeHandle, void* inputMap, void* outputMap,
                                  unsigned int instances) = nullptr;
 
-  // ---- 用户缓冲：Snpe_ApplicationBufferMap_* ----
+  // ---- 量化用户缓冲：Snpe_UserBufferMap_* / Snpe_Util_CreateUserBuffer ----
+  void* (*UserBufferMapCreate)() = nullptr;
+  void (*UserBufferMapDelete)(void* mapHandle) = nullptr;
+  bool (*UserBufferMapAdd)(void* mapHandle, const char* name, void* userBuffer) = nullptr;
+  // 属性对象：Snpe_IBufferAttributes_*
+  void (*IBufferAttributesDelete)(void* attrs) = nullptr;
+  unsigned int (*IBufferAttributesGetElementSize)(void* attrs) = nullptr;
+  void* (*IBufferAttributesGetEncodingRef)(void* attrs) = nullptr;
+  // TF-N 编码：Snpe_UserBufferEncodingTfN_*
+  void (*TfNGetMin)(void* encoding, float* outMin) = nullptr;
+  void (*TfNGetQuantizedStepSize)(void* encoding, float* outStep) = nullptr;
+  // 形状与缓冲：Snpe_TensorShape_* / Snpe_Util_CreateUserBuffer
+  void* (*TensorShapeCreateDimsSize)(const int* dims, unsigned int rank) = nullptr;
+  void (*TensorShapeDelete)(void* shape) = nullptr;
+  unsigned int (*TensorShapeRank)(void* shape) = nullptr;
+  int (*TensorShapeAt)(void* shape, unsigned int index) = nullptr;
+  void* (*UtilCreateUserBuffer)(const char* name, void* shape, unsigned int numBytes) = nullptr;
+  void* (*UtilCreateUserBufferShared)(const char* name, void* shape, unsigned int numBytes,
+                                       unsigned int offset) = nullptr;
+  void (*IUserBufferDelete)(void* userBuffer) = nullptr;
+
+  // ---- 用户缓冲（ApplicationBufferMap，float 直填，作为兜底）----
   void* (*ApplicationBufferMapCreate)() = nullptr;
   void (*ApplicationBufferMapDelete)(void* mapHandle) = nullptr;
   void (*ApplicationBufferMapClear)(void* mapHandle) = nullptr;
@@ -101,8 +132,9 @@ struct SnpeApi {
   bool ok() const {
     return DlContainerOpen != nullptr && RuntimeListCreate != nullptr &&
            SNPEBuilderCreate != nullptr && SNPEBuilderBuild != nullptr &&
-           SNPEExecuteUserBuffers != nullptr && ApplicationBufferMapCreate != nullptr &&
-           SNPEBuilderSetRuntimeProcessorOrder != nullptr && ApplicationBufferMapAddFloat != nullptr;
+           SNPEExecuteUserBuffers != nullptr && UserBufferMapCreate != nullptr &&
+           SNPEBuilderSetRuntimeProcessorOrder != nullptr && UserBufferMapAdd != nullptr &&
+           UtilCreateUserBuffer != nullptr && TensorShapeCreateDimsSize != nullptr;
   }
 };
 

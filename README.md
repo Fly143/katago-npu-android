@@ -15,7 +15,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 已实现，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | 骨架（接口完整，实现抛异常） |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | 机制**已在真机验证**（原版引擎，DSP 加载 `.dlc` 成功）；自建 `snpebackend.cpp` 仍为骨架 |
 | 4 | 性能调优 | 部分完成，仍有 3.0 倍差距，见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -268,10 +268,41 @@ DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
 **这份库缺的符号**：`Snpe_SNPEBuilder_Save`（缓存落盘这条路走不通，不影响推理）。
 `Snpe_SNPEBuilder_ValidateCache` 只在完整版里有。
 
-**还没打通的**：手上那份 `.dlc`（160.5 MB）头部是 `axgoJupdj905cbks...`，
-**没有 `PK` 魔数**、内容高熵，不是可直接加载的 SNPE 容器，所以 `DlContainer_Open`
-返回 NULL（这是正确行为，不是 bug）。正规产出方式见上文「模型转换与量化工具」：
-`float32 tflite/onnx → snpe-tflite-to-dlc → snpe-dlc-quantize`。
+**已打通：`.dlc` 可被 SNPE 正常加载，且推理走 DSP。**
+
+`.dlc` 文件本身**不是** zip/gzip 等归档（头部是 `axgoJupdj905cbks...`，无 `PK` 魔码，
+内容高熵），但**它确实是合法的 SNPE 容器**——之前 `DlContainer_Open` 返回 NULL 的根因
+**不是文件格式，而是缺少 DSP 运行环境**。SNPE 打开容器需要与 Hexagon DSP 侧 skel 库
+握手，环境不全就失败。
+
+**关键：必须带 `hexagon` 目录的 DSP 环境**（原版 App 的 `hexagon/` 里是各版本
+`libSnpeHtpV<NN>Skel.so`、`libQnnHtpV<NN>Skel.so`）：
+
+```sh
+export LD_LIBRARY_PATH="<lib_dir>:<hexagon_dir>:/vendor/lib64:/system/vendor/lib64"
+export ADSP_LIBRARY_PATH="<lib_dir>;<hexagon_dir>;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
+```
+
+**实测证据（小米 13 Pro / SM8550 / Hexagon v73）**：
+
+- 引擎启动即打印 `use SNPE on DSP`；DSP 侧加载 `libSnpeHtpV73Skel.so`（`snpe_2_51_0`）。
+- `strace` 抓到引擎**真的打开了同名 `.dlc`**：
+  `openat(AT_FDCWD, ".../kata1-tf3-b11c768-s12002M-d6304M.dlc", O_RDONLY) = 4`
+- 模型加载成功：`Loaded model .../kata1-tf3-b11c768-s12002M-d6304M.bin.gz`，
+  `Model name: kata1-tf3-b11c768-s12002M-d6304M`。
+- `genmove_analyze b` 返回完整分析（visits / winrate / utility / PV），`play D17`。
+
+**启动方式**（与原版 App 一致，`libkatago.so` 直接当可执行文件跑）：
+
+```sh
+libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
+```
+
+`.bin.gz` 是**元数据存根**（解压后约 109 字节，含模型名与 `40017 / 22 / 19 / 2 / 3 / 6 / 1`），
+引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
+
+> 注：以上验证用的是原版引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。本仓库自建的
+> `snpebackend.cpp` 仍是骨架，尚未按这套环境跑通端到端。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

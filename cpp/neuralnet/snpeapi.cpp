@@ -123,6 +123,7 @@ void doLoad(std::string* err) {
   LOAD_SYM(SNPEBuilderSetUseUserSuppliedBuffers, "Snpe_SNPEBuilder_SetUseUserSuppliedBuffers");
   LOAD_SYM(SNPEBuilderSetOutputLayers, "Snpe_SNPEBuilder_SetOutputLayers");
   LOAD_SYM(SNPEBuilderSetInitCacheMode, "Snpe_SNPEBuilder_SetInitCacheMode");
+  LOAD_SYM(SNPEBuilderSetCacheCompatibilityMode, "Snpe_SNPEBuilder_SetCacheCompatibilityMode");
   LOAD_SYM(SNPEBuilderValidateCache, "Snpe_SNPEBuilder_ValidateCache");
   LOAD_SYM(SNPEBuilderBuild, "Snpe_SNPEBuilder_Build");
   LOAD_SYM(SNPEBuilderSave, "Snpe_SNPEBuilder_Save");
@@ -130,11 +131,28 @@ void doLoad(std::string* err) {
   LOAD_SYM(SNPEDelete, "Snpe_SNPE_Delete");
   LOAD_SYM(SNPEGetInputTensorNames, "Snpe_SNPE_GetInputTensorNames");
   LOAD_SYM(SNPEGetOutputTensorNames, "Snpe_SNPE_GetOutputTensorNames");
+  LOAD_SYM(SNPEGetInputOutputBufferAttributes, "Snpe_SNPE_GetInputOutputBufferAttributes");
   LOAD_SYM(SNPEExecuteUserBuffers, "Snpe_SNPE_ExecuteUserBuffers");
-  // 用户缓冲。走 QAIRT 新一代的 ApplicationBufferMap：AddFloat 直接吃 float*，
-  // SNPE 内部处理量化，输出也写回我们自己那块 float 缓冲，不需要取 IUserBuffer
-  // 地址。旧的 Snpe_UserBufferMap_Create / Snpe_UserBuffer_Create 在这份库里
-  // 不存在（库本体实测导出 603 个 Snpe_* 符号，没有这几个）。
+  // 量化用户缓冲。参考引擎（libkatago.so 反汇编 0x11ac24–0x11ade0）走的就是这条：
+  // UserBufferMap → 属性 → TF-N 编码取 min/step → 建缓冲 → Add。`.dlc` 是量化容器，
+  // 必须按 TF-N 做定点转换。Snpe_UserBufferMap_* / Snpe_Util_CreateUserBuffer 等
+  // 在这份库里全部实测导出（llvm-nm -D 已核），不是臆测。
+  LOAD_SYM(UserBufferMapCreate, "Snpe_UserBufferMap_Create");
+  LOAD_SYM(UserBufferMapDelete, "Snpe_UserBufferMap_Delete");
+  LOAD_SYM(UserBufferMapAdd, "Snpe_UserBufferMap_Add");
+  LOAD_SYM(IBufferAttributesDelete, "Snpe_IBufferAttributes_Delete");
+  LOAD_SYM(IBufferAttributesGetElementSize, "Snpe_IBufferAttributes_GetElementSize");
+  LOAD_SYM(IBufferAttributesGetEncodingRef, "Snpe_IBufferAttributes_GetEncoding_Ref");
+  LOAD_SYM(TfNGetMin, "Snpe_UserBufferEncodingTfN_GetMin");
+  LOAD_SYM(TfNGetQuantizedStepSize, "Snpe_UserBufferEncodingTfN_GetQuantizedStepSize");
+  LOAD_SYM(TensorShapeCreateDimsSize, "Snpe_TensorShape_CreateDimsSize");
+  LOAD_SYM(TensorShapeDelete, "Snpe_TensorShape_Delete");
+  LOAD_SYM(TensorShapeRank, "Snpe_TensorShape_Rank");
+  LOAD_SYM(TensorShapeAt, "Snpe_TensorShape_At");
+  LOAD_SYM(UtilCreateUserBuffer, "Snpe_Util_CreateUserBuffer");
+  LOAD_SYM(UtilCreateUserBufferShared, "Snpe_Util_CreateUserBufferShared");
+  LOAD_SYM(IUserBufferDelete, "Snpe_IUserBuffer_Delete");
+  // 用户缓冲（ApplicationBufferMap，float 直填，作为量化路径不可用时的兜底）
   LOAD_SYM(ApplicationBufferMapCreate, "Snpe_ApplicationBufferMap_Create");
   LOAD_SYM(ApplicationBufferMapDelete, "Snpe_ApplicationBufferMap_Delete");
   LOAD_SYM(ApplicationBufferMapClear, "Snpe_ApplicationBufferMap_Clear");
