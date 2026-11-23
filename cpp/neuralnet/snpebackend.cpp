@@ -45,16 +45,9 @@ namespace NeuralNetSNPE {
 namespace {
 
 // ---- SNPE runtime enums (values match snpeapi.h; repeated here for readability) ----
-constexpr unsigned int kRtCpu = 0;
 constexpr unsigned int kRtGpu = 1;
 constexpr unsigned int kRtDsp = 2;
 
-// Layer names of the reference engine's .dlc. The attributes returned by
-// GetInputOutputBufferAttributes carry no names, so buffers are created under
-// these fixed names and SNPE matches them up.
-constexpr const char* kInputSpatial = "InputSpatial";
-constexpr const char* kInputGlobal = "InputGlobal";
-constexpr const char* kInputMask = "InputMask";
 // SNPE builder output layer names are TFLite graph node names, not the
 // tensor names from the .dlc metadata. These match the reference engine's
 // .rodata strings (0x440845, 0x44085e, 0x440879).
