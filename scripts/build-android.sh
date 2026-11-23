@@ -70,6 +70,11 @@ echo "==> 编译"
 OUT="$BUILD_DIR/katago"
 if [ -f "$OUT" ]; then
   echo "==> 完成：$OUT ($(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节)"
+  # strip 符号表，从 ~90MB 降到 ~8MB（对齐参考引擎 7.9MB）
+  if [ -x "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" ]; then
+    "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" "$OUT"
+    echo "==> 已 strip：$(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节"
+  fi
   # 打包成 APK 里要的名字：libkatago.so
   cp "$OUT" "$BUILD_DIR/libkatago.so"
   echo "==> 已复制为 $BUILD_DIR/libkatago.so"
