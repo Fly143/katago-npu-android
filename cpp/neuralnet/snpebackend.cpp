@@ -215,25 +215,22 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // If Build still fails, UtilGetLastError below captures the error string.
 
 
-  // DSP-only with correct QNN libraries from BadukAI APK.
-  // Multi-runtime caused QNN_DEVICE_ERROR_INVALID_CONFIG. Try DSP alone.
-  void* runtimeList = api->RuntimeListCreate();
-  if (runtimeList != nullptr) {
-    if (api->UtilIsRuntimeAvailable != nullptr) {
-      bool dspAvail = api->UtilIsRuntimeAvailable(kRtDsp);
-      bool gpuAvail = api->UtilIsRuntimeAvailable(kRtGpu);
-      fprintf(stderr, "SNPE: UtilIsRuntimeAvailable DSP=%d GPU=%d (DSP-only)\n", dspAvail ? 1 : 0, gpuAvail ? 1 : 0);
-    } else {
-      fprintf(stderr, "SNPE: UtilIsRuntimeAvailable not loaded\n");
-    }
-    // DSP only — matches reference engine's SetCacheCompatibilityMode usage.
-    api->RuntimeListAdd(runtimeList, kRtDsp);
-    fprintf(stderr, "SNPE: runtime list = [DSP]\n");
-    bool rtOk = api->SNPEBuilderSetRuntimeProcessorOrder(builder, runtimeList);
-    fprintf(stderr, "SNPE: SetRuntimeProcessorOrder -> %s\n", rtOk ? "FAIL" : "OK");
-    // RuntimeList kept alive until after Build (reference engine deletes in
-    // destructor, not after SetRuntimeProcessorOrder)
+  // Reference engine (libkatago.so 0x11a484): ldr x1, [x19, #0x430] where
+  // [x19+0x430] was zeroed in the constructor (0x103000: str xzr, [x0, #0x430]).
+  // It passes NULL to SetRuntimeProcessorOrder — never calls RuntimeListCreate
+  // or RuntimeListAdd. SNPE then selects its default runtime (DSP on this
+  // device). Explicitly building a DSP-only RuntimeList triggers a different
+  // SNPE internal config-validation path that returns INVALID_CONFIG.
+  if (api->UtilIsRuntimeAvailable != nullptr) {
+    bool dspAvail = api->UtilIsRuntimeAvailable(kRtDsp);
+    bool gpuAvail = api->UtilIsRuntimeAvailable(kRtGpu);
+    fprintf(stderr, "SNPE: UtilIsRuntimeAvailable DSP=%d GPU=%d (passing NULL, SNPE default)\n",
+            dspAvail ? 1 : 0, gpuAvail ? 1 : 0);
+  } else {
+    fprintf(stderr, "SNPE: UtilIsRuntimeAvailable not loaded\n");
   }
+  bool rtOk = api->SNPEBuilderSetRuntimeProcessorOrder(builder, nullptr);
+  fprintf(stderr, "SNPE: SetRuntimeProcessorOrder(NULL) -> %s\n", rtOk ? "FAIL" : "OK");
 
   bool usbOk = api->SNPEBuilderSetUseUserSuppliedBuffers(builder, true);
   fprintf(stderr, "SNPE: SetUseUserSuppliedBuffers -> %s\n", usbOk ? "FAIL" : "OK");
@@ -333,9 +330,6 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // Clean up now that Build has completed.
   if (outputNames != nullptr) {
     api->StringListDelete(outputNames);
-  }
-  if (runtimeList != nullptr) {
-    api->RuntimeListDelete(runtimeList);
   }
   if (snpe == nullptr) {
     api->DlContainerDelete(container);
