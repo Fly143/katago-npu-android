@@ -63,10 +63,9 @@ struct LoadedModel {
 struct ComputeContext {
   std::string acceleratorName;
 
-  // The resident SNPE handle and its container, stored as a pair and released
-  // together by freeComputeContext. handle[0] = Snpe_Handle_t*,
-  // handle[1] = the Snpe_DlContainer_t* it was built from.
-  void** handle = nullptr;
+  // The resident SNPE bundle (snpe handle + container + buffer), stored as a
+  // SnpeBundle* cast to void* and released together by freeComputeContext.
+  void* handle = nullptr;
 
   // Board size is not in ModelDesc: the engine passes it in per context, so the
   // context owns it and handles read it back from there.

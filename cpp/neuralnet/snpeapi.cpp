@@ -92,6 +92,14 @@ void doLoad(std::string* err) {
   g_attempted = true;
   g_api = &g_apiStorage;
 
+  // Reference engine (0x3f0b98) calls setenv("ADSP_LIBRARY_PATH",
+  // ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp", 1) at the
+  // very start of main, before any SNPE call. The SNPE library reads this
+  // when it initializes the DSP backend during Build. Setting it in the
+  // shell is not sufficient — must be set in-process before dlopen.
+  setenv("ADSP_LIBRARY_PATH",
+         ";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp", 1);
+
   g_handle = openSnpeLib(&g_libPath, err);
   if (g_handle == nullptr) {
     if (err != nullptr) {
@@ -104,6 +112,8 @@ void doLoad(std::string* err) {
   // 容器
   LOAD_SYM(DlContainerOpen, "Snpe_DlContainer_Open");
   LOAD_SYM(DlContainerDelete, "Snpe_DlContainer_Delete");
+  LOAD_SYM(DlContainerOpenBuffer, "Snpe_DlContainer_OpenBuffer");
+  LOAD_SYM(DlContainerSave, "Snpe_DlContainer_Save");
   // 运行期顺序列表
   LOAD_SYM(RuntimeListCreate, "Snpe_RuntimeList_Create");
   LOAD_SYM(RuntimeListAdd, "Snpe_RuntimeList_Add");
@@ -119,11 +129,14 @@ void doLoad(std::string* err) {
   LOAD_SYM(SNPEBuilderDelete, "Snpe_SNPEBuilder_Delete");
   LOAD_SYM(SNPEBuilderSetRuntimeProcessorOrder, "Snpe_SNPEBuilder_SetRuntimeProcessorOrder");
   LOAD_SYM(SNPEBuilderSetPerformanceProfile, "Snpe_SNPEBuilder_SetPerformanceProfile");
+  LOAD_SYM(SNPEBuilderSetProfilingLevel, "Snpe_SNPEBuilder_SetProfilingLevel");
   LOAD_SYM(SNPEBuilderSetExecutionPriorityHint, "Snpe_SNPEBuilder_SetExecutionPriorityHint");
   LOAD_SYM(SNPEBuilderSetUseUserSuppliedBuffers, "Snpe_SNPEBuilder_SetUseUserSuppliedBuffers");
   LOAD_SYM(SNPEBuilderSetOutputLayers, "Snpe_SNPEBuilder_SetOutputLayers");
   LOAD_SYM(SNPEBuilderSetInitCacheMode, "Snpe_SNPEBuilder_SetInitCacheMode");
+  LOAD_SYM(SNPEBuilderSetAcceleratedInit, "Snpe_SNPEBuilder_SetAcceleratedInit");
   LOAD_SYM(SNPEBuilderSetCacheCompatibilityMode, "Snpe_SNPEBuilder_SetCacheCompatibilityMode");
+  LOAD_SYM(SNPEBuilderSetDebugMode, "Snpe_SNPEBuilder_SetDebugMode");
   LOAD_SYM(SNPEBuilderValidateCache, "Snpe_SNPEBuilder_ValidateCache");
   LOAD_SYM(SNPEBuilderBuild, "Snpe_SNPEBuilder_Build");
   LOAD_SYM(SNPEBuilderSave, "Snpe_SNPEBuilder_Save");
@@ -160,7 +173,12 @@ void doLoad(std::string* err) {
   // util
   LOAD_SYM(UtilGetLibraryVersion, "Snpe_Util_GetLibraryVersion");
   LOAD_SYM(UtilGetLastError, "Snpe_Util_GetLastError");
+  LOAD_SYM(ErrorCodeGetLastErrorCode, "Snpe_ErrorCode_getLastErrorCode");
+  LOAD_SYM(ErrorCodeGetLastErrorString, "Snpe_ErrorCode_GetLastErrorString");
+  LOAD_SYM(ErrorCodeGetLastInfoString, "Snpe_ErrorCode_getLastInfoString");
   LOAD_SYM(UtilIsRuntimeAvailable, "Snpe_Util_IsRuntimeAvailable");
+  LOAD_SYM(UtilInitializeLogging, "Snpe_Util_InitializeLogging");
+  LOAD_SYM(UtilSetLogLevel, "Snpe_Util_SetLogLevel");
 
   g_ok = g_api->ok();
   g_loaded = true;

@@ -29,11 +29,11 @@ static void fail(int modelVersion) {
 
 static_assert(NNModelVersion::oldestModelVersionImplemented == 3, "");
 static_assert(NNModelVersion::oldestInputsVersionImplemented == 3, "");
-static_assert(NNModelVersion::latestModelVersionImplemented == 17, "");
+static_assert(NNModelVersion::latestModelVersionImplemented == 40017, "");
 static_assert(NNModelVersion::latestInputsVersionImplemented == 7, "");
 
 int NNModelVersion::getInputsVersion(int modelVersion) {
-  if(modelVersion >= 8 && modelVersion <= 17)
+  if(modelVersion >= 8 && modelVersion <= 40017)
     return 7;
   else if(modelVersion == 7)
     return 6;
@@ -49,7 +49,7 @@ int NNModelVersion::getInputsVersion(int modelVersion) {
 }
 
 int NNModelVersion::getNumSpatialFeatures(int modelVersion) {
-  if(modelVersion >= 8 && modelVersion <= 17)
+  if(modelVersion >= 8 && modelVersion <= 40017)
     return NNInputs::NUM_FEATURES_SPATIAL_V7;
   else if(modelVersion == 7)
     return NNInputs::NUM_FEATURES_SPATIAL_V6;
@@ -65,7 +65,7 @@ int NNModelVersion::getNumSpatialFeatures(int modelVersion) {
 }
 
 int NNModelVersion::getNumGlobalFeatures(int modelVersion) {
-  if(modelVersion >= 8 && modelVersion <= 17)
+  if(modelVersion >= 8 && modelVersion <= 40017)
     return NNInputs::NUM_FEATURES_GLOBAL_V7;
   else if(modelVersion == 7)
     return NNInputs::NUM_FEATURES_GLOBAL_V6;

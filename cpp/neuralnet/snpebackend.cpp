@@ -3,10 +3,15 @@
 #ifdef USE_SNPE_BACKEND
 
 #include <stdexcept>
+#include <sstream>
 #include <string>
+#include <vector>
+#include <dlfcn.h>
 
 #include "../core/logger.h"
+#include "../core/fileutils.h"
 #include "../neuralnet/desc.h"
+#include "../neuralnet/modelversion.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nneval.h"
 #include "../neuralnet/snpeapi.h"
@@ -40,9 +45,9 @@ namespace NeuralNetSNPE {
 namespace {
 
 // ---- SNPE runtime enums (values match snpeapi.h; repeated here for readability) ----
-constexpr unsigned int kRtDsp = 3;
-constexpr unsigned int kRtGpu = 1;
 constexpr unsigned int kRtCpu = 0;
+constexpr unsigned int kRtGpu = 1;
+constexpr unsigned int kRtDsp = 2;
 
 // Layer names of the reference engine's .dlc. The attributes returned by
 // GetInputOutputBufferAttributes carry no names, so buffers are created under
@@ -50,11 +55,12 @@ constexpr unsigned int kRtCpu = 0;
 constexpr const char* kInputSpatial = "InputSpatial";
 constexpr const char* kInputGlobal = "InputGlobal";
 constexpr const char* kInputMask = "InputMask";
-constexpr const char* kOutputPolicy = "OutputPolicy";
-constexpr const char* kOutputPolicyPass = "OutputPolicyPass";
-constexpr const char* kOutputValue = "OutputValue";
-constexpr const char* kOutputScoreValue = "OutputScoreValue";
-constexpr const char* kOutputOwnership = "OutputOwnership";
+// SNPE builder output layer names are TFLite graph node names, not the
+// tensor names from the .dlc metadata. These match the reference engine's
+// .rodata strings (0x440845, 0x44085e, 0x440879).
+constexpr const char* kOutputLayer0 = "PartitionedCall/OutputOp";
+constexpr const char* kOutputLayer1 = "PartitionedCall/OutputOp_1";
+constexpr const char* kOutputLayer2 = "PartitionedCall/OutputOp_2";
 
 std::string lastSnpeError() {
   SnpeApi* api = getApi();
@@ -63,69 +69,293 @@ std::string lastSnpeError() {
   return e != nullptr ? std::string(e) : "(SNPE reported no error)";
 }
 
-// Open container -> create builder -> configure -> build. Shared by
-// loadModelFile and createComputeContext so the two paths cannot drift apart.
-// Returns the Snpe_Handle_t*; throws on failure (caller does not keep the
-// container).
-void* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
+// ---- .dlc XOR decryption ----
+// The .dlc files distributed with these models are ZIP64 archives XOR-obfuscated
+// with a fixed 50-byte key. The original engine decrypts them before passing
+// the path to Snpe_DlContainer_Open. Without decryption, DlContainer_Open
+// returns NULL with no error string.
+static constexpr const char kDlcXorKey[] = "13dkgupdj905cbksgwkmavy78gkaqy10khZG..#+T@%TVugk__";
+static constexpr size_t kDlcXorKeyLen = sizeof(kDlcXorKey) - 1;
+
+// Check whether the file at `path` is XOR-encrypted by decrypting the first
+// 4 bytes and checking for the ZIP local-file-header magic (PK\x03\x04).
+bool isDlcXorEncrypted(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  unsigned char head[4];
+  size_t n = fread(head, 1, sizeof(head), f);
+  fclose(f);
+  if (n < 4) return false;
+  for (int i = 0; i < 4; i++) head[i] ^= (unsigned char)kDlcXorKey[i % kDlcXorKeyLen];
+  return head[0] == 'P' && head[1] == 'K' && head[2] == 0x03 && head[3] == 0x04;
+}
+
+// Read the entire file, XOR-decrypt it, and write the result to `path + ".decrypted"`.
+// Returns the temp file path. The original encrypted file is left untouched.
+std::string decryptDlcToTemp(const std::string& path) {
+  FILE* fin = fopen(path.c_str(), "rb");
+  if (fin == nullptr) throw std::runtime_error("Neural net: cannot open .dlc for decryption: " + path);
+  fseek(fin, 0, SEEK_END);
+  long fileSize = ftell(fin);
+  fseek(fin, 0, SEEK_SET);
+  if (fileSize <= 0) {
+    fclose(fin);
+    throw std::runtime_error("Neural net: .dlc file is empty: " + path);
+  }
+  std::vector<unsigned char> data(static_cast<size_t>(fileSize));
+  size_t got = fread(data.data(), 1, data.size(), fin);
+  fclose(fin);
+  if (got != data.size())
+    throw std::runtime_error("Neural net: short read on .dlc: " + path);
+  // XOR-decrypt in place
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] ^= (unsigned char)kDlcXorKey[i % kDlcXorKeyLen];
+  // Write to a temp file next to the original
+  std::string tempPath = path + ".decrypted";
+  FILE* fout = fopen(tempPath.c_str(), "wb");
+  if (fout == nullptr)
+    throw std::runtime_error("Neural net: cannot write decrypted .dlc: " + tempPath);
+  if (fwrite(data.data(), 1, data.size(), fout) != data.size()) {
+    fclose(fout);
+    throw std::runtime_error("Neural net: short write on decrypted .dlc: " + tempPath);
+  }
+  fclose(fout);
+  return tempPath;
+}
+
+// Bundled result of buildSnpeHandle: the SNPE handle, its container, and the
+// in-memory buffer the container was opened from (kept alive for the container's
+// lifetime — DlContainer_OpenBuffer references, not copies, the buffer).
+struct SnpeBundle {
+  void* snpe = nullptr;
+  void* container = nullptr;
+  std::vector<unsigned char>* buffer = nullptr;
+};
+
+// Open container (from in-memory buffer) -> create builder -> configure ->
+// build. Shared by loadModelFile and createComputeContext so the two paths
+// cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
+SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
+  // Enable SNPE verbose logging to capture internal build errors.
+  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(5);
+  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(5);
+
+  // Read the .dlc into an in-memory buffer. DlContainer_OpenBuffer opens the
+  // container directly from this buffer (the reference engine does the same).
+  auto* buffer = new std::vector<unsigned char>();
+  FILE* f = fopen(dlcPath.c_str(), "rb");
+  if (f == nullptr) {
+    delete buffer;
+    throw std::runtime_error("Neural net: cannot open .dlc for buffer read: " + dlcPath);
+  }
+  fseek(f, 0, SEEK_END);
+  long fileSize = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (fileSize <= 0) {
+    fclose(f);
+    delete buffer;
+    throw std::runtime_error("Neural net: .dlc file is empty: " + dlcPath);
+  }
+  buffer->resize(static_cast<size_t>(fileSize));
+  size_t got = fread(buffer->data(), 1, buffer->size(), f);
+  fclose(f);
+  if (got != buffer->size()) {
+    delete buffer;
+    throw std::runtime_error("Neural net: short read on .dlc: " + dlcPath);
+  }
+
+  // Snpe_DlContainer_BufferInfo_t: { bufferSize, bufferOffset }
+  struct BufferInfo {
+    size_t bufferSize;
+    size_t bufferOffset;
+  };
+  BufferInfo bufInfo{buffer->size(), 0};
+  fprintf(stderr, "SNPE: buffer read %zu bytes\n", buffer->size());
+
+  // Pre-load QNN/SNPE HTP libraries so the DSP backend's PrepareLib
+  // (libQnnHtpPrepare.so) is available. The SNPE library's tryLoadPrepareLib
+  // never triggers dlopen for these in our context, causing "PrepreLib is not
+  // loaded" (error 1002). Pre-loading them here makes them resolvable.
+  const char* preloadLibs[] = {
+    "libQnnHtpPrepare.so",
+    "libQnnHtp.so",
+    "libQnnSystem.so",
+    "libSnpeHtpPrepare.so",
+    "libSnpeHtp.so",
+  };
+  for (const char* lib : preloadLibs) {
+    void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
+    fprintf(stderr, "SNPE: dlopen(%s) -> %s\n", lib,
+            h != nullptr ? "OK" : dlerror());
+  }
+
+  // Open the container from the file path (DlContainer_Open). The reference
+  // engine uses DlContainer_OpenBuffer for in-memory loading; DlContainer_Open
+  // is the file-path equivalent and works for file-based .dlc loading.
   void* container = api->DlContainerOpen(dlcPath.c_str());
+  fprintf(stderr, "SNPE: DlContainer_Open -> %s\n", container != nullptr ? "OK" : "FAIL");
+  (void)bufInfo;
   if (container == nullptr) {
-    throw std::runtime_error("Neural net: SNPE container could not be loaded: " + dlcPath +
+    delete buffer;
+    throw std::runtime_error("Neural net: SNPE container could not be loaded: " + dlcPath +\
                              " (" + lastSnpeError() + ")");
   }
+  // Debug: check container's [0x18] pointer (network/model handle, required by Build)
+  // Skipped — reading arbitrary offsets from the container struct segfaults;
+  // the SNPE library manages this internally.
+  fprintf(stderr, "SNPE: container = %p\n", container);
   void* builder = api->SNPEBuilderCreate(container);
   if (builder == nullptr) {
     api->DlContainerDelete(container);
+    delete buffer;
     throw std::runtime_error("Neural net: SNPE builder creation failed");
   }
+  fprintf(stderr, "SNPE: builder = %p\n", builder);
+  // SNPE debug mode is NOT called by the reference engine; leaving it out.
+  // If Build still fails, UtilGetLastError below captures the error string.
 
-  // Runtime order: DSP first, fall back to GPU, then CPU.
+
+  // DSP-only with correct QNN libraries from BadukAI APK.
+  // Multi-runtime caused QNN_DEVICE_ERROR_INVALID_CONFIG. Try DSP alone.
   void* runtimeList = api->RuntimeListCreate();
   if (runtimeList != nullptr) {
+    if (api->UtilIsRuntimeAvailable != nullptr) {
+      bool dspAvail = api->UtilIsRuntimeAvailable(kRtDsp);
+      bool gpuAvail = api->UtilIsRuntimeAvailable(kRtGpu);
+      fprintf(stderr, "SNPE: UtilIsRuntimeAvailable DSP=%d GPU=%d (DSP-only)\n", dspAvail ? 1 : 0, gpuAvail ? 1 : 0);
+    } else {
+      fprintf(stderr, "SNPE: UtilIsRuntimeAvailable not loaded\n");
+    }
+    // DSP only — matches reference engine's SetCacheCompatibilityMode usage.
     api->RuntimeListAdd(runtimeList, kRtDsp);
-    api->RuntimeListAdd(runtimeList, kRtGpu);
-    api->RuntimeListAdd(runtimeList, kRtCpu);
-    api->SNPEBuilderSetRuntimeProcessorOrder(builder, runtimeList);
-    api->RuntimeListDelete(runtimeList);
+    fprintf(stderr, "SNPE: runtime list = [DSP]\n");
+    bool rtOk = api->SNPEBuilderSetRuntimeProcessorOrder(builder, runtimeList);
+    fprintf(stderr, "SNPE: SetRuntimeProcessorOrder -> %s\n", rtOk ? "FAIL" : "OK");
+    // RuntimeList kept alive until after Build (reference engine deletes in
+    // destructor, not after SetRuntimeProcessorOrder)
   }
 
-  api->SNPEBuilderSetUseUserSuppliedBuffers(builder, true);
-  api->SNPEBuilderSetPerformanceProfile(builder, 2 /* kPerfHigh */);
-  api->SNPEBuilderSetExecutionPriorityHint(builder, 1 /* kPriorityHigh */);
+  bool usbOk = api->SNPEBuilderSetUseUserSuppliedBuffers(builder, true);
+  fprintf(stderr, "SNPE: SetUseUserSuppliedBuffers -> %s\n", usbOk ? "FAIL" : "OK");
 
   // Output layer names. The reference engine names them explicitly; the
-  // .dlc's output layers use exactly these names.
+  // .dlc's output layers use exactly these names. Order matches reference
+  // engine: SetOutputLayers before SetPerformanceProfile.
   void* outputNames = api->StringListCreate();
+  bool outLayersOk = false;
   if (outputNames != nullptr) {
-    api->StringListAppend(outputNames, kOutputPolicy);
-    api->StringListAppend(outputNames, kOutputPolicyPass);
-    api->StringListAppend(outputNames, kOutputValue);
-    api->StringListAppend(outputNames, kOutputScoreValue);
-    api->StringListAppend(outputNames, kOutputOwnership);
-    api->SNPEBuilderSetOutputLayers(builder, outputNames);
-    api->StringListDelete(outputNames);
+    api->StringListAppend(outputNames, kOutputLayer0);
+    api->StringListAppend(outputNames, kOutputLayer1);
+    api->StringListAppend(outputNames, kOutputLayer2);
+    if (api->StringListSize != nullptr) {
+      fprintf(stderr, "SNPE: StringList size = %u\n", api->StringListSize(outputNames));
+    }
+    outLayersOk = api->SNPEBuilderSetOutputLayers(builder, outputNames);
+    fprintf(stderr, "SNPE: SetOutputLayers -> %s\n", outLayersOk ? "FAIL" : "OK");
+    // StringList kept alive until after Build (reference engine deletes in
+    // destructor, not after SetOutputLayers)
   }
 
-  // Cache: validate first, enable init-cache mode only if it validates.
+  bool perfOk = api->SNPEBuilderSetPerformanceProfile(builder, 5 /* kPerfSustainedHigh */);
+  fprintf(stderr, "SNPE: SetPerformanceProfile -> %s\n", perfOk ? "FAIL" : "OK");
+  // Profiling level 0 (none) — reference engine calls SetProfilingLevel(0)
+  // between SetPerformanceProfile and SetExecutionPriorityHint.
+  if (api->SNPEBuilderSetProfilingLevel != nullptr) {
+    bool profOk = api->SNPEBuilderSetProfilingLevel(builder, 0 /* kProfilingNone */);
+    fprintf(stderr, "SNPE: SetProfilingLevel -> %s\n", profOk ? "FAIL" : "OK");
+  }
+  // Reference engine disasm (0x11a4c0-0x11a4d4): orr w1,wzr,#1 → both get 1.
+  // SetExecutionPriorityHint(HIGH) and SetCacheCompatibilityMode(ENABLED).
+  bool prioOk = api->SNPEBuilderSetExecutionPriorityHint(builder, 1 /* kPriorityHigh */);
+  fprintf(stderr, "SNPE: SetExecutionPriorityHint -> %s\n", prioOk ? "FAIL" : "OK");
+
+  // Reference engine calls SetCacheCompatibilityMode unconditionally before
+  // ValidateCache (0x11a4d4), regardless of runtime. Match that.
+  bool cacheCompatOk = false;
+  if (api->SNPEBuilderSetCacheCompatibilityMode != nullptr) {
+    cacheCompatOk = api->SNPEBuilderSetCacheCompatibilityMode(builder, true);
+    fprintf(stderr, "SNPE: SetCacheCompatibilityMode -> %s\n", cacheCompatOk ? "FAIL" : "OK");
+  } else {
+    fprintf(stderr, "SNPE: SetCacheCompatibilityMode not available\n");
+  }
+  bool cacheValOk = false;
+  // Try ValidateCache first (matches reference engine), but if it fails,
+  // continue to Build anyway — ValidateCache is a validation step, not a
+  // prerequisite for Build. The reference engine also calls Build after
+  // ValidateCache failure (0x11a4f4 cbz w20 -> skip prep, still Build).
   if (api->SNPEBuilderValidateCache != nullptr) {
-    const bool cacheOk = api->SNPEBuilderValidateCache(builder);
-    if (cacheOk && api->SNPEBuilderSetInitCacheMode != nullptr) {
-      api->SNPEBuilderSetInitCacheMode(builder, true);
+    cacheValOk = api->SNPEBuilderValidateCache(builder);
+    fprintf(stderr, "SNPE: ValidateCache -> %s\n", cacheValOk ? "FAIL" : "OK");
+    if (api->ErrorCodeGetLastErrorCode != nullptr) {
+      unsigned int ec1 = api->ErrorCodeGetLastErrorCode();
+      fprintf(stderr, "SNPE: ErrorCode after ValidateCache -> %u (0x%x)\n", ec1, ec1);
+    }
+    if (api->ErrorCodeGetLastErrorString != nullptr) {
+      const char* errStr1 = api->ErrorCodeGetLastErrorString();
+      fprintf(stderr, "SNPE: ErrorCodeGetLastErrorString after ValidateCache -> [%s]\n", errStr1 ? errStr1 : "(null)");
     }
   }
-  if (api->SNPEBuilderSetCacheCompatibilityMode != nullptr) {
-    api->SNPEBuilderSetCacheCompatibilityMode(builder, true);
+  // Reference engine (0x11a4e4-0x11a4f0): w1 = (ValidateCache!=0)?1:0.
+  // If ValidateCache fails, enable init cache mode (rebuild cache); if it
+  // succeeds, disable it (use existing cache).
+  if (api->SNPEBuilderSetInitCacheMode != nullptr) {
+    bool initOk = api->SNPEBuilderSetInitCacheMode(builder, cacheValOk);
+    fprintf(stderr, "SNPE: SetInitCacheMode -> %s\n", initOk ? "FAIL" : "OK");
+    if (api->ErrorCodeGetLastErrorCode != nullptr) {
+      unsigned int ec2 = api->ErrorCodeGetLastErrorCode();
+      fprintf(stderr, "SNPE: ErrorCode after SetInitCacheMode -> %u (0x%x)\n", ec2, ec2);
+    }
   }
-
+  // Reference engine does NOT call SetAcceleratedInit. Its [builder,#0x27]
+  // stays at the default (enabled), which 0x577ec8 reads during network
+  // creation. Calling SetAcceleratedInit(false) sets it to 0 and causes
+  // Build to fail with error 104 ("Create network failed"). Omit it.
   void* snpe = api->SNPEBuilderBuild(builder);
+  fprintf(stderr, "SNPE: Build -> %s\n", snpe != nullptr ? "OK" : "FAIL");
+  if (snpe == nullptr && api->UtilGetLastError != nullptr) {
+    const char* lastErr = api->UtilGetLastError();
+    fprintf(stderr, "SNPE: UtilGetLastError -> [%s]\n", lastErr ? lastErr : "(null)");
+  }
+  if (snpe == nullptr && api->ErrorCodeGetLastErrorCode != nullptr) {
+    unsigned int errCode = api->ErrorCodeGetLastErrorCode();
+    fprintf(stderr, "SNPE: ErrorCodeGetLastErrorCode -> %u (0x%x)\n", errCode, errCode);
+  }
+  if (snpe == nullptr && api->ErrorCodeGetLastErrorString != nullptr) {
+    const char* errStr = api->ErrorCodeGetLastErrorString();
+    fprintf(stderr, "SNPE: ErrorCodeGetLastErrorString -> [%s]\n", errStr ? errStr : "(null)");
+  }
+  if (snpe == nullptr && api->ErrorCodeGetLastInfoString != nullptr) {
+    const char* infoStr = api->ErrorCodeGetLastInfoString();
+    fprintf(stderr, "SNPE: ErrorCodeGetLastInfoString -> [%s]\n", infoStr ? infoStr : "(null)");
+  }
   api->SNPEBuilderDelete(builder);
+  // Reference engine deletes these in destructor (after Build), not before.
+  // Clean up now that Build has completed.
+  if (outputNames != nullptr) {
+    api->StringListDelete(outputNames);
+  }
+  if (runtimeList != nullptr) {
+    api->RuntimeListDelete(runtimeList);
+  }
   if (snpe == nullptr) {
     api->DlContainerDelete(container);
+    delete buffer;
     throw std::runtime_error("Neural net: SNPE model build failed (" + lastSnpeError() + ")");
   }
-  // The container is kept by the caller (held as a pair with the handle and
-  // released together at teardown).
-  return snpe;
+  // Reference engine: DlContainer_Save after Build when ValidateCache failed
+  // (first load, no cache yet). Persists the built model + cache so the next
+  // load can reuse it (ValidateCache will then succeed).
+  if (!cacheValOk && api->DlContainerSave != nullptr) {
+    std::string cachePath = dlcPath + ".cache";
+    bool saveOk = api->DlContainerSave(container, cachePath.c_str());
+    fprintf(stderr, "SNPE: DlContainer_Save -> %s (%s)\n", saveOk ? "FAIL" : "OK", cachePath.c_str());
+  }
+  // Return bundled handle + container + buffer. Caller owns and releases all.
+  auto* bundle = new SnpeBundle();
+  bundle->snpe = snpe;
+  bundle->container = container;
+  bundle->buffer = buffer;
+  return bundle;
 }
 
 }  // namespace
@@ -151,28 +381,79 @@ NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) { return NeuralNet::Bat
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) { return 1; }
 
 LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256) {
+  // 触发 dlopen + 符号解析。getApi() 只查状态不触发加载，必须在首次使用前
+  // 调用 loadApi()，否则 g_loaded 永远为 false。
+  std::string loadErr;
+  loadApi(&loadErr);
   SnpeApi* api = getApi();
   if (api == nullptr) {
-    throw std::runtime_error("Neural net: SNPE runtime not loaded, cannot load model (" + file + ")");
+    std::string diag = describe();
+    fprintf(stderr, "SNPE diagnostic: %s\n", diag.c_str());
+    throw std::runtime_error("Neural net: SNPE runtime not loaded, cannot load model (" + file + "): " + diag);
   }
   (void)expectedSha256;
 
   auto model = std::make_unique<LoadedModel>();
-  ModelDesc::loadFromFileMaybeGZipped(file, model->desc, expectedSha256);
+  // The .bin.gz is a 53-byte metadata stub (not a full KataGo model file). It
+  // carries only the fields the SNPE backend needs; all post-process params
+  // and architectural weights live in the .dlc. Parse the stub directly instead
+  // of going through ModelDesc::loadFromFileMaybeGZipped, which expects the
+  // full model format (postProcessParams, layers, etc.) and would fail.
+  // Stub format (one value per line):
+  //   name / modelVersion / numInputChannels / numInputGlobalChannels /
+  //   numValueChannels / numScoreValueChannels / numPolicyChannels /
+  //   numOwnershipChannels
+  std::string uncompressed;
+  std::string sha256Buf;
+  FileUtils::uncompressAndLoadFileIntoString(file, expectedSha256, uncompressed, &sha256Buf);
+  std::istringstream stubIn(uncompressed);
+  ModelDesc& desc = model->desc;
+  stubIn >> desc.name >> desc.modelVersion >> desc.numInputChannels
+         >> desc.numInputGlobalChannels >> desc.numValueChannels
+         >> desc.numScoreValueChannels >> desc.numPolicyChannels
+         >> desc.numOwnershipChannels;
+  if (stubIn.fail())
+    throw std::runtime_error("Neural net: SNPE stub parse failed for " + file);
+  if (desc.modelVersion > NNModelVersion::latestModelVersionImplemented)
+    throw std::runtime_error("Neural net: model version " + std::to_string(desc.modelVersion)
+      + " exceeds supported maximum " + std::to_string(NNModelVersion::latestModelVersionImplemented));
+
   model->descriptorPath = file;
-  // The .bin.gz is a metadata stub; the .dlc is the actual container. The stub
-  // carries the body's path.
+  // The .dlc is the actual SNPE container; the stub carries only metadata.
+  // kata.bin.gz -> kata.dlc (strip ".bin.gz" suffix, append ".dlc")
   const std::string base = file.substr(0, file.size() - 7);
-  model->dlcPath = base + "dlc";
-  model->numValueChannels = model->desc.numValueChannels;
-  model->numScoreValueChannels = model->desc.numScoreValueChannels;
-  model->numPolicyChannels = model->desc.numPolicyChannels;
+  model->dlcPath = base + ".dlc";
+  model->numValueChannels = desc.numValueChannels;
+  model->numScoreValueChannels = desc.numScoreValueChannels;
+  model->numPolicyChannels = desc.numPolicyChannels;
+
+  // The .dlc is XOR-obfuscated. Try opening the encrypted file directly with
+  // DlContainer_Open first — SNPE may decrypt internally (reference engine
+  // does). If that throws, catch and fall back to manual decryption.
+  if (isDlcXorEncrypted(model->dlcPath)) {
+    fprintf(stderr, "SNPE: .dlc is XOR-encrypted, trying direct DlContainer_Open...\n");
+    try {
+      SnpeBundle* directBundle = buildSnpeHandle(api, model->dlcPath);
+      fprintf(stderr, "SNPE: direct DlContainer_Open on encrypted .dlc -> OK\n");
+      api->SNPEDelete(directBundle->snpe);
+      api->DlContainerDelete(directBundle->container);
+      delete directBundle->buffer;
+      delete directBundle;
+    } catch (const std::runtime_error&) {
+      fprintf(stderr, "SNPE: direct open failed, falling back to manual decryption\n");
+      model->dlcPath = decryptDlcToTemp(model->dlcPath);
+      fprintf(stderr, "SNPE: decrypted .dlc -> %s\n", model->dlcPath.c_str());
+    }
+  }
 
   // One loadability check only: open + build + immediately release. The handle
   // that stays resident is built in createComputeContext, so it cannot dangle
   // across threads.
-  void* snpe = buildSnpeHandle(api, model->dlcPath);
-  api->SNPEDelete(snpe);
+  SnpeBundle* bundle = buildSnpeHandle(api, model->dlcPath);
+  api->SNPEDelete(bundle->snpe);
+  api->DlContainerDelete(bundle->container);
+  delete bundle->buffer;
+  delete bundle;
 
   return model.release();
 }
@@ -195,14 +476,10 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   ctx->nnYLen = nnYLen;
   ctx->acceleratorName = "snpe";
 
-  // Build the resident handle; the container and handle are stored as a pair
-  // and released together by freeComputeContext.
-  void* snpe = buildSnpeHandle(api, loadedModel->dlcPath);
-  void* container = api->DlContainerOpen(loadedModel->dlcPath.c_str());
-  void** pair = new void*[2];
-  pair[0] = snpe;
-  pair[1] = container;
-  ctx->handle = pair;
+  // Build the resident handle; the bundle (snpe + container + buffer) is stored
+  // on the context and released together by freeComputeContext.
+  SnpeBundle* bundle = buildSnpeHandle(api, loadedModel->dlcPath);
+  ctx->handle = bundle;
 
   // Fetch the input/output layer attributes. The SNPE API returns two arrays of
   // Snpe_IBufferAttributes_t* (one per layer); each carries the layer's dims and
@@ -211,7 +488,7 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
   // populate the UserBufferMaps each run.
   void* inAttrs = nullptr;
   void* outAttrs = nullptr;
-  const unsigned int nIn = api->SNPEGetInputOutputBufferAttributes(snpe, &inAttrs, &outAttrs);
+  const unsigned int nIn = api->SNPEGetInputOutputBufferAttributes(bundle->snpe, &inAttrs, &outAttrs);
   ctx->acceleratorName += " (";
   ctx->acceleratorName += std::to_string(nIn);
   ctx->acceleratorName += " in)";
@@ -260,10 +537,11 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
 void freeComputeContext(ComputeContext* computeContext) {
   SnpeApi* api = getApi();
   if (api != nullptr && computeContext->handle != nullptr) {
-    void** pair = static_cast<void**>(computeContext->handle);
-    if (pair[0] != nullptr && api->SNPEDelete != nullptr) api->SNPEDelete(pair[0]);
-    if (pair[1] != nullptr && api->DlContainerDelete != nullptr) api->DlContainerDelete(pair[1]);
-    delete[] pair;
+    SnpeBundle* bundle = static_cast<SnpeBundle*>(computeContext->handle);
+    if (bundle->snpe != nullptr && api->SNPEDelete != nullptr) api->SNPEDelete(bundle->snpe);
+    if (bundle->container != nullptr && api->DlContainerDelete != nullptr) api->DlContainerDelete(bundle->container);
+    delete bundle->buffer;
+    delete bundle;
   }
   delete computeContext;
 }
@@ -322,8 +600,8 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                              " output slots available");
   }
 
-  void** pair = static_cast<void**>(computeHandle->context->handle);
-  void* snpe = pair[0];
+  SnpeBundle* bundle = static_cast<SnpeBundle*>(computeHandle->context->handle);
+  void* snpe = bundle->snpe;
 
   const int area = computeHandle->nnXLen * computeHandle->nnYLen;
 

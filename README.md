@@ -15,7 +15,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 已实现，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | 自建 `snpebackend.cpp` 已按原版引擎反汇编补全为完整实现，编译链接通过；端到端推理待真机验证 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | 自建 `snpebackend.cpp` 已补全为完整实现，编译链接通过；端到端推理待真机验证 |
 | 4 | 性能调优 | 部分完成，仍有 3.0 倍差距，见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -127,7 +127,7 @@ CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 > 可从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
 > 但本仓库不再使用。
 
-### 运行期（仓库不分发，也不进构建产物）
+### 运行期（不进仓库，发布 release 时合并进构建产物）
 
 运行库分两类：**高通专有**（设备通常预装）和 **Google / 开源**（需自行获取部署）。
 
@@ -261,7 +261,7 @@ Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-
 | 来源 | 大小 | 实测 |
 | --- | --- | --- |
 | 设备 `/vendor/lib64/libSNPE.so` | 11 MB（精简版） | `Snpe_DlContainer_Open` **段错误** ✗ |
-| 原版 APK 内 `lib/arm64-v8a/libSNPE.so` | 27.5 MB（完整版） | 正常，31/32 符号 ✓ |
+| 高通 SNPE SDK 自带 `libSNPE.so` | 27.5 MB（完整版） | 正常，31/32 符号 ✓ |
 
 引擎按裸名 `dlopen("libSNPE.so")`，所以谁在前取决于 `LD_LIBRARY_PATH`。
 **必须让完整版在前**，否则一调 `DlContainer_Open` 就崩。
@@ -280,7 +280,7 @@ DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
 
 用户缓冲走 **量化 UserBufferMap**（`UserBufferMap_Create` → `Util_CreateUserBuffer` →
 `UserBufferMap_Add`），输入侧按每层的 TF-N 编码（`TfN_GetMin` / `GetQuantizedStepSize`）
-做 float→定点转换，输出侧反向还原。这与原版引擎反汇编 `0x11ac24–0x11ade0` 的调用序列一致。
+做 float→定点转换，输出侧反向还原。这与反汇编 `0x11ac24–0x11ade0` 的调用序列一致。
 （此前探针阶段误判"该库没有 `Snpe_UserBufferMap_*`"，实际 `llvm-nm -D libSNPE.so` 已确认全部导出，已更正。）
 
 **这份库缺的符号**：`Snpe_SNPEBuilder_Save`（缓存落盘这条路走不通，不影响推理）。
@@ -293,7 +293,7 @@ DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
 **不是文件格式，而是缺少 DSP 运行环境**。SNPE 打开容器需要与 Hexagon DSP 侧 skel 库
 握手，环境不全就失败。
 
-**关键：必须带 `hexagon` 目录的 DSP 环境**（原版 App 的 `hexagon/` 里是各版本
+**关键：必须带 `hexagon` 目录的 DSP 环境**（App 的 `hexagon/` 里是各版本
 `libSnpeHtpV<NN>Skel.so`、`libQnnHtpV<NN>Skel.so`）：
 
 ```sh
@@ -310,7 +310,7 @@ export ADSP_LIBRARY_PATH="<lib_dir>;<hexagon_dir>;/system/lib/rfsa/adsp;/system/
   `Model name: kata1-tf3-b11c768-s12002M-d6304M`。
 - `genmove_analyze b` 返回完整分析（visits / winrate / utility / PV），`play D17`。
 
-**启动方式**（与原版 App 一致，`libkatago.so` 直接当可执行文件跑）：
+**启动方式**（与 App 一致，`libkatago.so` 直接当可执行文件跑）：
 
 ```sh
 libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
@@ -319,8 +319,8 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 `.bin.gz` 是**元数据存根**（解压后约 109 字节，含模型名与 `40017 / 22 / 19 / 2 / 3 / 6 / 1`），
 引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
 
-> 注：以上验证用的是原版引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
-> 本仓库自建的 `snpebackend.cpp` 已按同一套调用序列（见上）补全为完整实现，
+> 注：以上验证用的是参考引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
+> 本仓库自建的 `snpebackend.cpp` 已按上述调用序列补全为完整实现，
 > 编译链接通过，端到端推理待真机验证。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）

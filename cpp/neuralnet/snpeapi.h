@@ -55,6 +55,8 @@ struct SnpeApi {
   // ---- 容器：Snpe_DlContainer_* ----
   void* (*DlContainerOpen)(const char* containerPath) = nullptr;
   void (*DlContainerDelete)(void* containerHandle) = nullptr;
+  void* (*DlContainerOpenBuffer)(const void* buffer, const void* bufferInfo) = nullptr;
+  bool (*DlContainerSave)(void* containerHandle, const char* path) = nullptr;
 
   // ---- 运行期顺序列表：Snpe_RuntimeList_* ----
   void* (*RuntimeListCreate)() = nullptr;
@@ -73,11 +75,14 @@ struct SnpeApi {
   void (*SNPEBuilderDelete)(void* builderHandle) = nullptr;
   bool (*SNPEBuilderSetRuntimeProcessorOrder)(void* builderHandle, void* runtimeList) = nullptr;
   bool (*SNPEBuilderSetPerformanceProfile)(void* builderHandle, unsigned int profile) = nullptr;
+  bool (*SNPEBuilderSetProfilingLevel)(void* builderHandle, unsigned int level) = nullptr;
   bool (*SNPEBuilderSetExecutionPriorityHint)(void* builderHandle, unsigned int hint) = nullptr;
   bool (*SNPEBuilderSetUseUserSuppliedBuffers)(void* builderHandle, bool useUserSupplied) = nullptr;
   bool (*SNPEBuilderSetOutputLayers)(void* builderHandle, void* outputLayerNames) = nullptr;
   bool (*SNPEBuilderSetInitCacheMode)(void* builderHandle, bool enable) = nullptr;
+  bool (*SNPEBuilderSetAcceleratedInit)(void* builderHandle, bool enable) = nullptr;
   bool (*SNPEBuilderSetCacheCompatibilityMode)(void* builderHandle, bool enable) = nullptr;
+  bool (*SNPEBuilderSetDebugMode)(void* builderHandle, bool enable) = nullptr;
   bool (*SNPEBuilderValidateCache)(void* builderHandle) = nullptr;
   void* (*SNPEBuilderBuild)(void* builderHandle) = nullptr;
   bool (*SNPEBuilderSave)(void* builderHandle, const char* path) = nullptr;
@@ -126,7 +131,16 @@ struct SnpeApi {
   // ---- util：Snpe_Util_* ----
   void* (*UtilGetLibraryVersion)() = nullptr;
   const char* (*UtilGetLastError)() = nullptr;
+  // Get the numeric error code set by the last SNPE operation (more reliable
+  // than UtilGetLastError, which may return an empty string for CAPI errors).
+  unsigned int (*ErrorCodeGetLastErrorCode)() = nullptr;
+  // 错误串（无参数，返回 const char*）。ErrorCode_* 走的是 CAPI 错误通道，
+  // Util_GetLastError 在 CAPI 错误下常返回空串，这个能拿到实际描述。
+  const char* (*ErrorCodeGetLastErrorString)() = nullptr;
+  const char* (*ErrorCodeGetLastInfoString)() = nullptr;
   bool (*UtilIsRuntimeAvailable)(unsigned int runtime) = nullptr;
+  bool (*UtilInitializeLogging)(int level) = nullptr;
+  bool (*UtilSetLogLevel)(int level) = nullptr;
 
   // 跑起来最少需要这些。缺一个就没法工作，直接回落。
   bool ok() const {

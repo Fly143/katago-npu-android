@@ -4,7 +4,7 @@
 // Model versions
 namespace NNModelVersion {
 
-  constexpr int latestModelVersionImplemented = 17;
+  constexpr int latestModelVersionImplemented = 40017;
   constexpr int latestInputsVersionImplemented = 7;
   constexpr int defaultModelVersion = 17;
 
