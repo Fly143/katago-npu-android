@@ -289,17 +289,21 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
       // We try the same path first (Eigen can read real weights from a
       // .bin.gz), then also try common real-weights names.
       std::vector<std::string> candidates;
+      // The model path itself first: when the caller passed a real-weights
+      // .bin.gz that happens to have a sibling .dlc, SNPE is tried first and
+      // this is the file the CPU backend should fall back to.
       candidates.push_back(file);
-      // Also try the base name without extension + ".bin.gz"
+      // Also try the base name without extension + ".bin.gz" / ".bin"
       std::string base = file;
       if (hasSuffix(base, ".gz")) base = base.substr(0, base.size() - 3);
       if (hasSuffix(base, ".bin")) base = base.substr(0, base.size() - 4);
-      candidates.push_back(base + ".bin.gz");
-      candidates.push_back(base + ".bin");
-      // Also try "kata_real.bin.gz" (real weights placed alongside the stub)
-      candidates.push_back(base + "_real.bin.gz");
+      if (base + ".bin.gz" != file) candidates.push_back(base + ".bin.gz");
+      if (base + ".bin" != file && base + ".bin" != base + ".bin.gz")
+        candidates.push_back(base + ".bin");
+      // NOTE: do not guess extra names here. A fallback model whose weights do
+      // not belong to the requested net silently produces wrong evaluations, so
+      // only the model path and its canonical sibling names are accepted.
       for (const auto& cand : candidates) {
-        if (cand == file) continue;
         if (!fileExists(cand)) continue;
         std::ifstream f(cand, std::ios::binary | std::ios::ate);
         if (f) {

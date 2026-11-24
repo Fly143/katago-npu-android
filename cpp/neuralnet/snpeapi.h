@@ -55,7 +55,10 @@ struct SnpeApi {
   // ---- 容器：Snpe_DlContainer_* ----
   void* (*DlContainerOpen)(const char* containerPath) = nullptr;
   void (*DlContainerDelete)(void* containerHandle) = nullptr;
-  void* (*DlContainerOpenBuffer)(const void* buffer, const void* bufferInfo) = nullptr;
+  // Snpe_DlContainer_OpenBuffer(const uint8_t* buffer, size_t size)
+  // 已用 libSNPE.so 反汇编核对：Snpe_DlContainer_OpenBuffer 的 x0/x1 原样传给
+  // 内部实现，不使用 x2，因此只有两个参数。
+  void* (*DlContainerOpenBuffer)(const void* buffer, size_t size) = nullptr;
   bool (*DlContainerSave)(void* containerHandle, const char* path) = nullptr;
 
   // ---- 运行期顺序列表：Snpe_RuntimeList_* ----

@@ -125,6 +125,23 @@ static void ensureAdspLibraryPath(const std::string& modelPath) {
 static constexpr const char kDlcXorKey[] = "13dkgupdj905cbksgwkmavy78gkaqy10khZG..#+T@%TVugk__";
 static constexpr size_t kDlcXorKeyLen = sizeof(kDlcXorKey) - 1;
 
+// Check whether a buffer is XOR-obfuscated by decrypting the first 4 bytes and
+// checking for the ZIP local-file-header magic (PK\x03\x04).
+bool isDlcXorEncryptedBuffer(const unsigned char* data, size_t size) {
+  if (data == nullptr || size < 4) return false;
+  unsigned char head[4];
+  for (int i = 0; i < 4; i++) head[i] = data[i] ^ (unsigned char)kDlcXorKey[i % kDlcXorKeyLen];
+  return head[0] == 'P' && head[1] == 'K' && head[2] == 0x03 && head[3] == 0x04;
+}
+
+// XOR-decrypt a buffer in place. The reference engine decrypts in memory and
+// hands the result to Snpe_DlContainer_OpenBuffer, so no temporary file is
+// created on disk.
+void xorDecryptBuffer(std::vector<unsigned char>& data) {
+  for (size_t i = 0; i < data.size(); i++)
+    data[i] ^= (unsigned char)kDlcXorKey[i % kDlcXorKeyLen];
+}
+
 // Check whether the file at `path` is XOR-encrypted by decrypting the first
 // 4 bytes and checking for the ZIP local-file-header magic (PK\x03\x04).
 bool isDlcXorEncrypted(const std::string& path) {
@@ -134,8 +151,7 @@ bool isDlcXorEncrypted(const std::string& path) {
   size_t n = fread(head, 1, sizeof(head), f);
   fclose(f);
   if (n < 4) return false;
-  for (int i = 0; i < 4; i++) head[i] ^= (unsigned char)kDlcXorKey[i % kDlcXorKeyLen];
-  return head[0] == 'P' && head[1] == 'K' && head[2] == 0x03 && head[3] == 0x04;
+  return isDlcXorEncryptedBuffer(head, 4);
 }
 
 // Read the entire file, XOR-decrypt it, and write the result to `path + ".decrypted"`.
@@ -180,6 +196,13 @@ struct SnpeBundle {
   std::vector<unsigned char>* buffer = nullptr;
 };
 
+// Thrown when the container itself cannot be opened. Distinct from a Build
+// failure so callers only retry with a decrypted temp file when the problem is
+// the container, not the network.
+struct SnpeContainerOpenError : public std::runtime_error {
+  explicit SnpeContainerOpenError(const std::string& what) : std::runtime_error(what) {}
+};
+
 // Open container (from in-memory buffer) -> create builder -> configure ->
 // build. Shared by loadModelFile and createComputeContext so the two paths
 // cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
@@ -217,13 +240,15 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
     throw std::runtime_error("Neural net: short read on .dlc: " + dlcPath);
   }
 
-  // Snpe_DlContainer_BufferInfo_t: { bufferSize, bufferOffset }
-  struct BufferInfo {
-    size_t bufferSize;
-    size_t bufferOffset;
-  };
-  BufferInfo bufInfo{buffer->size(), 0};
+  // The .dlc may be XOR-obfuscated. Decrypt it in memory and hand the plain
+  // bytes to Snpe_DlContainer_OpenBuffer, exactly like the reference engine
+  // (0x14d008 -> 0x14d028). No temporary file is created on disk.
   fprintf(stderr, "SNPE: buffer read %zu bytes\n", buffer->size());
+  const bool wasEncrypted = isDlcXorEncryptedBuffer(buffer->data(), buffer->size());
+  if (wasEncrypted) {
+    xorDecryptBuffer(*buffer);
+    fprintf(stderr, "SNPE: decrypted %zu bytes in memory\n", buffer->size());
+  }
 
   // Pre-load QNN/SNPE HTP libraries so the DSP backend's PrepareLib
   // (libQnnHtpPrepare.so) is available. The SNPE library's tryLoadPrepareLib
@@ -259,16 +284,26 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
             h != nullptr ? "OK" : dlerror());
   }
 
-  // Open the container from the file path (DlContainer_Open). The reference
-  // engine uses DlContainer_OpenBuffer for in-memory loading; DlContainer_Open
-  // is the file-path equivalent and works for file-based .dlc loading.
-  void* container = api->DlContainerOpen(dlcPath.c_str());
-  fprintf(stderr, "SNPE: DlContainer_Open -> %s\n", container != nullptr ? "OK" : "FAIL");
-  (void)bufInfo;
+  // Open the container from the in-memory buffer (DlContainer_OpenBuffer). The
+  // reference engine does the same at 0x14d028, which is why it never writes a
+  // decrypted copy of the .dlc to disk. The buffer must outlive the container,
+  // so SnpeBundle keeps ownership of it.
+  void* container = nullptr;
+  if (api->DlContainerOpenBuffer != nullptr) {
+    container = api->DlContainerOpenBuffer(buffer->data(), buffer->size());
+    fprintf(stderr, "SNPE: DlContainer_OpenBuffer -> %s\n", container != nullptr ? "OK" : "FAIL");
+  }
+  // Fallback for SNPE builds without the buffer entry point: open by path. This
+  // only works when the file on disk is already plain text, so it is skipped
+  // when we just decrypted the bytes in memory.
+  if (container == nullptr && !wasEncrypted && api->DlContainerOpen != nullptr) {
+    container = api->DlContainerOpen(dlcPath.c_str());
+    fprintf(stderr, "SNPE: DlContainer_Open -> %s\n", container != nullptr ? "OK" : "FAIL");
+  }
   if (container == nullptr) {
     delete buffer;
-    throw std::runtime_error("Neural net: SNPE container could not be loaded: " + dlcPath +\
-                             " (" + lastSnpeError() + ")");
+    throw SnpeContainerOpenError("Neural net: SNPE container could not be loaded: " + dlcPath +
+                                 " (" + lastSnpeError() + ")");
   }
   // Debug: check container's [0x18] pointer (network/model handle, required by Build)
   // Skipped — reading arbitrary offsets from the container struct segfaults;
@@ -580,29 +615,27 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
   model->numScoreValueChannels = desc.numScoreValueChannels;
   model->numPolicyChannels = desc.numPolicyChannels;
 
-  // The .dlc is XOR-obfuscated. Try opening the encrypted file directly with
-  // DlContainer_Open first — SNPE may decrypt internally (reference engine
-  // does). If that throws, catch and fall back to manual decryption.
-  if (isDlcXorEncrypted(model->dlcPath)) {
-    fprintf(stderr, "SNPE: .dlc is XOR-encrypted, trying direct DlContainer_Open...\n");
-    try {
-      SnpeBundle* directBundle = buildSnpeHandle(api, model->dlcPath);
-      fprintf(stderr, "SNPE: direct DlContainer_Open on encrypted .dlc -> OK\n");
-      api->SNPEDelete(directBundle->snpe);
-      api->DlContainerDelete(directBundle->container);
-      delete directBundle->buffer;
-      delete directBundle;
-    } catch (const std::runtime_error&) {
-      fprintf(stderr, "SNPE: direct open failed, falling back to manual decryption\n");
-      model->dlcPath = decryptDlcToTemp(model->dlcPath);
-      fprintf(stderr, "SNPE: decrypted .dlc -> %s\n", model->dlcPath.c_str());
-    }
-  }
-
   // One loadability check only: open + build + immediately release. The handle
   // that stays resident is built in createComputeContext, so it cannot dangle
   // across threads.
-  SnpeBundle* bundle = buildSnpeHandle(api, model->dlcPath);
+  //
+  // The .dlc is XOR-obfuscated; buildSnpeHandle decrypts it in memory and opens
+  // it with Snpe_DlContainer_OpenBuffer, matching the reference engine, so no
+  // decrypted copy is left on disk.
+  SnpeBundle* bundle;
+  try {
+    bundle = buildSnpeHandle(api, model->dlcPath);
+  } catch (const SnpeContainerOpenError& e) {
+    // Last-resort fallback for SNPE builds where the buffer entry point is
+    // missing or rejects the buffer: write the plain bytes to a sibling file
+    // and open that by path. Only a container-open failure triggers this — a
+    // Build failure would just repeat itself after the rewrite.
+    if (!isDlcXorEncrypted(model->dlcPath)) throw;
+    fprintf(stderr, "SNPE: in-memory open failed (%s), falling back to temp file\n", e.what());
+    model->dlcPath = decryptDlcToTemp(model->dlcPath);
+    fprintf(stderr, "SNPE: decrypted .dlc -> %s\n", model->dlcPath.c_str());
+    bundle = buildSnpeHandle(api, model->dlcPath);
+  }
   api->SNPEDelete(bundle->snpe);
   api->DlContainerDelete(bundle->container);
   delete bundle->buffer;
