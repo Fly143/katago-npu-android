@@ -6,6 +6,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
 #include <dlfcn.h>
 
 #include "../core/logger.h"
@@ -60,6 +63,58 @@ std::string lastSnpeError() {
   if (api == nullptr || api->UtilGetLastError == nullptr) return "(SNPE not loaded)";
   const char* e = api->UtilGetLastError();
   return e != nullptr ? std::string(e) : "(SNPE reported no error)";
+}
+
+// Directory portion of a path ("." when there is no separator).
+static std::string dirOfPath(const std::string& p) {
+  const size_t pos = p.find_last_of("/\\");
+  return pos == std::string::npos ? std::string(".") : p.substr(0, pos);
+}
+
+static bool dirExists(const std::string& p) {
+  struct stat st;
+  return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// The DSP (HTP) backend loads its skel libraries through FastRPC, which resolves
+// them from a colon-separated ADSP_LIBRARY_PATH. The skel must be the build that
+// matches the QNN/SNPE libraries actually loaded: a mismatch shows up as
+// "Failed to load skel" and leaves the HTP backend unavailable, so ops that only
+// HTP can validate (e.g. RmsNorm) then fail with "No backend could validate".
+//
+// Runtimes normally ship the skel set in a `hexagon/` directory next to `lib/`.
+// Point ADSP_LIBRARY_PATH at every plausible location, keeping any value the
+// launcher already provided, and always keeping the on-device DSP firmware
+// directory last so platform skels remain reachable.
+static void ensureAdspLibraryPath(const std::string& modelPath) {
+  std::vector<std::string> cands;
+  const std::string modelDir = dirOfPath(modelPath);
+  cands.push_back(modelDir + "/hexagon");
+  cands.push_back(dirOfPath(modelDir) + "/hexagon");
+  // Directory holding the loaded SNPE library, and its sibling hexagon dir.
+  void* sym = dlsym(RTLD_DEFAULT, "Snpe_UtilGetLastError");
+  if (sym == nullptr) sym = dlsym(RTLD_DEFAULT, "SNPEBuilderCreate");
+  Dl_info di;
+  if (sym != nullptr && dladdr(sym, &di) != 0 && di.dli_fname != nullptr) {
+    const std::string libDir = dirOfPath(di.dli_fname);
+    cands.push_back(libDir + "/hexagon");
+    cands.push_back(dirOfPath(libDir) + "/hexagon");
+  }
+  std::string joined;
+  for (const std::string& c : cands) {
+    if (!dirExists(c)) continue;
+    if (!joined.empty()) joined += ":";
+    joined += c;
+  }
+  const char* existing = getenv("ADSP_LIBRARY_PATH");
+  if (existing != nullptr && *existing != '\0') {
+    if (!joined.empty()) joined += ":";
+    joined += existing;
+  }
+  if (joined.empty()) return;  // Nothing better to offer; leave as-is.
+  if (existing != nullptr && strcmp(existing, joined.c_str()) == 0) return;
+  setenv("ADSP_LIBRARY_PATH", joined.c_str(), 1);
+  fprintf(stderr, "SNPE: ADSP_LIBRARY_PATH = %s\n", joined.c_str());
 }
 
 // ---- .dlc XOR decryption ----
@@ -132,6 +187,11 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // Enable SNPE verbose logging to capture internal build errors.
   if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(4);
   if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(4);
+
+  // Make the DSP skel libraries findable before anything touches the HTP
+  // backend. Must run before the first dlopen of the QNN/SNPE HTP stubs,
+  // because FastRPC reads this variable during its one-shot initialisation.
+  ensureAdspLibraryPath(dlcPath);
 
   // Read the .dlc into an in-memory buffer. DlContainer_OpenBuffer opens the
   // container directly from this buffer (the reference engine does the same).
@@ -225,9 +285,12 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   //   - GPU backend: supports Conv, FullyConnected, Eltwise, etc. but NOT
   //     RmsNorm (error 1002/3110).
   //   - CPU backend: supports RmsNorm but NOT Reduce (error 1002/3110).
-  //   - We put BOTH GPU (1) and CPU (0) in the RuntimeList so SNPE validates
-  //     each op against both backends. GPU handles most ops, CPU handles
-  //     RmsNorm. Together they cover the full model.
+  //   - We put DSP (3) FIRST in the RuntimeList, then GPU (1), then CPU (0).
+  //     The .dlc contains RmsNorm ops that only the HTP/DSP backend can
+  //     validate; omitting DSP from the RuntimeList makes Build fail with
+  //     "No backend could validate Op=... Type=RmsNorm" even though
+  //     UtilIsRuntimeAvailable(DSP) returns true. GPU/CPU remain as
+  //     fallbacks for devices where the DSP runtime is unavailable.
   void* runtimeList = nullptr;
   if (api->RuntimeListCreate != nullptr && api->RuntimeListAdd != nullptr) {
     if (api->UtilIsRuntimeAvailable != nullptr) {
@@ -239,12 +302,16 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
     }
     runtimeList = api->RuntimeListCreate();
     if (runtimeList != nullptr) {
-      // Add CPU first (so it's the primary), then GPU (fallback for ops
-      // CPU can't handle, like Reduce).
-      bool addCpu = api->RuntimeListAdd(runtimeList, 0);
+      // RuntimeListAdd returns 0 on success (non-zero on failure) in the
+      // SNPE C API.
+      bool addDsp = api->RuntimeListAdd(runtimeList, kRtDsp);
       bool addGpu = api->RuntimeListAdd(runtimeList, kRtGpu);
-      fprintf(stderr, "SNPE: RuntimeListAdd(CPU=0) -> %s, RuntimeListAdd(GPU=1) -> %s\n",
-              addCpu ? "FAIL" : "OK", addGpu ? "FAIL" : "OK");
+      bool addCpu = api->RuntimeListAdd(runtimeList, 0);
+      fprintf(stderr,
+              "SNPE: RuntimeListAdd(DSP=3) -> %s, RuntimeListAdd(GPU=1) -> %s, "
+              "RuntimeListAdd(CPU=0) -> %s\n",
+              addDsp ? "FAIL" : "OK", addGpu ? "FAIL" : "OK",
+              addCpu ? "FAIL" : "OK");
     }
   }
   void* builder = api->SNPEBuilderCreate(container);
