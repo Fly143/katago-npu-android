@@ -576,10 +576,13 @@ std::string getRuntimeBackendDetail(ConfigParser& cfg) { (void)cfg; return "lite
 
 NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) {
   (void)cfg;
-  // The graph is compiled for batch 1 and the accelerator takes one row at a time, so
-  // asking for more only makes the engine pad. CpuLocal keeps the batch at 1 regardless
-  // of concurrency and gets parallelism from server threads instead, which is how this
-  // backend scales.
+  // 图是按 batch 1 静态形状编译的，getOutput 里的 Invoke 逐行走，每行一次完整
+  // 的图调度 + 缓冲区注册。改成更大的 batch policy 不会让 NPU 一次处理多行，
+  // 因为 Invoke 循环和输入张量形状都写死了 batch=1。
+  //
+  // 要真正拿到 batch 收益，必须在转换阶段把图改成带 batch 维的动态形状，
+  // 再在后端按 batch 维写入多行、调用一次 Invoke。在图改动之前这里保持
+  // CpuLocal：并发从 NN server 线程数拿，这正是当前后端的扩展方式。
   return NeuralNet::BatchPolicy::CpuLocal;
 }
 
