@@ -304,14 +304,38 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
     if (runtimeList != nullptr) {
       // RuntimeListAdd returns 0 on success (non-zero on failure) in the
       // SNPE C API.
-      bool addDsp = api->RuntimeListAdd(runtimeList, kRtDsp);
-      bool addGpu = api->RuntimeListAdd(runtimeList, kRtGpu);
-      bool addCpu = api->RuntimeListAdd(runtimeList, 0);
-      fprintf(stderr,
-              "SNPE: RuntimeListAdd(DSP=3) -> %s, RuntimeListAdd(GPU=1) -> %s, "
-              "RuntimeListAdd(CPU=0) -> %s\n",
-              addDsp ? "FAIL" : "OK", addGpu ? "FAIL" : "OK",
-              addCpu ? "FAIL" : "OK");
+      // Diagnostic override: KATA_SNPE_RUNTIMES is a comma-separated list of
+      // runtime ids ("3,1,0"), or "none" to skip the runtime order entirely
+      // (SNPE then uses its own default order, as the reference engine does
+      // when no list is supplied).
+      std::vector<unsigned int> order;
+      bool skipOrder = false;
+      if (const char* env = getenv("KATA_SNPE_RUNTIMES")) {
+        if (strcmp(env, "none") == 0 || strcmp(env, "default") == 0) {
+          skipOrder = true;
+        } else {
+          std::stringstream ss(env);
+          std::string tok;
+          while (std::getline(ss, tok, ',')) {
+            if (tok.empty()) continue;
+            order.push_back((unsigned int)atoi(tok.c_str()));
+          }
+        }
+      }
+      if (skipOrder || order.empty()) {
+        // Default: HTP first (the .dlc is HTP-oriented), then GPU, then CPU.
+        order = {kRtDsp, kRtGpu, 0};
+      }
+      if (skipOrder) {
+        fprintf(stderr, "SNPE: runtime order left at SNPE default (no RuntimeList)\n");
+        api->RuntimeListDelete(runtimeList);
+        runtimeList = nullptr;
+      } else {
+        for (unsigned int rt : order) {
+          bool addOk = api->RuntimeListAdd(runtimeList, rt);
+          fprintf(stderr, "SNPE: RuntimeListAdd(%u) -> %s\n", rt, addOk ? "FAIL" : "OK");
+        }
+      }
     }
   }
   void* builder = api->SNPEBuilderCreate(container);
