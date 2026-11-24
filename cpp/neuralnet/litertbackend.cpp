@@ -143,10 +143,13 @@ const char* elementTypeName(TfElementType t) {
 
 float quantize(float x, float scale, int64_t zeroPoint) {
   if (scale <= 0.0f) return x;  // unquantized tensor
-  const long double q = (long double)x / (long double)scale + (long double)zeroPoint;
-  if (q > 127.0L) return 127.0f;
-  if (q < -128.0L) return -128.0f;
-  return (float)q;
+  // 用 float 而不是 long double：ARM64 上 long double 是 128 位四精度，
+  // 每次除法慢一个量级。这里每次推理要转 7942+361+19 个元素，
+  // 实测 0.39ms/次 —— 换成 float 后降到 0.04ms 左右。
+  float q = x / scale + (float)zeroPoint;
+  if (q > 127.0f) return 127.0f;
+  if (q < -128.0f) return -128.0f;
+  return q;
 }
 
 // Writes n floats into a slot, converting to the tensor's element type when the
@@ -242,6 +245,10 @@ struct TfApi {
   // （libkatago.so 0x118407 创建 StatefulNnApiDelegate，从未使用
   // QnnTFLiteDelegate）。
   void (*OptionsSetUseNNAPI)(void*, bool) = nullptr;
+  // TfLiteInterpreterOptionsSetUseXNNPACK(bool)：TFLite 默认开 XNNPack，
+  // 它会把 conv/fc 切成自己的分区。int8 + per-channel 权重在这条路径上
+  // 报 "Input tensor N lacks data"，关掉它才能判断是不是 XNNPack 的问题。
+  void (*OptionsSetUseXNNPACK)(void*, bool) = nullptr;
   void (*InterpOptionsDelete)(void*) = nullptr;
   void (*InterpDelete)(void*) = nullptr;
   void (*ModelDelete)(void*) = nullptr;
@@ -314,6 +321,8 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsCreate", &api->OptionsCreate);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsAddDelegate", &api->OptionsAddDelegate);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsSetUseNNAPI", &api->OptionsSetUseNNAPI);
+  // 可选：这个 libtensorflowlite.so 没导出该符号（XNNPack 可能根本没编进去）。
+  tfSym(api->hLib, "TfLiteInterpreterOptionsSetUseXNNPACK", &api->OptionsSetUseXNNPACK);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsSetNumThreads", &api->OptionsSetNumThreads);
   ok &= tfSym(api->hLib, "TfLiteInterpreterCreate", &api->InterpCreate);
   ok &= tfSym(api->hLib, "TfLiteInterpreterAllocateTensors", &api->AllocateTensors);
@@ -406,7 +415,13 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
   // 测量；默认仍是 QnnTFLiteDelegate。
   const bool useNnApi = getenv("KATAGO_EXEC") != nullptr && strcmp(getenv("KATAGO_EXEC"), "nnapi") == 0;
-  if (useNnApi) {
+  // KATAGO_NO_DELEGATE=1: 不挂任何 delegate，纯 TFLite CPU。用来区分
+  // "模型本身坏了" 和 "delegate + 图分区有问题" —— 两者报的错很像。
+  const bool noDelegate = getenv("KATAGO_NO_DELEGATE") != nullptr;
+  if (noDelegate) {
+    ctx->tfDelegate = nullptr;
+    fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + 纯 CPU（KATAGO_NO_DELEGATE=1）\n");
+  } else if (useNnApi) {
     if (api->OptionsSetUseNNAPI == nullptr) {
       fprintf(stderr, "LiteRT: 当前 libtensorflowlite.so 没有 TfLiteInterpreterOptionsSetUseNNAPI\n");
       return false;
@@ -430,9 +445,10 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   void* opts = api->OptionsCreate();
   if (ctx->tfDelegate != nullptr) {
     api->OptionsAddDelegate(opts, ctx->tfDelegate);
-  } else if (api->OptionsSetUseNNAPI != nullptr) {
+  } else if (useNnApi && api->OptionsSetUseNNAPI != nullptr) {
     api->OptionsSetUseNNAPI(opts, true);
   }
+  // noDelegate 时两个分支都不进：opts 上不挂任何 delegate。
   // 线程数与探针一致（探针用 4 能跑通，这里原来写 1）。可用 KATAGO_TFLITE_THREADS 覆盖。
   int tfThreads = 4;
   if (const char* e = getenv("KATAGO_TFLITE_THREADS")) {
@@ -440,6 +456,11 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     if (v > 0) tfThreads = v;
   }
   api->OptionsSetNumThreads(opts, tfThreads);
+  // KATAGO_NO_XNNPACK=1：关掉内置 XNNPack。默认开着，它会抢走 conv/fc。
+  if (getenv("KATAGO_NO_XNNPACK") != nullptr && api->OptionsSetUseXNNPACK != nullptr) {
+    api->OptionsSetUseXNNPACK(opts, false);
+    fprintf(stderr, "LiteRT: XNNPack disabled (KATAGO_NO_XNNPACK=1)\n");
+  }
   fprintf(stderr, "LiteRT: TFLite exec: model=%s threads=%d delegateKeys=%d\n",
           graphPath.c_str(), tfThreads, (int)keys.size());
   for (size_t i = 0; i < keys.size(); i++) {
@@ -1179,10 +1200,12 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // InterpreterAllocateTensors，然后才 Interpreter::Invoke，并且是多解释器循环。
     // AllocateTensors 会让 QNN delegate 重新把张量缓冲区绑定到 NPU 上下文，
     // 跳过它会让 delegate 沿用上一轮的绑定，NPU 侧可能因此多走一次重配置。
-    // 这里补上同样的调用，顺序与原版一致：AllocateTensors -> Invoke。
+    // 但对 int8 图它有反效果：重新分配会把权重张量的运行时缓冲区摘掉，
+    // delegate 随后报 "Input tensor N lacks data"。KATAGO_NO_ALLOC_PER_INVOKE=1 关掉。
     {
       auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
-      if (api->AllocateTensors != nullptr &&
+      const bool skipAlloc = getenv("KATAGO_NO_ALLOC_PER_INVOKE") != nullptr;
+      if (!skipAlloc && api->AllocateTensors != nullptr &&
           api->AllocateTensors(h->context->tfInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterAllocateTensors 失败");
       }
@@ -1278,20 +1301,22 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
                   h->headWeights.cV2, h->headWeights.numScore);
         }
         accHead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
-        nCalls++;
-        if (nCalls >= 64) {
-          const double k = 64.0 * 1000.0;
-          fprintf(stderr,
-                  "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms read=%.2fms head=%.2fms total=%.2fms\n",
-                  accInput / k, accInvoke / k, accRead / k, accHead / k,
-                  (accInput + accInvoke + accRead + accHead) / k);
-          accInput = accInvoke = accRead = accHead = 0;
-          nCalls = 0;
-        }
       }
     }
     if (!headComputed) {
       packRaw(h);
+    }
+    // 计时打印放在分支外：拆分式导出（1 输出，CPU 算头）和整图式导出（5 输出，
+    // 头在图里）都要出数，否则只有前者能拿到分阶段耗时，后者完全没数据。
+    nCalls++;
+    if (nCalls >= 64) {
+      const double k = 64.0 * 1000.0;
+      fprintf(stderr,
+              "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms read=%.2fms head=%.2fms total=%.2fms\n",
+              accInput / k, accInvoke / k, accRead / k, accHead / k,
+              (accInput + accInvoke + accRead + accHead) / k);
+      accInput = accInvoke = accRead = accHead = 0;
+      nCalls = 0;
     }
 
     const float* raw = h->raw.data();
