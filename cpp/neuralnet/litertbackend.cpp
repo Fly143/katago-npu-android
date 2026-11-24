@@ -1018,7 +1018,12 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // Stage 1: apply the requested symmetry to the input features. Done here rather
     // than by the accelerator so the graph stays small and identical for all eight
     // symmetries.
-    std::vector<float> spatial((size_t)area * h->numSpatialFeatures);
+    // 每个 NN 线程常驻复用输入缓冲。原来这里（以及 mask/global/输出张量）每次
+    // eval 都在堆上分配：spatial 一项就是 31KB，8 个 NN 线程并发 malloc 会互相
+    // 抢锁，实测 input 阶段 0.56~0.87ms —— 比真正要做的对称变换多一个数量级。
+    // 改成 thread_local 后只分配一次，后续 resize 不再申请内存。
+    static thread_local std::vector<float> spatial;
+    spatial.resize((size_t)area * (size_t)h->numSpatialFeatures);
     SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, h->nnYLen,
                                             h->nnXLen, h->numSpatialFeatures, h->useNHWC, in->symmetry);
     // 调试：把实际喂给图的空间输入（已按 symmetry 变换）落盘，供 PC 端用同一个输入复现，
@@ -1049,7 +1054,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     if (h->maskInputIdx >= 0 && h->inputs[h->maskInputIdx].host != nullptr) {
       const size_t areaM = (size_t)h->nnXLen * (size_t)h->nnYLen;
       const size_t nchM = (size_t)h->numSpatialFeatures;
-      std::vector<float> maskBuf(areaM);
+      static thread_local std::vector<float> maskBuf;
+      maskBuf.resize(areaM);
       if (h->useNHWC)
         for (size_t i = 0; i < areaM; i++) maskBuf[i] = spatial[i * nchM];
       else
@@ -1088,7 +1094,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     if (h->gEmbedInputIdx >= 0 && h->hasHead) {
       const bool haveGlobal = nGlobal > 0 && in->rowGlobalBuf.size() >= (size_t)nGlobal;
       if (haveGlobal) {
-        std::vector<float> global((size_t)nGlobal);
+        static thread_local std::vector<float> global;
+        global.resize((size_t)nGlobal);
         SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
                                                 nGlobal, false, in->symmetry);
         if (h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
@@ -1127,7 +1134,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       }
     } else if (nGlobal > 0 && in->rowGlobalBuf.size() >= (size_t)nGlobal &&
                h->globalInputIdx >= 0 && h->inputs[h->globalInputIdx].host != nullptr) {
-      std::vector<float> global((size_t)nGlobal);
+      static thread_local std::vector<float> global;
+      global.resize((size_t)nGlobal);
       SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
                                               nGlobal, false, in->symmetry);
       writeFloats(h->inputs[h->globalInputIdx], global.data(), global.size());
@@ -1153,12 +1161,15 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // Stage 3: read the outputs back as floats, one vector per graph output in graph
     // order. Keeping them separate rather than concatenating is what lets packRaw tell
     // the policy tensor from the value tensor.
-    h->outputTensors.assign(h->outputs.size(), std::vector<float>());
+    // 复用输出张量的容量：assign 会丢掉上一轮的 allocation，
+    // 每个输出都要重新 malloc 一次。resize + fill 保留 capacity。
+    h->outputTensors.resize(h->outputs.size());
     for(size_t i = 0; i < h->outputs.size(); i++) {
       const size_t esize = elementSize(h->outputs[i].elementType);
-      if (esize == 0) continue;
+      if (esize == 0) { h->outputTensors[i].clear(); continue; }
       const size_t count = h->outputs[i].size / esize;
-      h->outputTensors[i].assign(count, 0.0f);
+      h->outputTensors[i].resize(count);
+      std::fill(h->outputTensors[i].begin(), h->outputTensors[i].end(), 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
     }
     accRead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
