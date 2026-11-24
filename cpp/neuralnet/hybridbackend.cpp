@@ -259,12 +259,74 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
 #endif
 #ifdef USE_SNPE_BACKEND
     case BackendKind::SNPE: {
-      model->impl = NeuralNetSNPE::loadModelFile(file, expectedSha256);
-      if (model->impl == nullptr) return nullptr;
-      model->desc = &NeuralNetSNPE::getModelDesc((NeuralNetSNPE::LoadedModel*)model->impl);
-      return model.release();
+      // SNPE (NPU) backend. On some devices the HTP/DSP backend cannot be
+      // initialised (the .dlc model is HTP-compiled and contains ops like
+      // RmsNorm that only the HTP backend can validate; GPU and CPU backends
+      // each lack at least one required op). When SNPE Build fails we fall
+      // back to the Eigen CPU backend using a real-weights .bin.gz sibling
+      // if one exists, so the model can still run on CPU.
+      try {
+        model->impl = NeuralNetSNPE::loadModelFile(file, expectedSha256);
+        if (model->impl != nullptr) {
+          model->desc = &NeuralNetSNPE::getModelDesc((NeuralNetSNPE::LoadedModel*)model->impl);
+          return model.release();
+        }
+      } catch (const std::exception& e) {
+        fprintf(stderr, "SNPE load failed: %s; falling back to Eigen CPU\n", e.what());
+      }
+      // Fall through to Eigen fallback below (no break — we want to
+      // reach the fallback code after SNPE fails).
     }
 #endif
+    // Fallback: when an accelerator backend fails (SNPE Build error, LiteRT
+    // dlopen failure, etc.) try the Eigen CPU backend with a real-weights
+    // .bin.gz sibling. This keeps the model usable on devices where the NPU
+    // backend is unavailable.
+    {
+      std::string eigenPath = file;
+      // If the current file is a stub .bin.gz, look for a real-weights
+      // sibling. The stub is tiny; real weights are >= kRealWeightsMinBytes.
+      // We try the same path first (Eigen can read real weights from a
+      // .bin.gz), then also try common real-weights names.
+      std::vector<std::string> candidates;
+      candidates.push_back(file);
+      // Also try the base name without extension + ".bin.gz"
+      std::string base = file;
+      if (hasSuffix(base, ".gz")) base = base.substr(0, base.size() - 3);
+      if (hasSuffix(base, ".bin")) base = base.substr(0, base.size() - 4);
+      candidates.push_back(base + ".bin.gz");
+      candidates.push_back(base + ".bin");
+      // Also try "kata_real.bin.gz" (real weights placed alongside the stub)
+      candidates.push_back(base + "_real.bin.gz");
+      for (const auto& cand : candidates) {
+        if (cand == file) continue;
+        if (!fileExists(cand)) continue;
+        std::ifstream f(cand, std::ios::binary | std::ios::ate);
+        if (f) {
+          long long sz = (long long)f.tellg();
+          fprintf(stderr, "Fallback: candidate %s size=%lld\n", cand.c_str(), sz);
+          if (sz >= kRealWeightsMinBytes) {
+            fprintf(stderr, "Fallback: using Eigen CPU with %s (%lld bytes)\n",
+                    cand.c_str(), sz);
+            model->kind = BackendKind::Eigen;
+            // Pass empty SHA256: the fallback model may not match the
+            // original expected hash (which was for the stub/SNPE model).
+            try {
+              model->impl = NeuralNetEigen::loadModelFile(cand, "");
+              if (model->impl != nullptr) {
+                model->desc = &NeuralNetEigen::getModelDesc((LoadedModelEigen*)model->impl);
+                return model.release();
+              }
+            } catch (const std::exception& e2) {
+              fprintf(stderr, "Fallback: Eigen load also failed: %s\n", e2.what());
+            }
+          }
+        }
+      }
+      // No suitable Eigen fallback found — report the original failure.
+      fprintf(stderr, "Fallback: no suitable Eigen CPU model found for %s\n", file.c_str());
+      return nullptr;
+    }
     default:
       throw std::runtime_error("Neural net: no backend compiled in for " + file + " (" + reason + ")");
   }

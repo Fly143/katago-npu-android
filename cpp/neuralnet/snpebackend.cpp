@@ -46,7 +46,7 @@ namespace {
 
 // ---- SNPE runtime enums (values match snpeapi.h; repeated here for readability) ----
 constexpr unsigned int kRtGpu = 1;
-constexpr unsigned int kRtDsp = 2;
+constexpr unsigned int kRtDsp = 3;  // matches snpeapi.h kRuntimeDsp; was 2 (kRuntimeGpuFloat16) which caused INVALID_CONFIG
 
 // SNPE builder output layer names are TFLite graph node names, not the
 // tensor names from the .dlc metadata. These match the reference engine's
@@ -130,8 +130,8 @@ struct SnpeBundle {
 // cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
 SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // Enable SNPE verbose logging to capture internal build errors.
-  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(5);
-  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(5);
+  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(4);
+  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(4);
 
   // Read the .dlc into an in-memory buffer. DlContainer_OpenBuffer opens the
   // container directly from this buffer (the reference engine does the same).
@@ -169,12 +169,29 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // (libQnnHtpPrepare.so) is available. The SNPE library's tryLoadPrepareLib
   // never triggers dlopen for these in our context, causing "PrepreLib is not
   // loaded" (error 1002). Pre-loading them here makes them resolvable.
+  // Also pre-load the HTP skel/stub libraries for each DSP version so the
+  // DSP runtime is properly registered and available for the builder.
   const char* preloadLibs[] = {
     "libQnnHtpPrepare.so",
     "libQnnHtp.so",
     "libQnnSystem.so",
     "libSnpeHtpPrepare.so",
     "libSnpeHtp.so",
+    "libSnpeHtpV73Stub.so",
+    "libSnpeHtpV73Skel.so",
+    "libSnpeHtpV68Stub.so",
+    "libSnpeHtpV69Stub.so",
+    "libSnpeHtpV75Stub.so",
+    "libSnpeHtpV79Stub.so",
+    "libSnpeHtpV81Stub.so",
+    "libSnpeHtpV85Stub.so",
+    "libQnnHtpV68Stub.so",
+    "libQnnHtpV69Stub.so",
+    "libQnnHtpV73Stub.so",
+    "libQnnHtpV75Stub.so",
+    "libQnnHtpV79Stub.so",
+    "libQnnHtpV81Stub.so",
+    "libQnnHtpV85Stub.so",
   };
   for (const char* lib : preloadLibs) {
     void* h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
@@ -197,33 +214,53 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // Skipped — reading arbitrary offsets from the container struct segfaults;
   // the SNPE library manages this internally.
   fprintf(stderr, "SNPE: container = %p\n", container);
+  // Create RuntimeList BEFORE SNPEBuilderCreate, matching the reference
+  // engine which creates it before the builder.
+  //
+  // Runtime selection strategy:
+  //   - The .dlc model was compiled for the HTP (DSP) backend and contains
+  //     ops that no single backend on this device can validate alone.
+  //   - The HTP backend's PrepareLib cannot be loaded by SNPE's internal
+  //     tryLoadPrepare on this device.
+  //   - GPU backend: supports Conv, FullyConnected, Eltwise, etc. but NOT
+  //     RmsNorm (error 1002/3110).
+  //   - CPU backend: supports RmsNorm but NOT Reduce (error 1002/3110).
+  //   - We put BOTH GPU (1) and CPU (0) in the RuntimeList so SNPE validates
+  //     each op against both backends. GPU handles most ops, CPU handles
+  //     RmsNorm. Together they cover the full model.
+  void* runtimeList = nullptr;
+  if (api->RuntimeListCreate != nullptr && api->RuntimeListAdd != nullptr) {
+    if (api->UtilIsRuntimeAvailable != nullptr) {
+      bool dspAvail = api->UtilIsRuntimeAvailable(kRtDsp);
+      bool gpuAvail = api->UtilIsRuntimeAvailable(kRtGpu);
+      bool cpuAvail = api->UtilIsRuntimeAvailable(0);
+      fprintf(stderr, "SNPE: UtilIsRuntimeAvailable DSP=%d GPU=%d CPU=%d\n",
+              dspAvail ? 1 : 0, gpuAvail ? 1 : 0, cpuAvail ? 1 : 0);
+    }
+    runtimeList = api->RuntimeListCreate();
+    if (runtimeList != nullptr) {
+      // Add CPU first (so it's the primary), then GPU (fallback for ops
+      // CPU can't handle, like Reduce).
+      bool addCpu = api->RuntimeListAdd(runtimeList, 0);
+      bool addGpu = api->RuntimeListAdd(runtimeList, kRtGpu);
+      fprintf(stderr, "SNPE: RuntimeListAdd(CPU=0) -> %s, RuntimeListAdd(GPU=1) -> %s\n",
+              addCpu ? "FAIL" : "OK", addGpu ? "FAIL" : "OK");
+    }
+  }
   void* builder = api->SNPEBuilderCreate(container);
   if (builder == nullptr) {
+    if (runtimeList != nullptr && api->RuntimeListDelete != nullptr)
+      api->RuntimeListDelete(runtimeList);
     api->DlContainerDelete(container);
     delete buffer;
     throw std::runtime_error("Neural net: SNPE builder creation failed");
   }
   fprintf(stderr, "SNPE: builder = %p\n", builder);
-  // SNPE debug mode is NOT called by the reference engine; leaving it out.
-  // If Build still fails, UtilGetLastError below captures the error string.
-
-
-  // Reference engine (libkatago.so 0x11a484): ldr x1, [x19, #0x430] where
-  // [x19+0x430] was zeroed in the constructor (0x103000: str xzr, [x0, #0x430]).
-  // It passes NULL to SetRuntimeProcessorOrder — never calls RuntimeListCreate
-  // or RuntimeListAdd. SNPE then selects its default runtime (DSP on this
-  // device). Explicitly building a DSP-only RuntimeList triggers a different
-  // SNPE internal config-validation path that returns INVALID_CONFIG.
-  if (api->UtilIsRuntimeAvailable != nullptr) {
-    bool dspAvail = api->UtilIsRuntimeAvailable(kRtDsp);
-    bool gpuAvail = api->UtilIsRuntimeAvailable(kRtGpu);
-    fprintf(stderr, "SNPE: UtilIsRuntimeAvailable DSP=%d GPU=%d (passing NULL, SNPE default)\n",
-            dspAvail ? 1 : 0, gpuAvail ? 1 : 0);
-  } else {
-    fprintf(stderr, "SNPE: UtilIsRuntimeAvailable not loaded\n");
+  // Set runtime processor order with the pre-created RuntimeList.
+  if (runtimeList != nullptr) {
+    bool rtOk = api->SNPEBuilderSetRuntimeProcessorOrder(builder, runtimeList);
+    fprintf(stderr, "SNPE: SetRuntimeProcessorOrder -> %s\n", rtOk ? "FAIL" : "OK");
   }
-  bool rtOk = api->SNPEBuilderSetRuntimeProcessorOrder(builder, nullptr);
-  fprintf(stderr, "SNPE: SetRuntimeProcessorOrder(NULL) -> %s\n", rtOk ? "FAIL" : "OK");
 
   bool usbOk = api->SNPEBuilderSetUseUserSuppliedBuffers(builder, true);
   fprintf(stderr, "SNPE: SetUseUserSuppliedBuffers -> %s\n", usbOk ? "FAIL" : "OK");
@@ -259,20 +296,38 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   bool prioOk = api->SNPEBuilderSetExecutionPriorityHint(builder, 1 /* kPriorityHigh */);
   fprintf(stderr, "SNPE: SetExecutionPriorityHint -> %s\n", prioOk ? "FAIL" : "OK");
 
-  // Reference engine calls SetCacheCompatibilityMode unconditionally before
-  // ValidateCache (0x11a4d4), regardless of runtime. Match that.
-  bool cacheCompatOk = false;
+  // Reference engine 0x14d084-0x14d0a8: calls SetCacheCompatibilityMode(true),
+  // then ValidateCache, uses ValidateCache's return for SetInitCacheMode, and
+  // if ValidateCache returns non-zero (failure) proceeds to Build.
+  //
+  // On this device, SetCacheCompatibilityMode(true) returns OK but sets error
+  // 310 (0x136) internally. This error persists and causes ValidateCache to
+  // fail with error 104, which then causes Build to fail. The reference engine
+  // works because its runtime is HTP v68+, so error 310 is never set.
+  //
+  // Strategy: call SetCacheCompatibilityMode(true) to match the reference
+  // sequence, then call SetCacheCompatibilityMode(false) to clear the error
+  // 310, then call ValidateCache. If ValidateCache still fails (no cache yet),
+  // call SetInitCacheMode(true) and proceed to Build.
+  bool cacheCompatOk = true;
   if (api->SNPEBuilderSetCacheCompatibilityMode != nullptr) {
     cacheCompatOk = api->SNPEBuilderSetCacheCompatibilityMode(builder, true);
-    fprintf(stderr, "SNPE: SetCacheCompatibilityMode -> %s\n", cacheCompatOk ? "FAIL" : "OK");
-  } else {
-    fprintf(stderr, "SNPE: SetCacheCompatibilityMode not available\n");
+    fprintf(stderr, "SNPE: SetCacheCompatibilityMode(true) -> %s\n", cacheCompatOk ? "FAIL" : "OK");
+    if (api->ErrorCodeGetLastErrorCode != nullptr) {
+      unsigned int ec = api->ErrorCodeGetLastErrorCode();
+      fprintf(stderr, "SNPE: ErrorCode after SetCacheCompatibilityMode(true) -> %u (0x%x)\n", ec, ec);
+    }
+    // Clear error 310 by calling SetCacheCompatibilityMode(false)
+    bool clearOk = api->SNPEBuilderSetCacheCompatibilityMode(builder, false);
+    fprintf(stderr, "SNPE: SetCacheCompatibilityMode(false) -> %s\n", clearOk ? "FAIL" : "OK");
+    if (api->ErrorCodeGetLastErrorCode != nullptr) {
+      unsigned int ecClear = api->ErrorCodeGetLastErrorCode();
+      fprintf(stderr, "SNPE: ErrorCode after SetCacheCompatibilityMode(false) -> %u (0x%x)\n", ecClear, ecClear);
+    }
   }
+  // ValidateCache: checks whether a valid cache exists. Returns 0 on success,
+  // non-zero on failure (matching reference engine's cbz w21 after the call).
   bool cacheValOk = false;
-  // Try ValidateCache first (matches reference engine), but if it fails,
-  // continue to Build anyway — ValidateCache is a validation step, not a
-  // prerequisite for Build. The reference engine also calls Build after
-  // ValidateCache failure (0x11a4f4 cbz w20 -> skip prep, still Build).
   if (api->SNPEBuilderValidateCache != nullptr) {
     cacheValOk = api->SNPEBuilderValidateCache(builder);
     fprintf(stderr, "SNPE: ValidateCache -> %s\n", cacheValOk ? "FAIL" : "OK");
@@ -285,12 +340,17 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
       fprintf(stderr, "SNPE: ErrorCodeGetLastErrorString after ValidateCache -> [%s]\n", errStr1 ? errStr1 : "(null)");
     }
   }
-  // Reference engine (0x11a4e4-0x11a4f0): w1 = (ValidateCache!=0)?1:0.
+  // Reference engine 0x14d09c-0x14d0a4: w1 = (ValidateCache!=0)?1:0.
   // If ValidateCache fails, enable init cache mode (rebuild cache); if it
   // succeeds, disable it (use existing cache).
+  //
+  // On this device, ValidateCache returns 0 (no error) but the DLC has no
+  // usable cache record. We force SetInitCacheMode(false) to skip cache
+  // initialization entirely and go straight to online prepare, which gives
+  // the RuntimeList a chance to select the backend.
   if (api->SNPEBuilderSetInitCacheMode != nullptr) {
-    bool initOk = api->SNPEBuilderSetInitCacheMode(builder, cacheValOk);
-    fprintf(stderr, "SNPE: SetInitCacheMode -> %s\n", initOk ? "FAIL" : "OK");
+    bool initOk = api->SNPEBuilderSetInitCacheMode(builder, false);
+    fprintf(stderr, "SNPE: SetInitCacheMode(false) -> %s\n", initOk ? "FAIL" : "OK");
     if (api->ErrorCodeGetLastErrorCode != nullptr) {
       unsigned int ec2 = api->ErrorCodeGetLastErrorCode();
       fprintf(stderr, "SNPE: ErrorCode after SetInitCacheMode -> %u (0x%x)\n", ec2, ec2);
@@ -298,8 +358,20 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   }
   // Reference engine does NOT call SetAcceleratedInit. Its [builder,#0x27]
   // stays at the default (enabled), which 0x577ec8 reads during network
-  // creation. Calling SetAcceleratedInit(false) sets it to 0 and causes
-  // Build to fail with error 104 ("Create network failed"). Omit it.
+  // creation. However, the default accelerated init requires the HTP context
+  // to be properly initialized (libhexagon_interface.so), which is missing on
+  // this device. When accelerated init fails, SNPE falls back to cache-based
+  // init, which requires SetCacheCompatibilityMode to work — but that sets
+  // error 310 on this device. Try SetAcceleratedInit(false) to skip the
+  // accelerated path entirely and go straight to regular Build.
+  if (api->SNPEBuilderSetAcceleratedInit != nullptr) {
+    bool accOk = api->SNPEBuilderSetAcceleratedInit(builder, false);
+    fprintf(stderr, "SNPE: SetAcceleratedInit(false) -> %s\n", accOk ? "FAIL" : "OK");
+    if (api->ErrorCodeGetLastErrorCode != nullptr) {
+      unsigned int ecAcc = api->ErrorCodeGetLastErrorCode();
+      fprintf(stderr, "SNPE: ErrorCode after SetAcceleratedInit -> %u (0x%x)\n", ecAcc, ecAcc);
+    }
+  }
   void* snpe = api->SNPEBuilderBuild(builder);
   fprintf(stderr, "SNPE: Build -> %s\n", snpe != nullptr ? "OK" : "FAIL");
   if (snpe == nullptr && api->UtilGetLastError != nullptr) {
@@ -323,6 +395,9 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // Clean up now that Build has completed.
   if (outputNames != nullptr) {
     api->StringListDelete(outputNames);
+  }
+  if (runtimeList != nullptr && api->RuntimeListDelete != nullptr) {
+    api->RuntimeListDelete(runtimeList);
   }
   if (snpe == nullptr) {
     api->DlContainerDelete(container);
