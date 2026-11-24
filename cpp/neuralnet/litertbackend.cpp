@@ -983,9 +983,12 @@ void freeInputBuffers(InputBuffers* buffers) { delete buffers; }
 
 void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, NNResultBuf** inputBufs,
                std::vector<NNOutput*>& outputs) {
-  // LiteRT's Qualcomm dispatch registers a handle's tensor buffers with the QNN context on
-  // every run. Two handles registering concurrently makes QNN reject the second as a
-  // duplicate memory handle, so runs are serialized.
+  // LiteRT's Qualcomm dispatch registers a handle's tensor buffers with the QNN
+  // context on every run. Two handles registering concurrently makes QNN reject
+  // the second as a duplicate memory handle, so runs are serialized.
+  //
+  // 实测不能把锁收窄到只包 Invoke：那样 QNN 会并发进入 delegate，直接挂死
+  // （120s 超时无输出）。输入准备/head 必须留在锁内。
   static std::mutex runMutex;
   std::lock_guard<std::mutex> runLock(runMutex);
 
