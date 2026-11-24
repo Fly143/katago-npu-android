@@ -1151,11 +1151,17 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     const auto tStage2 = clk::now();
     accInput += std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count();
     tMark = tStage2;
-    // 输入已经直接写进 interpreter 的张量内存（BufferSlot.host 就是它），这里只要
-    // Invoke。没有 managed buffer 的 lock/unlock，也没有 dispatch 的
-    // QnnMem_register/deRegister。
+    // 原版引擎（libkatago.so 0x11858c-0x1185d0）在每次 Invoke 之前都先调一次
+    // InterpreterAllocateTensors，然后才 Interpreter::Invoke，并且是多解释器循环。
+    // AllocateTensors 会让 QNN delegate 重新把张量缓冲区绑定到 NPU 上下文，
+    // 跳过它会让 delegate 沿用上一轮的绑定，NPU 侧可能因此多走一次重配置。
+    // 这里补上同样的调用，顺序与原版一致：AllocateTensors -> Invoke。
     {
       auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
+      if (api->AllocateTensors != nullptr &&
+          api->AllocateTensors(h->context->tfInterp) != 0) {
+        throw std::runtime_error("TFLite: TfLiteInterpreterAllocateTensors 失败");
+      }
       if (api->Invoke(h->context->tfInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterInvoke 失败");
       }
