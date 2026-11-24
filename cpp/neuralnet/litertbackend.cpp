@@ -237,6 +237,11 @@ struct TfApi {
   int (*TensorType)(const void*) = nullptr;
   TfQuantParams (*QuantParams)(const void*) = nullptr;
   void* (*PluginCreateDelegate)(const char**, const char**, size_t) = nullptr;
+  // TfLiteInterpreterOptionsSetUseNNAPI(bool)：启用 TFLite 内置的
+  // StatefulNnApiDelegate（NnApi/Hexagon 路径），对应原版引擎
+  // （libkatago.so 0x118407 创建 StatefulNnApiDelegate，从未使用
+  // QnnTFLiteDelegate）。
+  void (*OptionsSetUseNNAPI)(void*, bool) = nullptr;
   void (*InterpOptionsDelete)(void*) = nullptr;
   void (*InterpDelete)(void*) = nullptr;
   void (*ModelDelete)(void*) = nullptr;
@@ -308,6 +313,7 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   ok &= tfSym(api->hLib, "TfLiteModelCreateFromFile", &api->ModelCreateFromFile);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsCreate", &api->OptionsCreate);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsAddDelegate", &api->OptionsAddDelegate);
+  ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsSetUseNNAPI", &api->OptionsSetUseNNAPI);
   ok &= tfSym(api->hLib, "TfLiteInterpreterOptionsSetNumThreads", &api->OptionsSetNumThreads);
   ok &= tfSym(api->hLib, "TfLiteInterpreterCreate", &api->InterpCreate);
   ok &= tfSym(api->hLib, "TfLiteInterpreterAllocateTensors", &api->AllocateTensors);
@@ -396,10 +402,24 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
       fprintf(stderr, "LiteRT: delegate %s=%s\n", e.key, v);
     }
   }
-  ctx->tfDelegate = api->PluginCreateDelegate(keys.data(), vals.data(), keys.size());
-  if (ctx->tfDelegate == nullptr) {
-    fprintf(stderr, "LiteRT: QnnTFLiteDelegate 创建失败\n");
-    return false;
+  // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
+  // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
+  // 测量；默认仍是 QnnTFLiteDelegate。
+  const bool useNnApi = getenv("KATAGO_EXEC") != nullptr && strcmp(getenv("KATAGO_EXEC"), "nnapi") == 0;
+  if (useNnApi) {
+    if (api->OptionsSetUseNNAPI == nullptr) {
+      fprintf(stderr, "LiteRT: 当前 libtensorflowlite.so 没有 TfLiteInterpreterOptionsSetUseNNAPI\n");
+      return false;
+    }
+    ctx->tfDelegate = nullptr;
+    fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + StatefulNnApiDelegate（KATAGO_EXEC=nnapi）\n");
+  } else {
+    ctx->tfDelegate = api->PluginCreateDelegate(keys.data(), vals.data(), keys.size());
+    if (ctx->tfDelegate == nullptr) {
+      fprintf(stderr, "LiteRT: QnnTFLiteDelegate 创建失败\n");
+      return false;
+    }
+    fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + QnnTFLiteDelegate（KATAGO_EXEC=litert 可回退到 dispatch）\n");
   }
 
   ctx->tfModel = api->ModelCreateFromFile(graphPath.c_str());
@@ -408,7 +428,11 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     return false;
   }
   void* opts = api->OptionsCreate();
-  api->OptionsAddDelegate(opts, ctx->tfDelegate);
+  if (ctx->tfDelegate != nullptr) {
+    api->OptionsAddDelegate(opts, ctx->tfDelegate);
+  } else if (api->OptionsSetUseNNAPI != nullptr) {
+    api->OptionsSetUseNNAPI(opts, true);
+  }
   // 线程数与探针一致（探针用 4 能跑通，这里原来写 1）。可用 KATAGO_TFLITE_THREADS 覆盖。
   int tfThreads = 4;
   if (const char* e = getenv("KATAGO_TFLITE_THREADS")) {
