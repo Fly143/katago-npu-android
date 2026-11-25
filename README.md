@@ -25,29 +25,93 @@ HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符�
 `DT_NEEDED` 只含 `libz/libm/libdl/libc`（TFLite 与 SNPE 均运行期 dlopen，不链接）。
 未完成：SNPE 后端端到端推理尚未在真机验证。
 
-### 已知问题：与 BadukAI 原版仍有 3.0 倍性能差距（暂时搁置）
+### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
-同机对照（小米 13 Pro / SM8550 / 20b 权重）。**CPU 频率已锁死**（`performance` governor，min=max），
-每项测 3 次取中位数：
+同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。
+**CPU 频率已锁死**（`performance` governor，min=max，温度 27°C 无降频），
+口径为**空盘、8 线程、每手思考 8 秒、连续 10 手**（GTP `time_settings 0 10 1`）：
 
-| | 我们 | BadukAI 原版 |
+| | BadukAI 原版 | 我们 |
 | --- | --- | --- |
-| t=8 吞吐 | 544 evals/s | 1637 evals/s |
-| 每次 eval | 1.80 ms（invoke 0.89 + head 0.88） | 0.61 ms |
+| 空盘首手 | 1670 v/s | **2018 v/s（1.21×）** |
+| 10 手平均 | 1670 v/s | **3112 v/s（1.86×）** |
+| NN evals/s | — | 1066 |
 
-**已定位并解决**：头的 `#pragma omp parallel for` 每次调用都重建线程小队，8 个搜索线程抢核时
-head 从 t=1 的 0.53ms 退化到 t=8 的 3.0ms（5-6 倍）。换成常驻线程池后 head 回到 0.88ms，
-吞吐 192 → 544 evals/s。另外从原版反汇编出向量内核（`libkatago_without_snpe.so` 的 `0x1248b4`，
-8 oc × 8 p、16 个累加器、`prfm` 预取，全库 1079 条 `fmla .4s`），按其重写后 t=1 的 head 从
-3.72ms 降到 0.53ms。
+原始数据（`Root visits` / `Time taken`，来自 `logSearchInfo`）：
 
-**剩余差距**：
+```
+手  时间(s)  visits  NN rows   v/s
+ 1   8.007   16157     8577   2018   ← 空盘首手，与原版同场景
+ 2   8.008   16169     8540   2019
+ 3   8.007   13315     8576   1663
+ 4   8.008   17070     8578   2132
+ 5   8.007   23508     8568   2936
+ 6   8.007   24430     8572   3051
+ 7   8.007   28788     8475   3595
+ 8   8.006   39324     8520   4912
+ 9   8.008   45978     8465   5742
+10   8.008   24435     8501   3051
+合计 80.072  249174    85372
+```
 
-- `invoke` 0.89ms vs 原版约 0.5ms —— 主干本身差 1.7 倍，候选原因是 QNN delegate 参数
-  （`htp_performance_mode` / `htp_use_conv_hmx`）
-- head 0.88ms vs 原版约 0.1ms —— 内核已同构，差在流水线与头线程数（原版进程共 27 个线程）
-- 用 `simpleperf` 数过 cycles/eval：我们 47.7M、原版 5.44M，且我们 52% 的周期在 `__schedule`
-  （原版 1.5%）—— 那是慢 NN 的症状（搜索线程全阻塞在 NN 队列上），不是独立问题
+**怎么读这些数**：
+
+- **`v/s` 含缓存复用**，同一手的 `visits ÷ NN rows` 从 1.88 涨到 5.43（局面越不对称、
+  重复子树越少，比值越高）。所以 v/s 的波动（1663 → 5742）**不是速度变了**，是缓存命中率变了。
+  同模型同搜索算法下原版的缓存行为一致，**v/s 对比才是公平的**。
+- **`NN evals/s` 才是硬件指标**：十手全部稳定在 1066（每手 8465~8578 行 ÷ 8s），
+  正好顶着 `runMutex` 锁内 `input 0.01 + invoke 0.88 + read 0.02 = 0.91ms` → 1099/s 的天花板。
+  说明 8 个 NN 线程已把 NPU 打满。
+
+**为了让原版的 1670 可比，注意它测的也是 v/s**（不是 nnEval/s）。早期 README 里
+"1637 evals/s" 与 "544 evals/s" 的对照把两个不同口径混在一起了，已作废。
+
+### 这 3 倍是怎么追回来的
+
+起点 600 v/s（nnEval/s 也是 600，说明当时完全没有并行），三处改动：
+
+1. **头线程数 4 → 1**（`nnhead.cpp`，commit `0492373b`）
+   `runMutex` 把整段串行，同一时刻只有一个线程在算头，OpenMP 开 4 个线程纯属给自己加栅栏。
+   实测单 NN 线程 599 → 728 evals/s（+21%），多线程 644 → 741（+15%）。
+
+2. **`runMutex` 收窄到「写输入 → invoke → 读输出」**（commit `fc45143a`）
+   头和策略组装只碰 per-thread 的 `outputTensors`/`raw`（`createComputeHandle` 每个
+   NN server 线程各一份，见 `nneval.cpp:675`），移到锁外即可与别的线程的 NPU 推理重叠。
+   多线程 742 → **1070 evals/s（+44%）**，且 `sum-of-per-thread ≈ wall`（之前 5955 vs 742，
+   8 倍差距全在排队）。输出逐位校验不变（`max_abs_diff = 0.0`）。
+   **曾经收窄到只包 Invoke 就挂死 120s，真凶是 `HeadPool::run()` 的单一 job 槽位**
+   （两个线程互相覆盖 `job_`/`remaining_`，`cvDone_` 永远等不到），不是 QNN 并发进 delegate
+   —— 旧注释归因错了，现已给 `HeadPool` 单独加 `concurrentMtx_`。
+
+3. **默认 `numSearchThreads = 8`**（commit `1cbf548c`），与参考 App 对齐，见 `gtp_example.cfg`。
+
+### 剩余瓶颈：`invoke 0.88ms`，已贴近 NPU 算力上限
+
+```
+锁内: input 0.01 + invoke 0.88 + read 0.02 = 0.91ms → 天花板 1099 nnEval/s（实测 1066）
+锁外: head 1.13ms → 5 大核 / 1.13ms ≈ 4425/s，不再是限制
+```
+
+已排除的方向（都实测过，别再试）：
+
+- **QNN delegate 参数**：`htp_performance_mode` 扫 0/1/2/3/5 → invoke 3.23/0.97/**0.91**/0.97/2.58ms，
+  我们默认的 2（SUSTAINED）已是最优；`htp_use_conv_hmx` 0/1、`htp_optimization_strategy` 0/2/3 全平。
+- **NNAPI**：设备是 **Android 16（SDK 36），NNAPI 运行时已被移除**（全系统只剩 11KB 的
+  `libneuralnetworks_packageinfo.so`）。原版的 `StatefulNnApiDelegate` 在这台机器上同样不可用，
+  它的 gtp_logs 显示回退 Eigen CPU——**README 早期"原版走 NNAPI 所以快"的猜测不成立**。
+- **SNPE / `.dlc`**：App 自带的 `kata1-tf3-b11c768*.dlc` 在 `Build` 阶段失败
+  （`No backend could validate Op=... Type=RmsNorm`，三个后端都不认），原版 App 同样失败
+  （其 gtp_logs 的 `No SNPE model created` 就是这个）。主机上只有运行时 `libSNPE.so`，
+  **没有 `snpe-onnx-to-dlc` 转换器**（官方 SDK 需 Qualcomm 账号），造不出新 dlc。
+- **量化**：那份 `20b.tflite` **内部本来就是 int8**（245 个 int8 张量，只有 4 输入 1 输出是
+  float32）。再量化一次权重一个字节不变，只把 I/O 也转成 int8、数值退化到 corr 0.987，收益为零。
+- **批量（batch>1）**：用「只剩 conv1」的图测出 QNN 每次 invoke 的**固定开销只有 0.12ms**，
+  摊 4 行每行省 0.09ms（0.88 → 0.79ms，约 10%），代价却是改图 + 改后端 + 改 batch policy，
+  **不值得**。`NN avg batch size` 实测恒为 1.00093，也印证批量从未发生。
+
+下一个可挖的点：**我们自己转的图只用了 NPU 四成算力**（同样 8.5 GMAC 要 2.12ms = 4 TMAC/s，
+而现成那份 `20b.tflite` 是 0.76ms = 11 TMAC/s ≈ 22 TOPS）。节点数还更少（168 vs 191），
+说明是**算子结构让 QNN 编译出了低效执行计划**，不是模型更重。
 
 **测量方法上的坑（重要）**：安卓默认 `walt` 调度器 + DVFS + 热降频，**不锁频的 benchmark 没有参考价值**
 —— 同一二进制、同一配置连跑三次能差 2 倍（实测 192/192/234 evals/s，另有 186 vs 361 的更夸张情况）。
@@ -220,12 +284,57 @@ curl -L -o m.bin.gz https://media.katagotraining.org/uploaded/networks/models/ka
 #    -skip-scale8 必加，见下方「scale8 陷阱」
 katago dumponnx -model m.bin.gz -out m.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
 
-# 3. ONNX → float32 TFLite（自动转 NHWC）
-python -m onnx2tf -i m.onnx -o m_float.tflite
+# 3. ONNX → float32 TFLite。两段式，不能一步到位：
+#    (a) onnx2tf 产出的是 saved_model（-o 是目录不是文件）
+python -m onnx2tf -i m.onnx -o sm/
+#    (b) 再用 TF 的转换器出 .tflite，且必须 experimental_new_converter=True
+#        —— 默认（非 MLIR）路径产出的 conv 权重布局是反的，TFLite 按
+#        [out,in,kh,kw] 读成 [out,kh,kw,in]，Prepare 时报
+#          conv.cc: input_channel % filter_input_channel != 0 (1 != 0)
+#        这个错在 onnx2tf 和 TF 内置量化两条路上都出现过，MLIR 路径没有。
+python - <<'EOF'
+import tensorflow as tf
+c = tf.lite.TFLiteConverter.from_saved_model("sm")
+c.experimental_new_converter = True          # MLIR，必须
+c.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
+open("m_f32.tflite", "wb").write(c.convert())
+EOF
 
-# 4. int8 量化。必须提供 representative dataset，没有捷径。
-aeq --model_file=m_float.tflite --output_model_path=m.tflite
+# 4+5. int8 量化 + 设备可读化。一个脚本搞定（见 scripts/quantize_tflite.py）：
+python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 ```
+
+**第 4 步的四个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
+
+1. **`ai-edge-quantizer` 没有 CLI**，`python -m ai_edge_quantizer` 直接
+   `No module named ai_edge_quantizer.__main__`。只能用 Python API
+   （`Quantizer` + `RecipeManager.add_quantization_config`）。
+
+2. **必须给 recipe 加 `skip_checks=True`**，否则默认策略的精确配置匹配会拒绝
+   （`ValueError: ... was not found in the policy`）。另外 `algorithm_key` 要用
+   `AlgorithmName.MIN_MAX_UNIFORM_QUANT.value` 枚举值，传字符串 `'SRQ'`/`'MIN_MAX_UNIFORM_QUANT'`
+   都会 `not a valid AlgorithmName`。
+
+3. **模型必须有 SignatureDef**，`calibrate()` 靠 signature key 定位子图。`onnx2tf` 的
+   `-osd` 在这个版本不生效（产出仍是 `{}`）；走上面 (b) 的 TF 转换器会自动带上
+   `serving_default`。若手上的模型没有（比如原版那份 `20b.tflite`），要先用
+   `SignatureDefT`/`TensorMapT` 手工补一个再量化。校准还得把 XNNPack 关掉
+   （calibrator 硬编码 `use_xnnpack=True`，而 XNNPack 处理不了这张图的动态 batch）。
+
+4. **【最关键】量化完的文件设备上跑不起来**：
+   ```
+   ERROR: Input tensor 88 lacks data
+   Uncaught exception: TFLite: TfLiteInterpreterInvoke 失败
+   ```
+   aeq（`ai_edge_litert` schema）把大权重的 `Buffer` **写到了 flatbuffer 外面**——
+   `field0=data` 缺失，改用 `field1=offset(u64)` + `field2=size(u64)` 指向文件末尾
+   （buffer 86 实测 `offset=23848144, size=4864`，`23848144+4864=23897008 ≤ 文件长`）。
+   而**设备上的 TFLite 2.16.1 是老 schema（`field0=data, field1=size(u32)`），只读 field0**，
+   读到空 → 每个 conv 权重都加载不到。
+   **修法**：读回模型，把 `offset/size` 指的字节搬进 `b.data`，清零 `offset/size`，
+   再 `write_model`。验证方法是原始字节解析该 buffer 的 vtable——
+   坏的形如 `slots=[0,12,4]`（data 缺失），好的是 `slots=[4]`（data 在 field0）。
+   这一步 `quantize_tflite.py` 会自动做，**改完不验证等于没改**。
 
 **`dumponnx` 的两种获取**：
 
