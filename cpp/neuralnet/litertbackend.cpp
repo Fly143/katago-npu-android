@@ -393,7 +393,11 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // KATAGO_QNN_LOG 提高 QNN delegate 日志级别，用来查哪些算子被丢回 CPU
   // （HTP 不支持的算子每次都要 NPU↔CPU 全图同步，是 invoke 变慢的头号嫌疑）。
   const char* qlog = getenv("KATAGO_QNN_LOG");
-  std::vector<const char*> vals = {"htp", perf != nullptr ? perf : "2",
+  // KATAGO_QNN_BACKEND 覆盖后端（htp/cpu/gpu）。用来验证 HTP 是否真的在执行：
+  // 若 QNN-CPU 的 invoke 与 HTP 同量级，说明时间根本不在 NPU 上。
+  const char* qbe = getenv("KATAGO_QNN_BACKEND");
+  std::vector<const char*> vals = {qbe != nullptr ? qbe : "htp",
+                                   perf != nullptr ? perf : "2",
                                    qlog != nullptr ? qlog : "0"};
   // KATAGO_QNN_PROF=1 打开 QNN 的逐算子 profiling，用来定位 invoke 里
   // 到底哪个算子最贵（我们的主干比现成那份慢 2.5 倍，节点数反而更少）。
@@ -408,20 +412,31 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // delegate 库里还有这些键（从 libQnnTFLiteDelegate.so 的字符串里挖出来的），
   // 默认不传，用环境变量逐个试。htp_use_conv_hmx 最可疑：HMX 是骁龙 NPU 里
   // 专门跑卷积的硬件单元，不走它等于用通用单元。
-  static std::string optBuf[4];
+  static std::string optBuf[5];
   const struct { const char* env; const char* key; int slot; } extra[] = {
       {"KATAGO_HTP_HMX", "htp_use_conv_hmx", 0},
       {"KATAGO_HTP_OPT", "htp_optimization_strategy", 1},
       {"KATAGO_HTP_PREC", "htp_precision", 2},
       {"KATAGO_QNN_CACHE", "cache_dir", 3},
+      // 日志里 "HTP backend use fold relu: 0"。QNN 会把部分 RELU 物化成独立的
+      // q::ReluMinMax（图准备日志里被切 107 次），打开这个开关让它融进产生它的
+      // 内核：实测 invoke 1.41 -> 1.35ms（-4%）。可用环境变量覆盖回 0。
+      {"KATAGO_HTP_FOLD_RELU", "htp_use_fold_relu", 4},
   };
+  bool foldReluSeen = false;
   for (const auto& e : extra) {
     if (const char* v = getenv(e.env)) {
       optBuf[e.slot] = v;
       keys.push_back(e.key);
       vals.push_back(optBuf[e.slot].c_str());
       fprintf(stderr, "LiteRT: delegate %s=%s\n", e.key, v);
+      if (e.slot == 4) foldReluSeen = true;
     }
+  }
+  if (!foldReluSeen) {
+    optBuf[4] = "1";
+    keys.push_back("htp_use_fold_relu");
+    vals.push_back(optBuf[4].c_str());
   }
   // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐

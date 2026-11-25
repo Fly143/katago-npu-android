@@ -338,9 +338,38 @@ def strip_identity_quantize(path, out_path):
     del sg.operators[:]
     sg.operators.extend(keep)
 
+    # The stripped ops leave their output tensors behind (93 on the 20b trunk:
+    # 404 tensors of which only 311 are referenced, against the reference
+    # model's 307 with zero dead). Reindex and drop them.
+    used = set(sg.inputs) | set(sg.outputs)
+    for op in sg.operators:
+        used.update(t for t in op.inputs if t >= 0)
+        used.update(t for t in op.outputs if t >= 0)
+        used.update(getattr(op, "intermediates", None) or [])
+    kept_t = sorted(used)
+    remap = {old: new for new, old in enumerate(kept_t)}
+    n_dead = len(ts) - len(kept_t)
+    rf = lambda x: remap[x] if x >= 0 else x
+    sg.inputs = [rf(i) for i in sg.inputs]
+    sg.outputs = [rf(i) for i in sg.outputs]
+    for op in sg.operators:
+        op.inputs = [rf(i) for i in op.inputs]
+        op.outputs = [rf(i) for i in op.outputs]
+        if getattr(op, "intermediates", None):
+            op.intermediates = [rf(i) for i in op.intermediates]
+    sg.tensors = [ts[i] for i in kept_t]
+    if model.signatureDefs:
+        for sd in model.signatureDefs:
+            for mm in (sd.inputs or []):
+                mm.tensorIndex = rf(mm.tensorIndex)
+            for mm in (sd.outputs or []):
+                mm.tensorIndex = rf(mm.tensorIndex)
+
     tfl_flatbuffer_utils.write_model(model, out_path)
-    print("strip: removed %d identity QUANTIZE (%d -> %d ops)"
-          % (removed, removed + len(keep), len(keep)))
+    print("strip: removed %d identity QUANTIZE + %d dead tensors "
+          "(%d -> %d ops, %d -> %d tensors)"
+          % (removed, n_dead, removed + len(keep), len(keep),
+             len(kept_t) + n_dead, len(kept_t)))
     return removed
 
 
