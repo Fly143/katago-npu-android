@@ -8,15 +8,16 @@
 
 ## 状态
 
-**开发中，尚不可用。** 当前仓库 = 上游 v1.18.2 完整快照 + 新增后端骨架，构建链尚未在真机验证。
+**真机可用，已反超原版。** 当前仓库 = 上游 v1.18.2 完整快照 + LiteRT/QNN、SNPE、Eigen 三后端，
+小米 13 Pro（SM8550）实测：**引擎 + App 内置 20b 权重 = 2018/3112 v/s，原版 1670**（见下「性能」）。
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
-| 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 已实现，真机实测跑通（不再用 LiteRT） |
+| 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
 | 3 | SNPE 后端（`.dlc`，HTP v73） | 自建 `snpebackend.cpp` 已补全为完整实现，编译链接通过；端到端推理待真机验证 |
-| 4 | 性能调优 | 部分完成，仍有 3.0 倍差距，见下 |
+| 4 | 性能调优 | 引擎 + 内置权重已反超原版；自研量化 691 evals/s（参考 1070），差距定位见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
@@ -109,9 +110,69 @@ HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符�
   摊 4 行每行省 0.09ms（0.88 → 0.79ms，约 10%），代价却是改图 + 改后端 + 改 batch policy，
   **不值得**。`NN avg batch size` 实测恒为 1.00093，也印证批量从未发生。
 
-下一个可挖的点：**我们自己转的图只用了 NPU 四成算力**（同样 8.5 GMAC 要 2.12ms = 4 TMAC/s，
-而现成那份 `20b.tflite` 是 0.76ms = 11 TMAC/s ≈ 22 TOPS）。节点数还更少（168 vs 191），
-说明是**算子结构让 QNN 编译出了低效执行计划**，不是模型更重。
+### 自研量化（官网 20b → int8）：691 evals/s，差距已定位到卷积内核
+
+自己转的 20b int8 全链路跑通后（转换链条见下文），性能演进与对照：
+
+| 阶段 | invoke | nnEval/s |
+| --- | --- | --- |
+| float32 | 2.64 ms | ~364 |
+| 只量 CONV 的 int8 | 2.23 ms | — |
+| 全算子 int8 | 1.41 ms | 663 |
+| **+ `htp_use_fold_relu=1`（已设为默认）** | **1.35 ms** | **691** |
+| 参考模型（老 App 的 `20b.tflite`） | 0.88 ms | 1070 |
+
+**成本拆解**（靠「插 44 个 MUL = +0.05ms」「删 21 个 ADD = −0.04ms」这类标定实验反推）：
+
+```
+固定开销（conv1-only 图实测）       0.12 ms
+~133 个元素级算子（ADD/MUL/...）    ~0.20 ms   （每个 ~1.5 µs，很便宜）
+48 个 CONV_2D                      ~1.09 ms   （每个 22.7 µs）
+参考模型的卷积（同法倒推）                    （每个 ~13 µs）
+```
+
+**剩下的 1.75 倍全在卷积内核里**——节点数（181 vs 191，我们更少）、内存流量（12.2 vs
+10.2 MB）、量化方案都已逐项排除。
+
+**参考模型的量化方式没有任何秘密**，方案与我们逐项相同（int8 激活 / per-channel int8 权重 /
+int32 bias / per-tensor 输出 scale），而且它的 flatbuffer 就是 TFLite 官方标准流程的教科书形态：
+
+- float32 输入 ×4、输出 ×1 + 图内 `QUANTIZE×4 / DEQUANTIZE×1`
+  = `tf.lite.TFLiteConverter` 全整数量化的**默认输出**（`optimizations=[DEFAULT]` +
+  `representative_dataset`，不改 `inference_input_type` 就是浮点 I/O）；
+- metadata 只有 `min_runtime_version`（官方转换器写的），无 signatureDef、无动态 shape。
+
+**它快的根源是网络本身不同，不是量化工具**：
+
+| | 参考模型 | 我们（官网 kata1-20b） |
+| --- | --- | --- |
+| 模型名 | `swa_model`（自家 TF 管线） | `g170-b20c256x2-s5303129600-d1228401921` |
+| 参数量 | **24.92 M**（全部活权重，0 死数据） | **23.41 M**（dumponnx 报 23,483,463 ✓） |
+| 3 处全局池化 | **空间金字塔**：MAX_POOL 19→10→5→3→2 + 15×`[64,3,3,64]` 小卷积 | ReduceSum/ReduceMax 直接归约 |
+| norm 位置 | 挂在卷积输出上（bias 折进 conv，relu 落在**常量** MUL 上，全尺寸 ADD 仅 21 个） | 挂在残差流上（42 个全尺寸 ADD） |
+| 切通道 | STRIDED_SLICE 先切 192/64 再做小卷积 | 直接全通道卷积 |
+
+两边描述符却写着同一个名字——**参数量与结构都对不上，根本不是同一个网络**。
+
+**已排除的方向（每条都有实测数据，别再试）**：
+
+- **QNN delegate 参数**：`htp_performance_mode` 0/1/2/3/5、`htp_use_conv_hmx`、
+  `htp_optimization_strategy` 0/2/3、`htp_precision` 0/1/2 全平；只有
+  `htp_use_fold_relu=1` 有效（−4%，已默认）。
+- **阻塞等待**：invoke 期间线程 CPU 时间 = 墙钟（两边都是），不是在等 DSP 返回。
+- **CPU fallback**：181/181 委托、1 分区，QNN 日志开到 level 4 无任何 fallback 字样。
+- **节点数 / 流量 / 量化粒度**：均逐项比对，一致或我们更少。
+- **图结构改写**（每项都验证数值等价后实测）：归约→池化、摘 93 个空 QUANTIZE、
+  死张量 404→311 剪枝、清 173 个动态 `shape_signature`、清 signatureDefs/hasRank、
+  关每次 `AllocateTensors`、norm 折进卷积、relu 从 ADD 挪到 mask-MUL —— **全部无变化**；
+  删 21 个 norm1 bias ADD 只值 0.04 ms；反向插 44 个 `MUL(1.0)+RELU` 对齐老模型形态
+  反而 +0.05 ms（元素级算子在 int8 下本来就便宜）。
+- **QNN tiling 警告**：两边一样多（148 vs 144），不是我们独有的问题。
+- **工具**：QNN `profiling=1` 需要 delegate 没装的 reporter；本机 simpleperf 事件全被禁；
+  QNN CPU 后端 `delegate application failure`——**三条看内部的路都断了**。
+
+**再往下只能看 QNN 编译器内部**：用 Qualcomm QNN SDK 的 `qnn-context-binary-generator`
+离线编译两个模型、对比算子映射（需要 Qualcomm 开发者账号）。
 
 **测量方法上的坑（重要）**：安卓默认 `walt` 调度器 + DVFS + 热降频，**不锁频的 benchmark 没有参考价值**
 —— 同一二进制、同一配置连跑三次能差 2 倍（实测 192/192/234 evals/s，另有 186 vs 361 的更夸张情况）。
@@ -345,6 +406,7 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
    | 不量化（float32） | 2.64 ms | — |
    | 只量 CONV | 2.23 ms | corr **0.99691**，mean_abs 0.078 |
    | **全算子** | **1.41 ms** | corr **0.99088**，mean_abs 0.137 |
+   | 全算子 + `htp_use_fold_relu=1`（引擎已默认） | **1.35 ms** | 同上 |
    | 参考模型（全 int8） | 0.88 ms | — |
 
    **全算子快 1.58 倍，代价是 corr 掉 0.006。** 参考模型本身就是全 int8，所以这个量级
