@@ -82,11 +82,18 @@ def build_recipe(quantizer):
         "compute_precision": ComputePrecision.INTEGER,
         "weight_tensor_config": {
             "num_bits": 8, "granularity": QuantGranularity.CHANNELWISE,
-            "dtype": TensorDataType.INT,
+            "dtype": TensorDataType.INT, "symmetric": True,
             "algorithm_key": AlgorithmName.MIN_MAX_UNIFORM_QUANT.value},
         "activation_tensor_config": {
             "num_bits": 8, "granularity": QuantGranularity.CHANNELWISE,
             "dtype": TensorDataType.INT,
+            # ASYMMETRIC activations (zeroPoint != 0). The default symmetric
+            # choice gives every conv input/output zp=0, which for ReLU'd
+            # (non-negative) data wastes half the int8 range -- coarser scale
+            # (accuracy) and a different HTP kernel path than the reference
+            # model, whose conv inputs all sit at zp=-128. Weights stay
+            # symmetric, which is the TFLite convention for both.
+            "symmetric": False,
             "algorithm_key": AlgorithmName.MIN_MAX_UNIFORM_QUANT.value},
         # The default policy only allows an exact list of config combinations;
         # ours matches none of them. Without this the very first
