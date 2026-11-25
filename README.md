@@ -171,8 +171,68 @@ int32 bias / per-tensor 输出 scale），而且它的 flatbuffer 就是 TFLite 
 - **工具**：QNN `profiling=1` 需要 delegate 没装的 reporter；本机 simpleperf 事件全被禁；
   QNN CPU 后端 `delegate application failure`——**三条看内部的路都断了**。
 
-**再往下只能看 QNN 编译器内部**：用 Qualcomm QNN SDK 的 `qnn-context-binary-generator`
-离线编译两个模型、对比算子映射（需要 Qualcomm 开发者账号）。
+### 逐算子 profiling：差距不在卷积，在没被融合的全张量 RELU
+
+上面"三条看内部的路都断了"是当时的状态，后来找到了第四条路——**不需要 Qualcomm 账号**：
+
+**QAIRT（QNN）SDK 社区版有免登录直链**（sherpa 文档给的，1.4 GB，23 MB/s 下完）：
+
+```
+https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.40.0.251030/v2.40.0.251030.zip
+```
+
+包里 QNN 工具、SNPE 工具（含 `snpe-onnx-to-dlc`，补上阶段 3 缺的转换器）、aarch64-android 版
+`qnn-net-run`/`qnn-profile-viewer`、hexagon-v66~v81 skel 全齐。解压到 `D:\DS\tools\qairt\`。
+
+**从 .tflite 到逐算子 cycle 的完整链条**（每一步都踩过坑，脚本在 `D:\DS\tools\qairt\work\`）：
+
+```
+1. int8 tflite → f32        dequant_tflite.py
+   （aeq 出来的 per-channel int8 转不了 onnx；顺带补空 shape 字段——
+     原始 20b.tflite 里就有 shape 缺失的张量，TFLite 容忍但转换器不容忍）
+2. tflite → onnx            tflite2onnx 0.4.1 + 四个补丁
+   · fakeBroadcast 同名 helper 张量撞车 → 每次调用唯一命名（site-packages/op/binary.py）
+   · 无 DIV 支持（opcode 42）→ 加进 TypeMapping
+   · PAD 的 pads 常量被多个 PAD 共享，第二次进来 shape 已被摊平 → 加幂等守卫（op/padding.py）
+   · strided_slice 的 ends 带 TFLite mask 语义（0/22 = "到头"），ONNX 无 mask →
+     按声明的输出形状重建 ends（否则 dim0 切成 [0:0]，形状推断直接失败）
+   —— QAIRT Windows 包的 tflite 前端根本不能用：它继承 relay 前端，要 tvm_runtime.dll，
+     而这个包只带了 Linux 的 libtvm.so（45 MB），没带 Windows dll
+3. onnx → QNN                qnn-onnx-converter（ONNX 前端不 import tvm）
+   → model.cpp + model.bin（tar，内含 *.raw 权重）
+4. 编 aarch64-android 模型库  build_model_so.py
+   （qnn-model-lib-generator 在 Windows 上写死 is_available()=Linux 且用 `export`，
+     直接用 NDK clang 手动复刻 Android.mk：4 个 cpp + 每个 .raw 用
+     llvm-objcopy -I binary 转 .o——输入路径必须是 obj/binary/X.raw，
+     符号名 _binary_obj_binary_X_raw_start 才和生成的 cpp 对得上）
+5. 设备上跑                 qnn-net-run --profiling_level detailed
+   · skel 必须是 **v73**（SM8550 = 8 Gen 2 = Hexagon V73，不是 V75！用错直接 Device Creation failure）
+   · qnn-profile-viewer → CSV（含每个 OpId 的 CYCLES 硬件计数器）
+```
+
+**结论（每模型 20 次推理，取硬件 cycle 计数）**：
+
+| | 我们 | 老模型 |
+| --- | --- | --- |
+| **卷积（含融合块）总 cycles** | **3.01 M** | **2.96 M** ← 差 1.6%，**卷积没问题** |
+| 独立 RELU | **1.93 M**（48 个，均 40K） | 1.22 M（86 个，均 **14K**） |
+| **≥50K cycle 的独立元素级算子** | **25 个 = 2.13 M** | **8 个 = 0.53 M** |
+| 总 cycles | **6.23 M** | **4.97 M**（我们 +25%） |
+
+**差距几乎全部来自"没被融合的全张量元素级算子"**（2.13M − 0.53M = 1.60M ≈ 总差 1.26M），
+卷积贡献 ≈ 0。**这修正了本文档早先"我们的卷积内核慢 1.75 倍"的错误归因**——那是用
+"invoke 减去估算的元素级开销"倒推的，把元素级的成本错记到了卷积头上。
+
+**根因是结构**：看老模型的算子名就明白——`swa_model_add_36_Conv2D_64_mul_49_add_36_ReadVariableOp1`
+是 QNN 融合出的一个块（add+conv+mul+add 同一内核）。它的 norm 是
+`CONV → MUL(scale)+RELU`，relu 紧贴卷积 → 融进去；我们的 norm1 是
+`残差 → ADD(bias)+RELU → MUL(mask) → CONV`，**relu 前面是 ADD、后面隔着 mask-MUL，
+两边都接不上，QNN 只能单开内核**——每个 ≈92K cycle（19×19×256 = 92416 元素 ≈ 1 cycle/元素，
+整张量读写一遍）。这与引擎里的观测吻合：图准备日志 `q::ReluMinMax` 被切 **107 次**，老模型 **0 次**。
+
+注意本实验是 **f32**（per-channel int8 转不了 onnx，只能反量化后比），引擎跑的是 int8——
+int8 下 RELU 更便宜（引擎里 `fold_relu` 只省 4% 就是这个原因），所以结论要在 int8 下复测确认
+（`qnn-onnx-converter --algorithms minmax --input_list ...` 可以在 QNN 层面直接量化）。
 
 **测量方法上的坑（重要）**：安卓默认 `walt` 调度器 + DVFS + 热降频，**不锁频的 benchmark 没有参考价值**
 —— 同一二进制、同一配置连跑三次能差 2 倍（实测 192/192/234 evals/s，另有 186 vs 361 的更夸张情况）。

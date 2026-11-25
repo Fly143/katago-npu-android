@@ -399,11 +399,12 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   std::vector<const char*> vals = {qbe != nullptr ? qbe : "htp",
                                    perf != nullptr ? perf : "2",
                                    qlog != nullptr ? qlog : "0"};
-  // KATAGO_QNN_PROF=1 打开 QNN 的逐算子 profiling，用来定位 invoke 里
-  // 到底哪个算子最贵（我们的主干比现成那份慢 2.5 倍，节点数反而更少）。
-  if (getenv("KATAGO_QNN_PROF") != nullptr) {
+  // KATAGO_QNN_PROF 打开 QNN 逐算子 profiling，值就是 profiling 级别：
+  // 1=BASIC（只有 create/reset/free，没有逐算子数据），2=DETAILED（逐算子耗时），
+  // 3=DIAGNOSTIC。输出走 QNN logger，要配合 KATAGO_QNN_LOG>=3 才看得到。
+  if (const char* prof = getenv("KATAGO_QNN_PROF")) {
     keys.push_back("profiling");
-    vals.push_back("1");
+    vals.push_back(*prof ? prof : "1");
   }
   if (!skelDir.empty()) {
     keys.push_back("skel_library_dir");
