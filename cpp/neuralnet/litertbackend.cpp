@@ -504,16 +504,53 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     fprintf(stderr, "LiteRT: TFLite AllocateTensors 失败\n");
     return false;
   }
+
+  // 可选快图 <base>_maskless.tflite：满盘（mask 全非零）时主图的 43 个掩码乘法
+  // 全是恒等变换，换快图省掉它们 invoke 0.95 -> 0.81ms（老模型 0.88）。
+  // 文件不存在、或 I/O 张量名与主图对不上（handle 绑定时再验一次），都退回单图。
+  {
+    const std::string suffix = ".tflite";
+    std::string fastPath = graphPath;
+    if (fastPath.size() > suffix.size() &&
+        fastPath.compare(fastPath.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      fastPath = fastPath.substr(0, fastPath.size() - suffix.size()) + "_maskless.tflite";
+      struct stat st;
+      if (stat(fastPath.c_str(), &st) == 0) {
+        ctx->tfModelFast = api->ModelCreateFromFile(fastPath.c_str());
+        if (ctx->tfModelFast != nullptr) {
+          void* optsFast = api->OptionsCreate();
+          if (ctx->tfDelegate != nullptr) api->OptionsAddDelegate(optsFast, ctx->tfDelegate);
+          api->OptionsSetNumThreads(optsFast, tfThreads);
+          if (getenv("KATAGO_NO_XNNPACK") != nullptr && api->OptionsSetUseXNNPACK != nullptr)
+            api->OptionsSetUseXNNPACK(optsFast, false);
+          ctx->tfInterpFast = api->InterpCreate(ctx->tfModelFast, optsFast);
+          if (ctx->tfInterpFast != nullptr && api->AllocateTensors(ctx->tfInterpFast) == 0) {
+            fprintf(stderr, "LiteRT: maskless fast graph loaded %s\n", fastPath.c_str());
+          } else {
+            fprintf(stderr, "LiteRT: maskless fast graph init failed, disabled\n");
+            if (ctx->tfInterpFast != nullptr && api->InterpDelete != nullptr)
+              api->InterpDelete(ctx->tfInterpFast);
+            ctx->tfInterpFast = nullptr;
+            if (api->ModelDelete != nullptr) api->ModelDelete(ctx->tfModelFast);
+            ctx->tfModelFast = nullptr;
+          }
+        }
+      }
+    }
+  }
+
   logLine(logger, "LiteRT: 执行层 = TFLite interpreter + QnnTFLiteDelegate"
                       "（KATAGO_EXEC=litert 可回退到 dispatch）");
   return true;
 }
 
-void createSlot(ComputeContext* ctx, int index, bool isInput, BufferSlot& slot) {
+void createSlot(ComputeContext* ctx, int index, bool isInput, BufferSlot& slot,
+                void* interpOverride = nullptr) {
   // TFLite 的 interpreter 张量内存本来就是 host 可寻址的：直接拿来用，
   // 不需要 managed buffer / lock / requirements 那一套。
   auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
-  void* t = isInput ? api->GetIn(ctx->tfInterp, index) : api->GetOut(ctx->tfInterp, index);
+  void* interp = interpOverride != nullptr ? interpOverride : ctx->tfInterp;
+  void* t = isInput ? api->GetIn(interp, index) : api->GetOut(interp, index);
   if (t == nullptr) throw std::runtime_error("TFLite: 张量取不到");
   slot.elementType = (TfElementType)api->TensorType(t);
   slot.size = api->TensorByteSize(t);
@@ -823,10 +860,14 @@ void freeComputeContext(ComputeContext* computeContext) {
   // 否则 interpreter 析构时还会访问已经没了的 delegate）。
   if (computeContext->tfApi != nullptr) {
     auto* api = reinterpret_cast<TfApi*>(computeContext->tfApi);
+    if (computeContext->tfInterpFast != nullptr && api->InterpDelete != nullptr)
+      api->InterpDelete(computeContext->tfInterpFast);
     if (computeContext->tfInterp != nullptr && api->InterpDelete != nullptr)
       api->InterpDelete(computeContext->tfInterp);
     if (computeContext->tfDelegate != nullptr && api->DelegateDelete != nullptr)
       api->DelegateDelete(computeContext->tfDelegate);
+    if (computeContext->tfModelFast != nullptr && api->ModelDelete != nullptr)
+      api->ModelDelete(computeContext->tfModelFast);
     if (computeContext->tfModel != nullptr && api->ModelDelete != nullptr)
       api->ModelDelete(computeContext->tfModel);
   }
@@ -992,6 +1033,41 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
       createSlot(context, i, false, slot);
       h->outputs.push_back(slot);
     }
+
+    // 快图槽位。两张图同源转换，I/O 张量名应当逐个一致——对不上就禁用快图，
+    // 宁可慢也不能把输入写错张量。getOutput 里靠 O(1) swap 在两组之间切换。
+    if (context->tfInterpFast != nullptr) {
+      const int nIn = (int)tfApi->GetInCount(context->tfInterp);
+      bool namesOk = (int)tfApi->GetInCount(context->tfInterpFast) == nIn &&
+                     (int)tfApi->GetOutCount(context->tfInterpFast) == numOutputs;
+      for (int i = 0; namesOk && i < nIn; i++) {
+        const char* a = tfApi->TensorName(tfApi->GetIn(context->tfInterp, i));
+        const char* b = tfApi->TensorName(tfApi->GetIn(context->tfInterpFast, i));
+        if (a == nullptr || b == nullptr || strcmp(a, b) != 0) namesOk = false;
+      }
+      for (int i = 0; namesOk && i < numOutputs; i++) {
+        const char* a = tfApi->TensorName(tfApi->GetOut(context->tfInterp, i));
+        const char* b = tfApi->TensorName(tfApi->GetOut(context->tfInterpFast, i));
+        if (a == nullptr || b == nullptr || strcmp(a, b) != 0) namesOk = false;
+      }
+      if (namesOk) {
+        for (int i = 0; i < nIn; i++) {
+          BufferSlot s;
+          createSlot(context, i, true, s, context->tfInterpFast);
+          h->inputsFast.push_back(s);
+        }
+        for (int i = 0; i < numOutputs; i++) {
+          BufferSlot s;
+          createSlot(context, i, false, s, context->tfInterpFast);
+          h->outputsFast.push_back(s);
+        }
+        h->hasFastModel = true;
+        if (logger != nullptr)
+          logLine(logger, "LiteRT: maskless fast graph bound (I/O names match)");
+      } else {
+        fprintf(stderr, "LiteRT: maskless fast graph I/O names differ; fast path disabled\n");
+      }
+    }
   }
 
   h->raw.assign(kRawOutputs, 0.0f);
@@ -1143,6 +1219,29 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       }
     }
 
+    // 满盘派发：mask 第 0 通道全非零（19×19 满盘恒真）时，主图里那 43 个掩码
+    // 乘法全是恒等变换，换到免掩码快图省 0.14ms（0.95 -> 0.81，老模型 0.88）。
+    // 小棋盘有 0 就留在主图，数值与单图路径逐位一致。swap 是 O(1)，
+    // 下面所有写入点因此完全不需要知道有两套图。
+    if (h->hasFastModel) {
+      const size_t areaF = (size_t)h->nnXLen * (size_t)h->nnYLen;
+      const size_t nchF = (size_t)h->numSpatialFeatures;
+      bool allValid = true;
+      for (size_t i = 0; i < areaF; i++) {
+        if ((h->useNHWC ? spatial[i * nchF] : spatial[i]) == 0.0f) {
+          allValid = false;
+          break;
+        }
+      }
+      if (allValid != h->fastActive) {
+        h->inputs.swap(h->inputsFast);
+        h->outputs.swap(h->outputsFast);
+        h->fastActive = allValid;
+      }
+    }
+    void* activeInterp =
+        h->fastActive ? h->context->tfInterpFast : h->context->tfInterp;
+
     // A tensor the accelerator owns has no host mapping; those are the dangling inputs an
     // export can leave behind, already bound by the runtime. Writing would throw.
     if (h->inputs[h->spatialInputIdx].host != nullptr) {
@@ -1258,10 +1357,10 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
       const bool skipAlloc = getenv("KATAGO_NO_ALLOC_PER_INVOKE") != nullptr;
       if (!skipAlloc && api->AllocateTensors != nullptr &&
-          api->AllocateTensors(h->context->tfInterp) != 0) {
+          api->AllocateTensors(activeInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterAllocateTensors 失败");
       }
-      if (api->Invoke(h->context->tfInterp) != 0) {
+      if (api->Invoke(activeInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterInvoke 失败");
       }
       clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);

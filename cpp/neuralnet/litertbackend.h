@@ -94,6 +94,12 @@ struct ComputeContext {
   void* tfDelegate = nullptr; // TfLiteDelegate*
   void* tfLib = nullptr;      // dlopen 原生 libtensorflowlite.so 的句柄
 
+  // 可选的免掩码快图（<base>_maskless.tflite）。满盘时主图里 43 个掩码乘法全是
+  // 恒等变换（mask 全 1），跳过它们 invoke 0.95 -> 0.81ms；小棋盘仍走主图，
+  // 数值逐位一致。文件不存在就保持单图行为。
+  void* tfModelFast = nullptr;   // TfLiteModel*
+  void* tfInterpFast = nullptr;  // TfLiteInterpreter*
+
 
   // Board size is not in ModelDesc: the engine passes it in per context, so the
   // context owns it and handles read it back from there.
@@ -165,6 +171,12 @@ struct ComputeHandle {
 
   std::vector<BufferSlot> inputs;
   std::vector<BufferSlot> outputs;
+  // 快图的槽位。getOutput 里按当前棋盘是否满盘在两组之间 O(1) swap——
+  // 写入/读取代码完全不用知道有两套图。绑定时按张量名校验，对不上就禁用快图。
+  std::vector<BufferSlot> inputsFast;
+  std::vector<BufferSlot> outputsFast;
+  bool hasFastModel = false;   // 快图已加载且 I/O 张量名校验通过
+  bool fastActive = false;     // 当前这轮是否正在用快图
 
   // Host-side scratch, sized once at handle creation.
   std::vector<float> raw;     // kRawOutputs
