@@ -483,15 +483,26 @@ int headNumThreads() {
       const int v = atoi(e);
       if (v > 0) return v;
     }
-    // 核数的一半，夹在 [2,4]。SM8550（8 核）-> 4，实测最优档：
-    // t=8 时 4 线程 159 evals/s（1 线程 85、2 线程 99、6 线程 128、8 线程 108）；
-    // t=2 时 4 线程 276 evals/s。搜索线程数由 App 界面决定，这个策略对
-    // 2/4/8 三种都落在最优点附近，不需要知道具体值。
-    const unsigned hw = std::thread::hardware_concurrency();
-    int v = (int)hw / 2;
-    if (v < 2) v = 2;
-    if (v > 4) v = 4;
-    return v;
+    // 默认 1，不是「核数/2」。
+    //
+    // runMutex 把 input→invoke→read→head 整段串行，同一时刻只有一个线程
+    // 在算头，OpenMP 在这里没有可 exploiting 的并行度，多开的线程只在栅栏上
+    // 自旋。19x19 的头本身太小，同步开销盖过并行收益。
+    //
+    // 实测（20b / SM8550 / 锁频 / 100 次迭代取中位）：
+    //   单 NN 线程:  1 线程 721 evals/s (head 0.57ms)
+    //                2 线程 640 (0.70ms)
+    //                4 线程 600 (0.78ms)   ← 旧默认，最差
+    //                6 线程 635 (0.68ms)
+    //                8 线程 624 (0.71ms)
+    //   多 NN 线程:  1 线程 741 evals/s
+    //                2 线程 623
+    //                4 线程 644            ← 旧默认
+    // 1 线程在两种配置下都赢 15-20%。旧注释里「4 线程最优（t=8 时 159
+    // evals/s）」是 invoke 还在 1.5ms 时代的数，已经不成立。
+    //
+    // 若将来把 runMutex 收窄、让多个头并行，这个值需要重新测。
+    return 1;
   }();
   return n;
 }
