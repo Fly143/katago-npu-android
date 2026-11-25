@@ -3,6 +3,7 @@
 #ifdef USE_LITERT_BACKEND
 
 #include <chrono>
+#include <time.h>   // clock_gettime(CLOCK_THREAD_CPUTIME_ID)
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1068,6 +1069,9 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   // 每 64 次打一行汇总，避免日志淹没真正的搜索输出。
   using clk = std::chrono::steady_clock;
   static std::atomic<long long> accInput{0}, accInvoke{0}, accRead{0}, accHead{0};
+  // invoke 的墙钟时间里有多少是本线程真在算、多少是在等 NPU 返回。
+  // CLOCK_THREAD_CPUTIME_ID 只累计本线程 CPU 时间；两者之差就是等待。
+  static std::atomic<long long> accInvokeCpu{0};
   static std::atomic<long long> nCalls{0};
   const auto tRowBegin = clk::now();
   auto tMark = tRowBegin;
@@ -1234,6 +1238,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // delegate 随后报 "Input tensor N lacks data"。KATAGO_NO_ALLOC_PER_INVOKE=1 关掉。
     {
       auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
+      struct timespec c0, c1;
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
       const bool skipAlloc = getenv("KATAGO_NO_ALLOC_PER_INVOKE") != nullptr;
       if (!skipAlloc && api->AllocateTensors != nullptr &&
           api->AllocateTensors(h->context->tfInterp) != 0) {
@@ -1242,6 +1248,10 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       if (api->Invoke(h->context->tfInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterInvoke 失败");
       }
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+      const long long cpuUs =
+          (long long)(c1.tv_sec - c0.tv_sec) * 1000000LL + (c1.tv_nsec - c0.tv_nsec) / 1000;
+      accInvokeCpu.fetch_add(cpuUs, std::memory_order_relaxed);
     }
     const auto tStage3 = clk::now();
     accInvoke.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count(),
@@ -1352,11 +1362,15 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       const double k = 64.0 * 1000.0;
       const long long ni = accInput.exchange(0, std::memory_order_relaxed);
       const long long nv = accInvoke.exchange(0, std::memory_order_relaxed);
+      const long long nc = accInvokeCpu.exchange(0, std::memory_order_relaxed);
       const long long nr = accRead.exchange(0, std::memory_order_relaxed);
       const long long nh = accHead.exchange(0, std::memory_order_relaxed);
+      // invoke_cpu 是 invoke 墙钟里本线程真在算的部分，差值 = 等 NPU。
+      // invoke_cpu << invoke  -> 卡在 NPU（图本身慢）
+      // invoke_cpu ≈ invoke  -> 卡在 CPU（我们或 QNN 的 CPU 侧代码）
       fprintf(stderr,
-              "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms read=%.2fms head=%.2fms total=%.2fms\n",
-              ni / k, nv / k, nr / k, nh / k,
+              "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms (cpu %.2fms) read=%.2fms head=%.2fms total=%.2fms\n",
+              ni / k, nv / k, nc / k, nr / k, nh / k,
               (ni + nv + nr + nh) / k);
       nCalls.store(0, std::memory_order_relaxed);
     }
