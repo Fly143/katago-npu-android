@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <atomic>
 #include <sched.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -1035,17 +1036,29 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   // context on every run. Two handles registering concurrently makes QNN reject
   // the second as a duplicate memory handle, so runs are serialized.
   //
-  // 实测不能把锁收窄到只包 Invoke：那样 QNN 会并发进入 delegate，直接挂死
-  // （120s 超时无输出）。输入准备/head 必须留在锁内。
+  // 锁的范围是「写输入 → AllocateTensors → Invoke → 读输出」——这四步都碰
+  // context->tfInterp（所有 NN 线程共享一份）。之后的头计算只碰 h 自己的
+  // outputTensors / raw（createComputeHandle 每个 NN server 线程各一份，
+  // 见 nneval.cpp:675），所以可以放到锁外与别的线程的 NPU 推理重叠。
+  //
+  // 历史教训：曾经把锁收到只包 Invoke 就挂死 120s。当时归因给 QNN 并发进
+  // delegate，实际原因是 HeadPool::run 用了单个 job 槽位，并发调用互相覆盖
+  // job_ / remaining_，cvDone_ 永远等不到。那个问题现在由
+  // HeadPool::concurrentMtx_ 单独解决，与本锁无关。
+  //
+  // 不能收得比「写输入」更窄：输入缓冲区是解释器的张量内存，写到一半被别的
+  // 线程 Invoke 掉，QNN 会拿到撕裂的输入。
   static std::mutex runMutex;
-  std::lock_guard<std::mutex> runLock(runMutex);
+  // defer_lock：校验阶段不碰解释器，不用锁；真正的加锁在行循环里，
+  // 覆盖「写输入 → invoke → 读输出」，读完立刻放开让头在锁外跑。
+  std::unique_lock<std::mutex> runLock(runMutex, std::defer_lock);
 
   // 分段计时：一次推理的耗时要拆开看，否则只知道"慢"不知道慢在哪。
-  // runMutex 已经把并发挡在外面，所以这些 static 累加器不需要原子操作。
+  // 锁现在只覆盖到读输出，头/策略组装在锁外，多个线程会并发累加，所以必须原子。
   // 每 64 次打一行汇总，避免日志淹没真正的搜索输出。
   using clk = std::chrono::steady_clock;
-  static long long accInput = 0, accInvoke = 0, accRead = 0, accHead = 0;
-  static long long nCalls = 0;
+  static std::atomic<long long> accInput{0}, accInvoke{0}, accRead{0}, accHead{0};
+  static std::atomic<long long> nCalls{0};
   const auto tRowBegin = clk::now();
   auto tMark = tRowBegin;
 
@@ -1064,6 +1077,12 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   // The graph is compiled for batch 1, so a multi-row request is served one row at a
   // time. CpuLocal pins nnMaxBatchSize to 2, which is what makes this reachable.
   for (int row = 0; row < numBatchEltsFilled; row++) {
+    // 本行的「写输入 → invoke → 读输出」全程持锁：三步都碰共享的解释器张量
+    // 内存。读完就放开，让头/策略组装与别的线程的 NPU 推理重叠。
+    runLock.lock();
+    // tMark 在循环外设的，会把等锁时间算进 input。拿到锁之后重新起表，
+    // 否则 input 读出来是 6ms（全是在锁上排队），分阶段数字没法用。
+    tMark = clk::now();
     NNResultBuf* in = inputBufs[row];
 
     // Stage 1: apply the requested symmetry to the input features. Done here rather
@@ -1194,7 +1213,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
     // Stage 2: one inference call.
     const auto tStage2 = clk::now();
-    accInput += std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count();
+    accInput.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tStage2 - tMark).count(),
+                       std::memory_order_relaxed);
     tMark = tStage2;
     // 原版引擎（libkatago.so 0x11858c-0x1185d0）在每次 Invoke 之前都先调一次
     // InterpreterAllocateTensors，然后才 Interpreter::Invoke，并且是多解释器循环。
@@ -1214,7 +1234,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       }
     }
     const auto tStage3 = clk::now();
-    accInvoke += std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count();
+    accInvoke.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count(),
+                        std::memory_order_relaxed);
     tMark = tStage3;
 
     // Stage 3: read the outputs back as floats, one vector per graph output in graph
@@ -1231,8 +1252,13 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       std::fill(h->outputTensors[i].begin(), h->outputTensors[i].end(), 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
     }
-    accRead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
+    accRead.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count(),
+                      std::memory_order_relaxed);
     tMark = clk::now();
+
+    // 输出已经拷进 h->outputTensors（每个 NN 线程自己的），解释器那份不再需要。
+    // 从这里到本行结束只碰 per-thread 状态，放开锁让别的线程进 NPU。
+    runLock.unlock();
 
     // One-shot structural dump of the raw graph outputs. A converted graph does not
     // advertise which channel is the policy and which is the value; printing per-channel
@@ -1300,7 +1326,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
                   h->headWeights.cTrunk, h->headWeights.cP1,
                   h->headWeights.cV2, h->headWeights.numScore);
         }
-        accHead += std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count();
+        accHead.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count(),
+                          std::memory_order_relaxed);
       }
     }
     if (!headComputed) {
@@ -1308,15 +1335,20 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     }
     // 计时打印放在分支外：拆分式导出（1 输出，CPU 算头）和整图式导出（5 输出，
     // 头在图里）都要出数，否则只有前者能拿到分阶段耗时，后者完全没数据。
-    nCalls++;
-    if (nCalls >= 64) {
+    // 锁放开之后多个线程会并发递增，用 fetch_add 找「正好到 64」的那一个来打印，
+    // 交换式清零保证两个线程不会同时打同一份数据。
+    const long long callNo = nCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (callNo == 64) {
       const double k = 64.0 * 1000.0;
+      const long long ni = accInput.exchange(0, std::memory_order_relaxed);
+      const long long nv = accInvoke.exchange(0, std::memory_order_relaxed);
+      const long long nr = accRead.exchange(0, std::memory_order_relaxed);
+      const long long nh = accHead.exchange(0, std::memory_order_relaxed);
       fprintf(stderr,
               "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms read=%.2fms head=%.2fms total=%.2fms\n",
-              accInput / k, accInvoke / k, accRead / k, accHead / k,
-              (accInput + accInvoke + accRead + accHead) / k);
-      accInput = accInvoke = accRead = accHead = 0;
-      nCalls = 0;
+              ni / k, nv / k, nr / k, nh / k,
+              (ni + nv + nr + nh) / k);
+      nCalls.store(0, std::memory_order_relaxed);
     }
 
     const float* raw = h->raw.data();

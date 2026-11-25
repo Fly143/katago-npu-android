@@ -626,6 +626,13 @@ class HeadPool {
       for (int b = 0; b < nblk; b++) conv1x1Block(j, b);
       return;
     }
+    // 多线程路径用的是**单一 job 槽位**（job_/nth_/remaining_ 共享），两个调用
+    // 线程并发进入会互相覆盖 job_ 指针和 remaining_ 计数，cvDone_ 就永远等不到
+    // —— 这就是「把 runMutex 收窄后挂死 120s」的真正机制，不是 QNN 的问题。
+    //
+    // runMutex 收窄之后多个 NN 线程会同时算头，这里必须自己串行化。
+    // n<=1 的内联路径不碰池子，不需要这把锁（也是当前默认）。
+    std::lock_guard<std::mutex> concurrentLock(concurrentMtx_);
     ensure(n);
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -683,6 +690,8 @@ class HeadPool {
   }
 
   std::mutex mu_;
+  // 串行化多线程 run()：池子只有单个 job 槽位，不允许两个调用同时用。
+  std::mutex concurrentMtx_;
   std::condition_variable cvStart_;
   std::condition_variable cvDone_;
   const ConvJob* job_ = nullptr;
