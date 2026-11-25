@@ -276,6 +276,74 @@ def verify_inline(path, n_show=3):
     print("verify: all %d buffers carry data at field 0" % (cnt - 1))
 
 
+# ---------------------------------------------------------------- step 6: strip no-ops
+
+def strip_identity_quantize(path, out_path):
+    """Remove int8->int8 QUANTIZE ops whose scale and zero_point match.
+
+    aeq leaves 93 of these on the 20b trunk. They convert int8 to int8 with
+    identical parameters, i.e. they compute nothing, but every one of them is a
+    real node the delegate has to schedule: 274 nodes against the reference
+    model's 191, which is the whole remaining invoke gap (1.41ms vs 0.88ms at
+    ~5us per node). Verified: all 93 have identical in/out scale and zp.
+    """
+    from ai_edge_quantizer.utils import tfl_flatbuffer_utils
+    model = tfl_flatbuffer_utils.read_model(path)
+    sg = model.subgraphs[0]
+    ts = sg.tensors
+
+    def code_of(oc):
+        return max(int(oc.deprecatedBuiltinCode), int(oc.builtinCode))
+
+    rewire = {}
+    doomed = []
+    for i, op in enumerate(sg.operators):
+        if code_of(model.operatorCodes[op.opcodeIndex]) != 114:
+            continue
+        if len(op.inputs) != 1 or len(op.outputs) != 1:
+            continue
+        ti, to = ts[op.inputs[0]], ts[op.outputs[0]]
+        if ti.type != 9 or to.type != 9:
+            continue
+        if op.outputs[0] in sg.outputs:
+            continue  # would change the graph's output tensor
+        qi, qo = ti.quantization, to.quantization
+        if (qi is None or qo is None or not len(qi.scale) or not len(qo.scale)):
+            continue
+        if float(qi.scale[0]) == float(qo.scale[0]) and \
+           int(qi.zeroPoint[0]) == int(qo.zeroPoint[0]):
+            rewire[op.outputs[0]] = op.inputs[0]
+            doomed.append(i)
+
+    if not doomed:
+        print("strip: no identity QUANTIZE found")
+        return 0
+
+    # Resolve chains (A->B->C) before rewiring.
+    changed = True
+    while changed:
+        changed = False
+        for k, v in list(rewire.items()):
+            if v in rewire and rewire[v] != v:
+                rewire[k] = rewire[v]
+                changed = True
+
+    for op in sg.operators:
+        for j, x in enumerate(op.inputs):
+            if x in rewire:
+                op.inputs[j] = rewire[x]
+
+    keep = [op for i, op in enumerate(sg.operators) if i not in set(doomed)]
+    removed = len(sg.operators) - len(keep)
+    del sg.operators[:]
+    sg.operators.extend(keep)
+
+    tfl_flatbuffer_utils.write_model(model, out_path)
+    print("strip: removed %d identity QUANTIZE (%d -> %d ops)"
+          % (removed, removed + len(keep), len(keep)))
+    return removed
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -324,15 +392,17 @@ def main():
     # path because read_model() mmaps its input -- reading and replacing the
     # same file deadlocks on Windows (WinError 5).
     stage = a.output + ".stage"
+    stripped = a.output + ".stripped"
     res = q.quantize(calibration_result=calib, enable_progress_report=False)
     blob = bytes(res.quantized_model)
     with open(stage, "wb") as f:
         f.write(blob)
     print("quantized: %d bytes" % len(blob))
 
-    inline_external_buffers(stage, a.output)
+    strip_identity_quantize(stage, stripped)
+    inline_external_buffers(stripped, a.output)
     verify_inline(a.output)
-    for stale in (stage, tmp_sig):
+    for stale in (stage, stripped, tmp_sig):
         try:
             os.remove(stale)
         except OSError:
