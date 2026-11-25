@@ -336,6 +336,24 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
    坏的形如 `slots=[0,12,4]`（data 缺失），好的是 `slots=[4]`（data 在 field0）。
    这一步 `quantize_tflite.py` 会自动做，**改完不验证等于没改**。
 
+5. **量化范围直接决定 invoke 快慢，别只量 CONV**（`quantize_tflite.py` 的 recipe 已覆盖全算子）。
+   只量化 `CONV_2D/FC` 时，`ADD/MUL/CONCAT` 留在 float32、每个边界插一对 Q/DQ——
+   20b 主干上多出约 95 个节点。同机实测：
+
+   | recipe | invoke | 精度（主干输出 vs float32 源） |
+   | --- | --- | --- |
+   | 不量化（float32） | 2.64 ms | — |
+   | 只量 CONV | 2.23 ms | corr **0.99691**，mean_abs 0.078 |
+   | **全算子** | **1.41 ms** | corr **0.99088**，mean_abs 0.137 |
+   | 参考模型（全 int8） | 0.88 ms | — |
+
+   **全算子快 1.58 倍，代价是 corr 掉 0.006。** 参考模型本身就是全 int8，所以这个量级
+   应该可接受；要更准就用 `--rep-dir` 喂真实局面（脚本默认只用 24 个合成样本）。
+
+   例外：**`SQRT/DIV/SUM/MEAN` 必须留在 float**，TFLite 的 SQRT 内核没有 int8 路径，
+   强行量化会在 `Prepare` 阶段报 `Node number 2 (SQRT) failed to prepare`。
+   这几个是标量归约，参考模型本来也是在图外算的，留 float 只多几对 Q/DQ。
+
 **`dumponnx` 的两种获取**：
 
 - 上游 release 直接下，选带 **ONNX 后端**的包（`USE_ONNX_BACKEND` 才编了导出器）：

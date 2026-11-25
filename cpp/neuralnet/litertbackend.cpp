@@ -389,7 +389,17 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     fprintf(stderr, "LiteRT: delegate skel dir = %s\n", skelDir.c_str());
   }
   std::vector<const char*> keys = {"backend_type", "htp_performance_mode", "log_level"};
-  std::vector<const char*> vals = {"htp", perf != nullptr ? perf : "2", "0"};
+  // KATAGO_QNN_LOG 提高 QNN delegate 日志级别，用来查哪些算子被丢回 CPU
+  // （HTP 不支持的算子每次都要 NPU↔CPU 全图同步，是 invoke 变慢的头号嫌疑）。
+  const char* qlog = getenv("KATAGO_QNN_LOG");
+  std::vector<const char*> vals = {"htp", perf != nullptr ? perf : "2",
+                                   qlog != nullptr ? qlog : "0"};
+  // KATAGO_QNN_PROF=1 打开 QNN 的逐算子 profiling，用来定位 invoke 里
+  // 到底哪个算子最贵（我们的主干比现成那份慢 2.5 倍，节点数反而更少）。
+  if (getenv("KATAGO_QNN_PROF") != nullptr) {
+    keys.push_back("profiling");
+    vals.push_back("1");
+  }
   if (!skelDir.empty()) {
     keys.push_back("skel_library_dir");
     vals.push_back(skelDir.c_str());

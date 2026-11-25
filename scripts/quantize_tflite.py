@@ -93,10 +93,28 @@ def build_recipe(quantizer):
         # add_quantization_config raises "was not found in the policy".
         "skip_checks": True,
     })
-    for op in ("CONV_2D", "DEPTHWISE_CONV_2D", "FULLY_CONNECTED", "INPUT", "OUTPUT"):
-        mgr.add_quantization_config(
-            regex=".*", operation_name=op, op_config=op_config,
-            algorithm_key=AlgorithmName.MIN_MAX_UNIFORM_QUANT.value)
+    # Cover every op the graph uses, not just the convs. Quantising CONV_2D
+    # alone leaves ADD/MUL/CONCAT in float32 with a Q/DQ pair at every
+    # boundary (~95 extra nodes on the 20b trunk) and only bought 16%
+    # (2.64ms -> 2.23ms); the reference model is int8 end to end.
+    # skip_checks lets ops outside the default policy list through.
+    #
+    # SQRT/DIV/SUM/MEAN stay float on purpose: TFLite's SQRT kernel has no
+    # int8 path ("Node number 2 (SQRT) failed to prepare"), and these are the
+    # few scalar reductions the reference model computes outside the graph
+    # anyway. Leaving them float costs a handful of Q/DQ pairs, not 200.
+    for op in ("CONV_2D", "DEPTHWISE_CONV_2D", "FULLY_CONNECTED",
+               "ADD", "MUL", "SUB", "RELU", "CONCATENATION", "RESHAPE",
+               "TRANSPOSE", "PAD", "AVERAGE_POOL_2D", "MAX_POOL_2D",
+               "INPUT", "OUTPUT"):
+        try:
+            mgr.add_quantization_config(
+                regex=".*", operation_name=op, op_config=op_config,
+                algorithm_key=AlgorithmName.MIN_MAX_UNIFORM_QUANT.value)
+        except Exception as e:
+            # Not every op is quantisable by aeq; skipping one is fine as long
+            # as the heavy hitters (ADD/MUL/CONCAT) go through.
+            print("  skip %-20s %s" % (op, str(e).splitlines()[-1][:90]))
 
 
 # ---------------------------------------------------------------- step 3: calibration data
@@ -125,14 +143,48 @@ def representative_dataset(rep_dir, arg_names, n_samples):
 
     rng = np.random.default_rng(20261124)
     for _ in range(n_samples):
+        # KataGo-consistent sample. Pure uniform noise is NOT equivalent: the
+        # trunk normalises by the mask sum, so an inconsistent mask yields
+        # activation ranges that make TFLite's requantisation multiplier
+        # overflow at Prepare time ("no_integer_overflow_from_quantization").
+        mask = np.ones((BOARD, BOARD), dtype=np.float32)
+        for _ in range(int(rng.integers(0, 10))):
+            mask[int(rng.integers(0, BOARD)), int(rng.integers(0, BOARD))] = 0.0
+        cnt = float(mask.sum())
         sample = {}
         for n in arg_names:
-            # shapes come from the model's own signature
-            sample[n] = rng.uniform(-1.0, 1.0, size=(1,) + INPUT_SHAPES[n]).astype(np.float32)
+            shape = INPUT_SHAPES.get(n)
+            if shape is None:
+                raise SystemExit("no shape collected for input %r" % n)
+            ln = n.lower()
+            if "sqrt" in ln:
+                v = np.sqrt(cnt)
+            elif "inv" in ln:
+                v = 1.0 / cnt
+            elif "mask" in ln and len(shape) >= 3:
+                a = np.zeros(shape, dtype=np.float32)
+                a[..., 0] = mask
+                sample[n] = a[None, ...]
+                continue
+            elif "spatial" in ln or "reshape" in ln:
+                a = np.zeros(shape, dtype=np.float32)
+                a[..., 0] = mask          # channel 0 IS the board mask
+                for c in range(1, a.shape[-1]):
+                    a[..., c] = rng.uniform(-1.0, 1.0, size=mask.shape)
+                sample[n] = a[None, ...]
+                continue
+            else:
+                # global / gEmbed: bounded, similar magnitude to ginputw output
+                v = None
+            if v is None:
+                sample[n] = rng.uniform(-1.0, 1.0, size=(1,) + shape).astype(np.float32)
+            else:
+                sample[n] = np.array([[v]], dtype=np.float32).reshape((1,) + shape)
         yield sample
 
 
 INPUT_SHAPES = {}
+BOARD = 19  # KataGo boards are 19x19; used to synthesise a consistent mask
 
 
 def collect_shapes(path, arg_names):
