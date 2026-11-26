@@ -894,7 +894,35 @@ App 的 libSNPE 配 SDK 的 skel 会 `runtime=DSP not available` 掉到 GPU/CPU
   setter（PlatformConfig 等）只覆盖 GL/GPU，无 HTP 图优化旋钮。
 - **结论：剩余20% 在 HTP 图执行内部**（同一后端，QNN 路径的 TFLite→QNN 图
   vs 我们的 ONNX→dlc 图，编译/融合/布局差异）——可用旋钮已穷尽，下一步是
-  SNPE 2.51 时代工具链（option66 根治）或图结构层面的工作。
+  换新工具链（option66 根治）或图结构层面的工作。
+
+### 参考 dlc 解剖（解密后确认）：它们是 FP16，从未量化
+
+App 自带的两个 dlc 是 XOR 混淆的；密钥在 git 历史（`f79ad962` 引入、`b71fa288`
+改内存解密、`43c3a493` 按决策移出工作树），分析用解密副本
+`D:\DS\go\*_dec.dlc`（50字节循环 XOR，首4字节 `PK\x03\x04` 校验通过）。结论：
+
+- **两个参考 dlc 都没有量化**：`snpe-onnx-to-dlc` 直接产出、`float_bitwidth=16`、
+  五个输出张量全是 `Float_16`、无任何编码表，元数据里**连量化器命令都没有**。
+  App 从不量化 → 从不产生 option66 → 从未撞过 skel 拒收图设置这堵墙。
+- **`.dlc` 不是量化产物**：它是高通的模型容器（zip：proto + params + metadata），
+  装什么精度都行——同一格式在本仓库里就有三种：`Float_32`（我们的 float 版
+  89.8MB）、`Float_16`（参考）、`uFxp_8`（我们的 int8 版 23MB）。HTP 本身
+  fp32/fp16/int8 都能算（日志里的 `Graph precision mode is hybrid` 即为此）。
+- **"存根 + 本体"两个文件是 KataGo/BadukAI 的约定，与高通无关**：KataGo 的
+  `-model X.bin.gz` 要读它原生的描述头（name / modelVersion / 22 / 19 /
+  通道数——正是存根那8个字段，一个字不多），BadukAI 复用这套接口：存根只给
+  元数据，同名 `.dlc` 当本体，引擎按 `kata.bin.gz -> kata.dlc` 推导路径。
+  我们的 `make_stub.py` / `make_snpe_stub.py` 沿用同一约定（第9字段是本仓库的
+  扩展：SetOutputLayers 用的节点名）。
+- 参考模型是 transformer 混合结构（`RmsNorm×66、Softmax×33、MatMul×66、
+  FullyConnected×187`，70M 参数），与我们的 b20c256 纯 CNN（23.5M）不同族，
+  **速度不可互比**；它的输出节点名是
+  `OutputPolicyPass/OutputPolicy/OutputValue/OutputScoreValue/OutputOwnership`。
+- **本仓库路线不变：int8**——同参数量下 int8 的 DSP 吞吐优于 fp16（参考选
+  fp16 是免校准的省事做法，不是速度选择）；我们的量化链
+  （`scripts/quantize_dlc.py` + snpe-dlc-quant）继续产出 int8 dlc，正在换用
+  与运行时匹配的新版工具以根治 option66。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
