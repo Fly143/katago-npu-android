@@ -874,9 +874,27 @@ App 的 libSNPE 配 SDK 的 skel 会 `runtime=DSP not available` 掉到 GPU/CPU
 （14/s）——混搭必炸。int8-I/O 用 `snpe-dlc-quant` 的产物（5输出齐），
 `qairt-quantizer` 默认保 float I/O。
 
-剩余1.20×：档位已 A/B 到最优（5=burst；0→5 = 264→488）、日志/批量/融合度
-均已排除（见上表），下一步是 SNPE 单次 Execute 的开销剖析（SetProfilingLevel
-+ GetRuntimeProfilingInfo 逐层耗时）与2.51时代工具链（option66 根治）。
+剩余1.20× 的归因（`KATAGO_SNPE_TIME=1` 分段计时，8700+ 样本）：
+
+| 段 | 耗时 | 占比 |
+| --- | --- | --- |
+| Stage1 特征构建 | 0.05 ms | 0.6% |
+| 绑定+量化 | 0.17 ms | 2.2% |
+| **Execute（含排队）** | **7.85 ms** | **97.1%** |
+| 反量化+打包 | ~0 | ~0 |
+
+- **host 侧只有2.9%，无可优化**；纯 DSP 侧执行。
+- GTP 里 **99% 是 batch=1**；benchmarknn(batch16)=947 与 GTP 的912 同量级，
+  换算 DSP 服务时间 batch1≈1.06ms/行、batch16≈1.06ms/行 —— **线性、无固定
+  开销可摊，调批量无益**。
+- 量化旋钮全部实测无速度变化（±0.01ms）：`--use_per_channel_quantization`、
+  `--use_encoding_optimizations`。
+- SNPE 自带 profiling 读不到（C API 没有 GetRuntimeProfilingInfo；
+  level1/2 只产生 "Failed to find profile handle" 报错）；builder 的其余
+  setter（PlatformConfig 等）只覆盖 GL/GPU，无 HTP 图优化旋钮。
+- **结论：剩余20% 在 HTP 图执行内部**（同一后端，QNN 路径的 TFLite→QNN 图
+  vs 我们的 ONNX→dlc 图，编译/融合/布局差异）——可用旋钮已穷尽，下一步是
+  SNPE 2.51 时代工具链（option66 根治）或图结构层面的工作。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

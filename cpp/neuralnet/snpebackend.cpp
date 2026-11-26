@@ -1,4 +1,5 @@
 #include "../neuralnet/snpebackend.h"
+#include <chrono>
 #include <cmath>
 
 #ifdef USE_SNPE_BACKEND
@@ -419,11 +420,14 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
   bool perfOk = api->SNPEBuilderSetPerformanceProfile(builder, perfProfile);
   fprintf(stderr, "SNPE: SetPerformanceProfile(%d) -> %s\n", perfProfile,
           perfOk ? "FAIL" : "OK");
-  // Profiling level 0 (none) "reference engine calls SetProfilingLevel(0)
-  // between SetPerformanceProfile and SetExecutionPriorityHint.
+  // Profiling level:0 (off) by default; KATAGO_SNPE_PROFILING=1/2/3 selects
+  // BASIC/DETAILED/MODERATE so SNPE's own timing prints land on stderr.
   if (api->SNPEBuilderSetProfilingLevel != nullptr) {
-    bool profOk = api->SNPEBuilderSetProfilingLevel(builder, 0 /* kProfilingNone */);
-    fprintf(stderr, "SNPE: SetProfilingLevel -> %s\n", profOk ? "FAIL" : "OK");
+    int profLevel = 0;
+    if (const char* envProf = getenv("KATAGO_SNPE_PROFILING")) profLevel = atoi(envProf);
+    bool profOk = api->SNPEBuilderSetProfilingLevel(builder, profLevel);
+    fprintf(stderr, "SNPE: SetProfilingLevel(%d) -> %s\n", profLevel,
+            profOk ? "FAIL" : "OK");
   }
   // Reference engine disasm (0x11a4c0-0x11a4d4): orr w1,wzr,#1 →both get 1.
   // SetExecutionPriorityHint(HIGH) and SetCacheCompatibilityMode(ENABLED).
@@ -885,6 +889,14 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
   }
   (void)buffers;
   if (numBatchEltsFilled < 1) throw std::runtime_error("SNPE: getOutput called with an empty batch");
+
+  // Per-stage wall timing (KATAGO_SNPE_TIME=1 prints one line per eval):
+  // splits host work from the Execute call so the remaining gap to the QNN
+  // path can be attributed instead of guessed at. steady_clock::now() costs
+  // ~20ns, negligible against a ~2ms eval, so the stamps are always taken.
+  using snpeClk = std::chrono::steady_clock;
+  const snpeClk::time_point t0 = snpeClk::now();
+  snpeClk::time_point tStage1End{}, tBindEnd{}, tExecEnd{}, tPostEnd{};
   if ((int)outputs.size() < numBatchEltsFilled) {
     throw std::runtime_error("SNPE: " + std::to_string(numBatchEltsFilled) +
                              " rows requested but only " + std::to_string(outputs.size()) +
@@ -934,7 +946,9 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                                               computeHandle->numGlobalFeatures, false, in->symmetry);
     }
 
-    // Stage 2: bind buffers by tensor name and run one inference.
+    tStage1End = snpeClk::now();
+
+  // Stage 2: bind buffers by tensor name and run one inference.
     // Two .dlc flavours are supported:
     //   float32 (qairt-converter default) -> float buffers + Float encoding
     //   TF-N int8 (snpe-dlc-quant)         -> int8 buffers + TfN encoding
@@ -1152,12 +1166,14 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       computeHandle->ioBuilt = true;
     }
 
+    tBindEnd = snpeClk::now();
     const int execRc =
         api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
     if (execRc != 0) {
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
     }
+    tExecEnd = snpeClk::now();
 
     // Dequantize int8 outputs: real = (code - stepFor0) * step, where the
     // byte is read back as unsigned (0..255) or signed (-128..127) to match
@@ -1173,6 +1189,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         dst[k] = (float)(code - li.stepFor0) * li.step;
       }
     }
+    tPostEnd = snpeClk::now();
 
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --
     // converters disagree on order, and reading positionally can pick the
@@ -1255,6 +1272,18 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     out.nnXLen = computeHandle->nnXLen;
     out.nnYLen = computeHandle->nnYLen;
     out.policyOptimismUsed = (float)in->policyOptimism;
+  }
+
+  if (getenv("KATAGO_SNPE_TIME") != nullptr) {
+    const auto ms = [](snpeClk::time_point a, snpeClk::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tEnd = snpeClk::now();
+    fprintf(stderr,
+            "SNPE time: batch=%d stage1=%.2f bind+quant=%.2f execute=%.2f post=%.2f "
+            "pack=%.2f total=%.2f ms\n",
+            numBatchEltsFilled, ms(t0, tStage1End), ms(tStage1End, tBindEnd),
+            ms(tBindEnd, tExecEnd), ms(tExecEnd, tPostEnd), ms(tPostEnd, tEnd), ms(t0, tEnd));
   }
 }
 
