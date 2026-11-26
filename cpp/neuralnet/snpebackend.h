@@ -44,6 +44,8 @@ struct LayerInfo {
   std::vector<int> dims;        // per-dimension sizes, as the dlc declares them
   float min = 0.0f;   // TF-N minimum
   float step = 0.0f; // TF-N quantized step size
+  long stepFor0 = 0;  // TF-N zero point: the code that represents 0.0
+                      // (= -128 - min/step for int8; only meaningful when step > 0)
   bool isInput = false;
 };
 

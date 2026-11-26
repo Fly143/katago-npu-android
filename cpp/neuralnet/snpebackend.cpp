@@ -1,4 +1,5 @@
 #include "../neuralnet/snpebackend.h"
+#include <cmath>
 
 #ifdef USE_SNPE_BACKEND
 
@@ -696,11 +697,24 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
         void* encoding = (api->IBufferAttributesGetEncodingRef != nullptr)
                              ? api->IBufferAttributesGetEncodingRef(attrs)
                              : nullptr;
-        if (encoding != nullptr) {
-          if (api->TfNGetMin != nullptr) api->TfNGetMin(encoding, &li.min);
+        const int encType = (encoding != nullptr && api->IBufferAttributesGetEncodingType != nullptr)
+                                ? api->IBufferAttributesGetEncodingType(attrs)
+                                : -1;
+        int minRc = -1;
+        (void)minRc;
+        if (encoding != nullptr && (encType == 10 || encType == 11)) {
+          // TF8 (10) / TF16 (11): the getters return the value directly.
+          if (api->TfNGetMin != nullptr) li.min = api->TfNGetMin(encoding);
           if (api->TfNGetQuantizedStepSize != nullptr)
-            api->TfNGetQuantizedStepSize(encoding, &li.step);
+            li.step = api->TfNGetQuantizedStepSize(encoding);
+          // TF-N zero point. real = (code - stepFor0) * step, and min is the
+          // real value at the smallest int8 code (-128), so
+          //   min = (-128 - stepFor0) * step   ->   stepFor0 = -128 - min/step.
+          if (li.elementSize == 1 && li.step > 0.0f)
+            li.stepFor0 = (long)std::lround(-128.0 - (double)li.min / (double)li.step);
         }
+        fprintf(stderr, "SNPE:   encoding=%p type=%d min=%g step=%g sfp=%ld\n",
+                encoding, encType, (double)li.min, (double)li.step, li.stepFor0);
         li.count = readDims(attrs, li.dims);
         if (api->IBufferAttributesDelete != nullptr) api->IBufferAttributesDelete(attrs);
       }
@@ -824,15 +838,16 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     }
 
     // Stage 2: bind buffers by tensor name and run one inference.
-    // The .dlc from qairt-converter is float, so the float ApplicationBufferMap
-    // path applies: AddFloat hands SNPE our arrays directly, no encoding, no
-    // per-call allocation beyond the output staging vectors.
-    if (!computeHandle->outputLayers.empty() && computeHandle->outputLayers[0].elementSize != 4) {
-      throw std::runtime_error(
-          "Neural net: this .dlc has quantized (" +
-          std::to_string(computeHandle->outputLayers[0].elementSize) +
-          "-byte) outputs; only float .dlc files are supported so far");
-    }
+    // Two .dlc flavours are supported:
+    //   float32 (qairt-converter default) -> float buffers + Float encoding
+    //   TF-N int8 (snpe-dlc-quant)         -> int8 buffers + TfN encoding
+    // The buffer's encoding is what makes SNPE convert at the boundary, so the
+    // same UserBufferMap flow covers both. For int8 we quantize inputs and
+    // dequantize outputs against the layer's own TF-N parameters:
+    //     real = (code - stepFor0) * step
+    //     code = clamp(round(real / step) + stepFor0, -128, 127)
+    // the TensorFlow-style fixed point snpe-dlc-quant produces, with
+    // stepFor0 = -128 - min/step derived once at context creation.
 
     // The .dlc's tensors are NCHW (verified in the model proto: inputs are
     // 1,22,19,19 / 1,19,1,1 / 1,1,19,19). Stage 1 built `spatial` in whatever
@@ -867,6 +882,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     fprintf(stderr, "SNPE: float encoding handle = %p\n", floatEnc);
     std::vector<void*> ownedBuffers;
     std::vector<void*> ownedShapes;   // strides shapes; freed after the buffers
+    std::vector<void*> ownedTfN;      // per-layer TF-N encodings
 
     auto cleanup = [&]() {
       api->UserBufferMapDelete(inMap);
@@ -875,6 +891,9 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         if (api->IUserBufferDelete != nullptr) api->IUserBufferDelete(ub);
       for (void* sh : ownedShapes)
         if (api->TensorShapeDelete != nullptr) api->TensorShapeDelete(sh);
+      for (void* enc : ownedTfN)
+        if (api->UserBufferEncodingTfNDelete != nullptr)
+          api->UserBufferEncodingTfNDelete(enc);
       if (floatEnc != nullptr && api->UserBufferEncodingFloatDelete != nullptr)
         api->UserBufferEncodingFloatDelete(floatEnc);
     };
@@ -883,34 +902,51 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       throw std::runtime_error(why);
     };
 
-    // Wrap a caller-owned float array and put it in the map under `name`.
-    // Util_CreateUserBuffer rejects null strides, so build the byte-stride
-    // shape from the layer's dims: stride[i] = product(dims[i+1..]) * 4
-    // (SDK doc example: packed floats [4,3,2] -> strides [24,8,4]). The shape
-    // handle is kept until after the buffers are freed, since SNPE's copy
-    // semantics for it are not documented.
-    auto wrapAndAdd = [&](void* map, const std::string& name, const float* data,
-                          size_t count, const std::vector<int>& dims) -> bool {
+    // Wrap a caller-owned array (float32 or int8, per elemSize) and put it in
+    // the map under `name`. Util_CreateUserBuffer rejects null strides, so
+    // build the byte-stride shape from the layer's dims: stride[i] =
+    // product(dims[i+1..]) * elemSize, last dim fastest (SDK doc example:
+    // packed floats [4,3,2] -> strides [24,8,4]). The shape handle is kept
+    // until after the buffers are freed, since SNPE's copy semantics for it
+    // are not documented. The encoding is the layer's: Float for float32
+    // buffers, a TF-N built from the layer's own stepFor0/step for int8 --
+    // matching encodings are what let SNPE treat our bytes as the tensor's.
+    auto wrapAndAdd = [&](void* map, const std::string& name, const void* data,
+                          size_t count, size_t elemSize, const LayerInfo& li) -> bool {
+      void* enc = floatEnc;
+      if (elemSize == 1) {
+        if (li.step <= 0.0f) {
+          fprintf(stderr, "SNPE: int8 layer '%s' has no TF-N encoding (step=0)\n",
+                  name.c_str());
+          return false;
+        }
+        enc = api->UserBufferEncodingTfNCreate != nullptr
+                  ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 8)
+                  : nullptr;
+        if (enc == nullptr) {
+          fprintf(stderr, "SNPE: TfN encoding create failed for '%s'\n", name.c_str());
+          return false;
+        }
+        ownedTfN.push_back(enc);
+      }
+      if (enc == nullptr) return false;
       void* strides = nullptr;
-      if (!dims.empty() && api->TensorShapeCreateDimsSize != nullptr) {
-        // CreateDimsSize takes size_t dims (64-bit): stride[i] =
-        // product(dims[i+1..]) * sizeof(float), last dim fastest
-        // (SDK doc example: packed floats [4,3,2] -> strides [24,8,4]).
-        std::vector<size_t> byteStrides(dims.size());
-        size_t acc = sizeof(float);
-        for (int i = (int)dims.size() - 1; i >= 0; i--) {
+      if (!li.dims.empty() && api->TensorShapeCreateDimsSize != nullptr) {
+        // CreateDimsSize takes size_t dims (64-bit): byte strides.
+        std::vector<size_t> byteStrides(li.dims.size());
+        size_t acc = elemSize;
+        for (int i = (int)li.dims.size() - 1; i >= 0; i--) {
           byteStrides[(size_t)i] = acc;
-          acc *= (dims[(size_t)i] > 0 ? (size_t)dims[(size_t)i] : (size_t)1);
+          acc *= (li.dims[(size_t)i] > 0 ? (size_t)li.dims[(size_t)i] : (size_t)1);
         }
         strides = api->TensorShapeCreateDimsSize(byteStrides.data(), byteStrides.size());
         if (strides != nullptr) ownedShapes.push_back(strides);
       }
-      void* ub = api->UtilCreateUserBuffer(const_cast<float*>(data), count * sizeof(float),
-                                           strides, floatEnc);
+      void* ub = api->UtilCreateUserBuffer(const_cast<void*>(data), count * elemSize,
+                                           strides, enc);
       if (ub == nullptr) {
-        fprintf(stderr, "SNPE: CreateUserBuffer FAILED name=%s bytes=%zu rank=%zu enc=%p err=%s\n",
-                name.c_str(), count * sizeof(float), dims.size(), floatEnc,
-                lastSnpeError().c_str());
+        fprintf(stderr, "SNPE: CreateUserBuffer FAILED name=%s bytes=%zu rank=%zu err=%s\n",
+                name.c_str(), count * elemSize, li.dims.size(), lastSnpeError().c_str());
         return false;
       }
       ownedBuffers.push_back(ub);
@@ -922,6 +958,12 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
       return true;
     };
+
+    // Quantized-input staging for an int8 .dlc. Reserved before the loop:
+    // push_back must not reallocate, or the pointers SNPE already holds from
+    // UserBufferMap_Add would dangle.
+    std::vector<std::vector<int8_t>> inQ;
+    inQ.reserve(computeHandle->layers.size());
 
     // Inputs: match the recorded layers to the three roles by tensor name
     // (InputSpatial / InputGlobal / InputMask from the ONNX export).
@@ -948,23 +990,58 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         fail("Neural net: SNPE input '" + li.name + "' expects " + std::to_string(li.count) +
              " elements, engine has " + std::to_string(count));
       }
-      if (!wrapAndAdd(inMap, li.name, data, count, li.dims)) {
+      const void* bindPtr = static_cast<const void*>(data);
+      if (li.elementSize == 1) {
+        // int8 .dlc: quantize against this layer's TF-N parameters.
+        if (li.step <= 0.0f) {
+          fail("Neural net: SNPE input '" + li.name +
+               "' is int8 but carries no TF-N encoding");
+        }
+        inQ.emplace_back();
+        std::vector<int8_t>& q = inQ.back();
+        q.resize(count);
+        for (size_t k = 0; k < count; k++) {
+          const float scaled = data[k] / li.step;
+          long code = (long)(scaled >= 0 ? scaled + 0.5f : scaled - 0.5f) + li.stepFor0;
+          if (code < -128) code = -128;
+          else if (code > 127) code = 127;
+          q[k] = (int8_t)code;
+        }
+        bindPtr = q.data();
+      }
+      if (!wrapAndAdd(inMap, li.name, bindPtr, count, li.elementSize, li)) {
         fail("Neural net: SNPE buffer bind failed for input '" + li.name + "' (" +
              lastSnpeError() + ")");
       }
     }
 
     // Outputs: one staging vector per recorded output layer, sized by its dims.
+    // For an int8 .dlc the bytes SNPE writes are TF-N codes; dequantize them
+    // into the float vectors Stage 3 packs, using the same encoding we gave
+    // the buffer (so the codes are the tensor's own).
     std::vector<std::vector<float>> outBufs(computeHandle->outputLayers.size());
+    std::vector<std::vector<int8_t>> outQ(computeHandle->outputLayers.size());
     for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
       const LayerInfo& li = computeHandle->outputLayers[i];
       if (li.count == 0) {
         fail("Neural net: SNPE output '" + li.name + "' has unknown element count");
       }
-      outBufs[i].assign(li.count, 0.0f);
-      if (!wrapAndAdd(outMap, li.name, outBufs[i].data(), li.count, li.dims)) {
-        fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
-             lastSnpeError() + ")");
+      if (li.elementSize == 1) {
+        if (li.step <= 0.0f) {
+          fail("Neural net: SNPE output '" + li.name +
+               "' is int8 but carries no TF-N encoding");
+        }
+        outQ[i].assign(li.count, 0);
+        if (!wrapAndAdd(outMap, li.name, outQ[i].data(), li.count, 1, li)) {
+          fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+               lastSnpeError() + ")");
+        }
+      } else {
+        outBufs[i].assign(li.count, 0.0f);
+        if (!wrapAndAdd(outMap, li.name, outBufs[i].data(), li.count, 4, li)) {
+          fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+               lastSnpeError() + ")");
+        }
       }
     }
 
@@ -973,6 +1050,16 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     if (execRc != 0) {
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
+    }
+
+    // Dequantize int8 outputs: real = (code - stepFor0) * step.
+    for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+      const LayerInfo& li = computeHandle->outputLayers[i];
+      if (li.elementSize != 1) continue;
+      outBufs[i].resize(li.count);
+      for (size_t k = 0; k < li.count; k++) {
+        outBufs[i][k] = (float)((int)outQ[i][k] - li.stepFor0) * li.step;
+      }
     }
 
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --

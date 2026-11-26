@@ -156,6 +156,7 @@ void doLoad(std::string* err) {
   LOAD_SYM(IBufferAttributesDelete, "Snpe_IBufferAttributes_Delete");
   LOAD_SYM(IBufferAttributesGetElementSize, "Snpe_IBufferAttributes_GetElementSize");
   LOAD_SYM(IBufferAttributesGetEncodingRef, "Snpe_IBufferAttributes_GetEncoding_Ref");
+  LOAD_SYM(IBufferAttributesGetEncodingType, "Snpe_IBufferAttributes_GetEncodingType");
   LOAD_SYM(IBufferAttributesGetDims, "Snpe_IBufferAttributes_GetDims");
   LOAD_SYM(TfNGetMin, "Snpe_UserBufferEncodingTfN_GetMin");
   LOAD_SYM(TfNGetQuantizedStepSize, "Snpe_UserBufferEncodingTfN_GetQuantizedStepSize");
@@ -166,6 +167,8 @@ void doLoad(std::string* err) {
   LOAD_SYM(UtilCreateUserBuffer, "Snpe_Util_CreateUserBuffer");
   LOAD_SYM(UserBufferEncodingFloatCreate, "Snpe_UserBufferEncodingFloat_Create");
   LOAD_SYM(UserBufferEncodingFloatDelete, "Snpe_UserBufferEncodingFloat_Delete");
+  LOAD_SYM(UserBufferEncodingTfNCreate, "Snpe_UserBufferEncodingTfN_Create");
+  LOAD_SYM(UserBufferEncodingTfNDelete, "Snpe_UserBufferEncodingTfN_Delete");
   LOAD_SYM(IUserBufferDelete, "Snpe_IUserBuffer_Delete");
   // 用户缓冲（ApplicationBufferMap，float 直填，作为量化路径不可用时的兜底）
   LOAD_SYM(ApplicationBufferMapCreate, "Snpe_ApplicationBufferMap_Create");

@@ -16,7 +16,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | **端到端已验证**：自产 dlc + 修正后的绑定全链路跑通并落子（CPU 回退）；DSP 传输被 skel 符号问题阻塞，见下 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | **DSP 已打通**：自产 int8 量化 dlc 在 HTP 上推理并落子，**463 nnEval/s**（float 版274、QNN 参考1098）；int8-I/O 原生路径已就位待兼容量化产物 |
 | 4 | 性能调优 | 引擎 + 内置权重反超原版（3112 vs 1670 v/s）；自研量化 1099 evals/s 也反超参考（1070），过程见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -786,13 +786,35 @@ file:///libSnpeHtpV73Skel.so?snpe_2_51_0_skel_handle_invoke&_modver=1.0&_dom=cds
 修复后：`SNPEBuilder Runtime - 2`（DSP）、**568 个算子全部 `runtime=DSP` 验证通过**
 （CPU=0）、Build OK、GTP 落子 ✓。
 
-**当前速度与下一步**：float32 dlc 在 DSP 上 **274 nnEval/s**（9 手、每手约 1 秒的
-搜索日志：rows/s 稳定 273-275），而 QNN int8 路径是 **1098**——差 4 倍的原因是
-**我们的 dlc 还没量化**（HTP 跑浮点远慢于 int8）。下一步：用 SDK 里的
-`snpe-dlc-quant.exe` / `qairt-quantizer` 对自产 dlc 做 int8 量化（校准输入用
-`InputMask/InputSpatial/InputGlobal` 三个 raw float 文件），同时给 snpebackend
-补上 int8 缓冲路径（`LayerInfo.min/step` 已经读好，输入量化、输出反量化还没用上
-——当前代码遇到非 float 输出会直接报"only float .dlc supported"）。
+**当前速度与下一步**：上面的 DSP 已跑在 **int8 量化 dlc** 上，**463 nnEval/s**
+（10 手搜索日志 rows/s 稳定 456-467；float 版是 274，QNN int8 是 1098）。
+量化链（全部在 PC 上用 SDK 工具完成，产物是未加密 dlc）：
+
+```bash
+# 1) 校准数据：InputMask(361)/InputSpatial(7942)/InputGlobal(19) 三个 raw float，
+#    input_list 每行一个样本、顺序 = SNPE 输入序（Mask, Spatial, Global）
+# 2) 量化。注意：snpe-dlc-quant 直接量化出来的 dlc 在设备上会报
+#    "unexpected GraphHtpSettings option 66"（量化器写入的图设置，App 的
+#    snpe_2_51_0 skel 不认识这个新 ID），int8 I/O 路径因此执行失败。
+#    用 qairt-quantizer 加 --preserve_io_datatype：内部 int8、输入输出保持
+#    float —— option66 仍在但不再致命，且走引擎里已验证过的 float 缓冲路径。
+python qairt-quantizer -i 20b_full.dlc -o 20b_pio.dlc \
+    -l input_list.txt --preserve_io_datatype
+```
+
+**引擎侧配套修正**（对照 SDK 头逐个核过）：
+
+| 问题 | 修正 |
+| --- | --- |
+| `TfNGetMin/GetQuantizedStepSize` 绑成 `(handle, float*)` 出参 | 原型是**按值返回 float**——旧绑定让 min/step 永远读不到（打印出垃圾返回码）。只对 encType 10/11（TF8/TF16）调用 |
+| TF-N 零点 | `stepFor0 = -128 - min/step`（TFLite 约定），encode `code=clamp(round(x/step)+stepFor0)`，decode `real=(code-stepFor0)*step` |
+| int8 user buffer | `wrapAndAdd` 按层创建 TfN 编码、字节步长按 `elemSize` 计算；输入量化到 `int8_t` 暂存（`reserve` 防指针失效），输出执行后反量化 |
+| 量化参数来源 | `IBufferAttributes_GetEncoding_Ref` + `GetEncodingType`（10=TF8）+ `TfN_GetMin/GetQuantizedStepSize`；float dlc 上 encoding 是 FLOAT 类型、跳过 |
+
+**速度差距与下一步**：463 vs QNN 的 1098 —— 剩余 2.4× 是图优化层面
+（per-channel 量化、`--target_soc_model` 定向、converter 的 HTP 图选项），
+不是通路问题；int8-I/O（不保 float I/O）的原生路径代码也已就位，等一个不带
+option66 的量化产物即可切换。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

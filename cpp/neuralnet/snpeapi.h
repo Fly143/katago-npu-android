@@ -114,13 +114,19 @@ struct SnpeApi {
   void (*IBufferAttributesDelete)(void* attrs) = nullptr;
   unsigned int (*IBufferAttributesGetElementSize)(void* attrs) = nullptr;
   void* (*IBufferAttributesGetEncodingRef)(void* attrs) = nullptr;
+  // 编码元素类型（Snpe_UserBufferEncoding_ElementType_t）：
+  // 0=unknown 1=float 2=uint8 3=float16 10=TF8 11=TF16 12=int32 14=int8 15=uint8 …
+  int (*IBufferAttributesGetEncodingType)(void* attrs) = nullptr;
   // 张量维度（返回 Snpe_TensorShape_t*，用下面的 TensorShapeRank/At 读）。
   // 导出符号 Snpe_IBufferAttributes_GetDims 在 libSNPE 里存在，只是原先没绑——
   // 没有它就拿不到每层元素数，user buffer 无法按真实大小分配。
   void* (*IBufferAttributesGetDims)(void* attrs) = nullptr;
-  // TF-N 编码：Snpe_UserBufferEncodingTfN_*
-  void (*TfNGetMin)(void* encoding, float* outMin) = nullptr;
-  void (*TfNGetQuantizedStepSize)(void* encoding, float* outStep) = nullptr;
+  // TF-N 编码读取是【按值返回 float】（`float GetMin(handle)`），不是出参——
+  // 旧绑定按 (handle, float*) 传，min/step 永远读不到（打印出垃圾返回码）。
+  // 只对 TF8/TF16（encType 10/11）的编码调用，对 FLOAT 编码调用是未定义行为。
+  float (*TfNGetMin)(void* encoding) = nullptr;
+  float (*TfNGetQuantizedStepSize)(void* encoding) = nullptr;
+  float (*TfNGetMax)(void* encoding) = nullptr;
   // 形状与缓冲：Snpe_TensorShape_* / Snpe_Util_CreateUserBuffer
   // 注意 CreateDimsSize 的维度数组是 size_t*（64 位）——按 int* 传会让 SNPE
   // 把相邻两个 int 拼成一个垃圾维度，形状非法、CreateUserBuffer 直接返回空。
@@ -138,6 +144,13 @@ struct SnpeApi {
   // 传给 CreateUserBuffer 的 encoding 参数。
   void* (*UserBufferEncodingFloatCreate)() = nullptr;
   void (*UserBufferEncodingFloatDelete)(void* encoding) = nullptr;
+  // TF-N 编码（Snpe_UserBufferEncodingTfN_Create(stepFor0, stepSize, bitWidth)）：
+  // int8 .dlc 的缓冲用它。语义 real = (code - stepFor0) * stepSize，其中
+  // stepFor0 = 码值中代表 0.0 的那个（零点），由属性里的 min/step 推出：
+  // min 对应最小码 -128 → stepFor0 = -128 - min/step。
+  void* (*UserBufferEncodingTfNCreate)(uint64_t stepFor0, float stepSize,
+                                       unsigned char bitWidth) = nullptr;
+  void (*UserBufferEncodingTfNDelete)(void* encoding) = nullptr;
 
   // ---- 用户缓冲（ApplicationBufferMap，float 直填，作为兜底）----
   void* (*ApplicationBufferMapCreate)() = nullptr;
