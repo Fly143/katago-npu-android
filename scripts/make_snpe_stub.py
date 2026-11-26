@@ -39,6 +39,11 @@ def main() -> None:
     ap.add_argument("--score-channels", type=int, default=4)
     ap.add_argument("--policy-channels", type=int, default=1)
     ap.add_argument("--ownership-channels", type=int, default=1)
+    ap.add_argument("--output-layers", default="",
+                    help="optional 9th token: comma-separated output NODE names "
+                         "(converter node names, not tensor names), e.g. "
+                         "'p2/w,matmulpass,v3/w,sv3/w,vownership/w'. SNPE exposes "
+                         "only a single output unless SetOutputLayers gets these.")
     ap.add_argument("--out", required=True, help="output .bin.gz")
     args = ap.parse_args()
 
@@ -52,9 +57,14 @@ def main() -> None:
         str(args.policy_channels),
         str(args.ownership_channels),
     ]
+    if args.output_layers:
+        fields.append(args.output_layers)
     data = ("\n".join(fields) + "\n").encode("utf-8")
-    with gzip.open(args.out, "wb", mtime=0) as f:
-        f.write(data)
+    with open(args.out, "wb") as raw:
+        # mtime=0 keeps the output byte-reproducible (gzip.open has no mtime
+        # kwarg; GzipFile does).
+        with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as f:
+            f.write(data)
     print("wrote", args.out, "(%d bytes gzipped, %d raw)" % (len(gzip.open(args.out, "rb").read()), len(data)))
     print("stub fields:", " ".join(fields))
 

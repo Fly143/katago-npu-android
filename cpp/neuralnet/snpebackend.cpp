@@ -103,7 +103,7 @@ static void ensureAdspLibraryPath(const std::string& modelPath) {
   }
 
   // Sanitise whatever is already set. Something earlier in our process leaves
-  // ADSP_LIBRARY_PATH looking like "…:;/system/lib/rfsa/adsp;/system/vendor/
+  // ADSP_LIBRARY_PATH looking like "";/system/lib/rfsa/adsp;/system/vendor/
   // lib/rfsa/adsp;/dsp" -- semicolon segments. That value is fatal: the DSP
   // opens the skel file fine but then resolves its symbols as undefined
   // ("Undefined symbol snpe_2_51_0_skel_handle_invoke_uri"), so HTP never
@@ -179,7 +179,7 @@ static void requirePlainDlc(const std::vector<unsigned char>& data, const std::s
 
 // Bundled result of buildSnpeHandle: the SNPE handle, its container, and the
 // in-memory buffer the container was opened from (kept alive for the container's
-// lifetime — DlContainer_OpenBuffer references, not copies, the buffer).
+// lifetime "DlContainer_OpenBuffer references, not copies, the buffer).
 struct SnpeBundle {
   void* snpe = nullptr;
   void* container = nullptr;
@@ -189,10 +189,14 @@ struct SnpeBundle {
 // Open container (from in-memory buffer) -> create builder -> configure ->
 // build. Shared by loadModelFile and createComputeContext so the two paths
 // cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
-SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
-  // Enable SNPE verbose logging to capture internal build errors.
-  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(4);
-  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(4);
+SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
+                            const std::vector<std::string>& outLayerNames) {
+  // Log level: WARN (2). This used to force VERBOSE (4) here, which is where
+  // the six-figure stderr floods came from -- loadApi's level was irrelevant
+  // because every build reset it. Build diagnostics that matter are ERROR
+  // level; KATAGO_SNPE_LOGLEVEL is honoured by loadApi for anything deeper.
+  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(2);
+  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(2);
 
   // Make the DSP skel libraries findable before anything touches the HTP
   // backend. Must run before the first dlopen of the QNN/SNPE HTP stubs,
@@ -267,7 +271,7 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
                              " (" + lastSnpeError() + ")");
   }
   // Debug: check container's [0x18] pointer (network/model handle, required by Build)
-  // Skipped — reading arbitrary offsets from the container struct segfaults;
+  // Skipped "reading arbitrary offsets from the container struct segfaults;
   // the SNPE library manages this internally.
   fprintf(stderr, "SNPE: container = %p\n", container);
   // Create RuntimeList BEFORE SNPEBuilderCreate, matching the reference
@@ -361,28 +365,36 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   bool usbOk = api->SNPEBuilderSetUseUserSuppliedBuffers(builder, true);
   fprintf(stderr, "SNPE: SetUseUserSuppliedBuffers -> %s\n", usbOk ? "FAIL" : "OK");
 
-  // Output layers: default to the container's own declared outputs. Our .dlc
-  // (qairt-converter) declares exactly what the engine should read, and
-  // forcing another model's layer names here made Build fail with error204
-  // ("One or more specified output layers don't exist"). Graphs that really
-  // need explicit outputs can pass KATAGO_SNPE_OUTPUT_LAYERS=a,b,c; "none" or
-  // unset keeps the default.
+  // Output layers: SNPE does NOT expose a container's declared outputs on
+  // its own -- without this, GetOutputTensorNames returns a single tensor
+  // (whichever the graph happens to list first) and the engine silently
+  // loses the value/score/ownership/pass heads. The reference engine calls
+  // SetOutputLayers too. Sources, in order:
+  //   1. KATAGO_SNPE_OUTPUT_LAYERS=a,b,c (or "none" to disable);
+  //   2. the stub's optional 9th token -- comma-separated NODE names (the
+  //      converter's node names, e.g. "p2/w,matmulpass,v3/w,sv3/w,
+  //      vownership/w" -- tensor names give error204);
+  //   3. otherwise skip and let SNPE pick (old stubs keep working).
   void* outputNames = nullptr;
   bool outLayersOk = false;
+  std::vector<std::string> layerNames;
   if (const char* envOut = getenv("KATAGO_SNPE_OUTPUT_LAYERS");
       envOut != nullptr && *envOut != '\0' && std::strcmp(envOut, "none") != 0) {
+    const char* p = envOut;
+    while (*p != '\0') {
+      const char* comma = std::strchr(p, ',');
+      const size_t len = comma != nullptr ? (size_t)(comma - p) : std::strlen(p);
+      if (len > 0) layerNames.emplace_back(p, len);
+      p = comma != nullptr ? comma + 1 : p + len;
+    }
+  } else {
+    layerNames = outLayerNames;
+  }
+  if (!layerNames.empty()) {
     outputNames = api->StringListCreate();
     if (outputNames != nullptr) {
-      const char* p = envOut;
-      while (*p != '\0') {
-        const char* comma = std::strchr(p, ',');
-        const size_t len = comma != nullptr ? (size_t)(comma - p) : std::strlen(p);
-        if (len > 0) {
-          std::string name(p, len);
-          api->StringListAppend(outputNames, name.c_str());
-        }
-        p = comma != nullptr ? comma + 1 : p + len;
-      }
+      for (const std::string& name : layerNames)
+        api->StringListAppend(outputNames, name.c_str());
       if (api->StringListSize != nullptr) {
         fprintf(stderr, "SNPE: StringList size = %u\n", api->StringListSize(outputNames));
       }
@@ -392,7 +404,7 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
       // it in the destructor, not right after SetOutputLayers)
     }
   } else {
-    fprintf(stderr, "SNPE: SetOutputLayers -> skipped (container's declared outputs)\n");
+    fprintf(stderr, "SNPE: SetOutputLayers -> skipped (no output layer names)\n");
   }
 
   // Performance profile. The enum is DEFAULT/BALANCED=0, HIGH_PERFORMANCE=1,
@@ -407,13 +419,13 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   bool perfOk = api->SNPEBuilderSetPerformanceProfile(builder, perfProfile);
   fprintf(stderr, "SNPE: SetPerformanceProfile(%d) -> %s\n", perfProfile,
           perfOk ? "FAIL" : "OK");
-  // Profiling level 0 (none) — reference engine calls SetProfilingLevel(0)
+  // Profiling level 0 (none) "reference engine calls SetProfilingLevel(0)
   // between SetPerformanceProfile and SetExecutionPriorityHint.
   if (api->SNPEBuilderSetProfilingLevel != nullptr) {
     bool profOk = api->SNPEBuilderSetProfilingLevel(builder, 0 /* kProfilingNone */);
     fprintf(stderr, "SNPE: SetProfilingLevel -> %s\n", profOk ? "FAIL" : "OK");
   }
-  // Reference engine disasm (0x11a4c0-0x11a4d4): orr w1,wzr,#1 → both get 1.
+  // Reference engine disasm (0x11a4c0-0x11a4d4): orr w1,wzr,#1 →both get 1.
   // SetExecutionPriorityHint(HIGH) and SetCacheCompatibilityMode(ENABLED).
   bool prioOk = api->SNPEBuilderSetExecutionPriorityHint(builder, 1 /* kPriorityHigh */);
   fprintf(stderr, "SNPE: SetExecutionPriorityHint -> %s\n", prioOk ? "FAIL" : "OK");
@@ -483,7 +495,7 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
   // creation. However, the default accelerated init requires the HTP context
   // to be properly initialized (libhexagon_interface.so), which is missing on
   // this device. When accelerated init fails, SNPE falls back to cache-based
-  // init, which requires SetCacheCompatibilityMode to work — but that sets
+  // init, which requires SetCacheCompatibilityMode to work "but that sets
   // error 310 on this device. Try SetAcceleratedInit(false) to skip the
   // accelerated path entirely and go straight to regular Build.
   if (api->SNPEBuilderSetAcceleratedInit != nullptr) {
@@ -565,8 +577,8 @@ NeuralNet::BatchPolicy getBatchPolicy(ConfigParser& cfg) { return NeuralNet::Bat
 int getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) { return 1; }
 
 LoadedModel* loadModelFile(const std::string& file, const std::string& expectedSha256) {
-  // 触发 dlopen + 符号解析。getApi() 只查状态不触发加载，必须在首次使用前
-  // 调用 loadApi()，否则 g_loaded 永远为 false。
+  // 触发 dlopen + 符号解析。getApi() 只查状态不触发加载，必须在首次使用
+  // 时调用 loadApi()，否则 g_loaded 永远为 false。
   std::string loadErr;
   loadApi(&loadErr);
   SnpeApi* api = getApi();
@@ -598,6 +610,25 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
          >> desc.numOwnershipChannels;
   if (stubIn.fail())
     throw std::runtime_error("Neural net: SNPE stub parse failed for " + file);
+  // Optional 9th token: comma-separated output NODE names (the converter's
+  // node names, e.g. "p2/w,matmulpass,v3/w,sv3/w,vownership/w"). SNPE only
+  // exposes a single output unless SetOutputLayers is told these, which is
+  // how the reference engine gets all five heads. Old8-field stubs simply
+  // leave this empty and the builder keeps its default.
+  {
+    std::string outLayersTok;
+    if (stubIn >> outLayersTok) {
+      size_t p = 0;
+      while (p < outLayersTok.size()) {
+        size_t c = outLayersTok.find(',', p);
+        if (c == std::string::npos) c = outLayersTok.size();
+        if (c > p) model->outputNames.emplace_back(outLayersTok.substr(p, c - p));
+        p = c + 1;
+      }
+      fprintf(stderr, "SNPE: stub output layers: %zu (%s)\n", model->outputNames.size(),
+              outLayersTok.c_str());
+    }
+  }
   if (desc.modelVersion > NNModelVersion::latestModelVersionImplemented)
     throw std::runtime_error("Neural net: model version " + std::to_string(desc.modelVersion)
       + " exceeds supported maximum " + std::to_string(NNModelVersion::latestModelVersionImplemented));
@@ -614,7 +645,7 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
   // One loadability check only: open + build + immediately release. The handle
   // that stays resident is built in createComputeContext, so it cannot dangle
   // across threads.
-  SnpeBundle* bundle = buildSnpeHandle(api, model->dlcPath);
+  SnpeBundle* bundle = buildSnpeHandle(api, model->dlcPath, model->outputNames);
   api->SNPEDelete(bundle->snpe);
   api->DlContainerDelete(bundle->container);
   delete bundle->buffer;
@@ -643,7 +674,7 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
 
   // Build the resident handle; the bundle (snpe + container + buffer) is stored
   // on the context and released together by freeComputeContext.
-  SnpeBundle* bundle = buildSnpeHandle(api, loadedModel->dlcPath);
+  SnpeBundle* bundle = buildSnpeHandle(api, loadedModel->dlcPath, loadedModel->outputNames);
   ctx->handle = bundle;
 
   // Fetch I/O layer names and attributes. Per the SDK's own SNPE.h:
@@ -717,11 +748,29 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
           if (api->TfNGetMin != nullptr) li.min = api->TfNGetMin(encoding);
           if (api->TfNGetQuantizedStepSize != nullptr)
             li.step = api->TfNGetQuantizedStepSize(encoding);
-          // TF-N zero point. real = (code - stepFor0) * step, and min is the
-          // real value at the smallest int8 code (-128), so
-          //   min = (-128 - stepFor0) * step   ->   stepFor0 = -128 - min/step.
-          if (li.elementSize == 1 && li.step > 0.0f)
-            li.stepFor0 = (long)std::lround(-128.0 - (double)li.min / (double)li.step);
+          // TF-N zero point: min is the real value at the LOWEST code and
+          // real = (code - stepFor0) * step, so stepFor0 = codeLo - min/step.
+          // Which code space SNPE uses is not stated in the headers, but
+          // Snpe_UserBufferEncodingTfN_Create takes uint64_t stepFor0 and
+          // SNPE's classic activations are uint8 -- both point at UNSIGNED
+          // codes (0..255, stepFor0 = -min/step). The signed reading
+          // (-128..127, stepFor0 = -128 - min/step) produced garbage outputs:
+          // search reuse blew up to97 visits/eval and moves landed off the
+          // board. KATAGO_SNPE_TF_SIGNED=1 keeps the signed variant for A/B.
+          if (li.elementSize == 1 && li.step > 0.0f) {
+            li.tfSigned = getenv("KATAGO_SNPE_TF_SIGNED") != nullptr;
+            if (li.tfSigned) {
+              li.codeLo = -128;
+              li.codeHi = 127;
+              li.stepFor0 = (long)std::lround(-128.0 - (double)li.min / (double)li.step);
+            } else {
+              li.codeLo = 0;
+              li.codeHi = 255;
+              li.stepFor0 = (long)std::lround(-(double)li.min / (double)li.step);
+            }
+            if (li.stepFor0 < li.codeLo) li.stepFor0 = li.codeLo;
+            if (li.stepFor0 > li.codeHi) li.stepFor0 = li.codeHi;
+          }
         }
         fprintf(stderr, "SNPE:   encoding=%p type=%d min=%g step=%g sfp=%ld\n",
                 encoding, encType, (double)li.min, (double)li.step, li.stepFor0);
@@ -775,7 +824,39 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   return handle.release();
 }
 
-void freeComputeHandle(ComputeHandle* computeHandle) { delete computeHandle; }
+// Release a handle's persistent SNPE I/O objects (maps, buffers, strides
+// shapes, encodings). Safe to call on a partially built handle: every field
+// is nulled as it is freed. Used both by freeComputeHandle and by the
+// first-build failure path in getOutput.
+static void releaseSnpeIo(SnpeApi* api, ComputeHandle* h) {
+  if (api == nullptr || h == nullptr) return;
+  if (h->ioInMap != nullptr && api->UserBufferMapDelete != nullptr) {
+    api->UserBufferMapDelete(h->ioInMap);
+    h->ioInMap = nullptr;
+  }
+  if (h->ioOutMap != nullptr && api->UserBufferMapDelete != nullptr) {
+    api->UserBufferMapDelete(h->ioOutMap);
+    h->ioOutMap = nullptr;
+  }
+  for (void* ub : h->ioBuffers)
+    if (api->IUserBufferDelete != nullptr) api->IUserBufferDelete(ub);
+  h->ioBuffers.clear();
+  for (void* sh : h->ioShapes)
+    if (api->TensorShapeDelete != nullptr) api->TensorShapeDelete(sh);
+  h->ioShapes.clear();
+  for (void* enc : h->ioTfN)
+    if (api->UserBufferEncodingTfNDelete != nullptr) api->UserBufferEncodingTfNDelete(enc);
+  h->ioTfN.clear();
+  if (h->ioFloatEnc != nullptr && api->UserBufferEncodingFloatDelete != nullptr)
+    api->UserBufferEncodingFloatDelete(h->ioFloatEnc);
+  h->ioFloatEnc = nullptr;
+  h->ioBuilt = false;
+}
+
+void freeComputeHandle(ComputeHandle* computeHandle) {
+  releaseSnpeIo(getApi(), computeHandle);
+  delete computeHandle;
+}
 
 bool isUsingFP16(const ComputeHandle* computeHandle) {
   (void)computeHandle;
@@ -824,14 +905,19 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // Stage 1: apply the requested symmetry to the input features. Done here
     // rather than by the accelerator so the graph stays small and identical
     // for all eight symmetries.
-    std::vector<float> spatial((size_t)area * computeHandle->numSpatialFeatures);
+    // Persistent staging (handle-owned): the user buffers SNPE wraps point
+    // into these, so they must outlive the buffers -- see the ioBuilt block
+    // in Stage 2. assign() keeps the old value-initialisation semantics.
+    auto& spatial = computeHandle->spatial;
+    spatial.assign((size_t)area * computeHandle->numSpatialFeatures, 0.0f);
     SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, computeHandle->nnYLen,
                                             computeHandle->nnXLen, computeHandle->numSpatialFeatures,
                                             computeHandle->useNHWC, in->symmetry);
 
     // InputMask = spatial channel 0, in the same [y][x] layout. Must be written
     // alongside spatial: the graph has many consumers of the mask.
-    std::vector<float> maskBuf((size_t)area);
+    auto& maskBuf = computeHandle->maskBuf;
+    maskBuf.assign((size_t)area, 0.0f);
     if (computeHandle->useNHWC) {
       const size_t nch = (size_t)computeHandle->numSpatialFeatures;
       for (size_t i = 0; i < (size_t)area; i++) maskBuf[i] = spatial[i * nch];
@@ -840,7 +926,8 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     }
 
     // Global input: the row's global features, symmetry-applied.
-    std::vector<float> global;
+    auto& global = computeHandle->global;
+    global.clear();
     if (computeHandle->numGlobalFeatures > 0 && in->rowGlobalBuf.size() >= (size_t)computeHandle->numGlobalFeatures) {
       global.resize((size_t)computeHandle->numGlobalFeatures);
       SymmetryHelpers::copyInputsWithSymmetry(in->rowGlobalBuf.data(), global.data(), 1, 1, 1,
@@ -855,14 +942,15 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // same UserBufferMap flow covers both. For int8 we quantize inputs and
     // dequantize outputs against the layer's own TF-N parameters:
     //     real = (code - stepFor0) * step
-    //     code = clamp(round(real / step) + stepFor0, -128, 127)
-    // the TensorFlow-style fixed point snpe-dlc-quant produces, with
-    // stepFor0 = -128 - min/step derived once at context creation.
+    //     code = clamp(round(real / step) + stepFor0, codeLo, codeHi)
+    // with the code space (unsigned0..255 by default, signed -128..127 under
+    // KATAGO_SNPE_TF_SIGNED=1) and stepFor0 fixed once at context creation.
 
     // The .dlc's tensors are NCHW (verified in the model proto: inputs are
     // 1,22,19,19 / 1,19,1,1 / 1,1,19,19). Stage 1 built `spatial` in whatever
     // layout the descriptor asked for, so transpose when it is NHWC.
-    std::vector<float> spatialNchw;
+    // Handle-owned so the user buffer's pointer stays valid across evals.
+    auto& spatialNchw = computeHandle->spatialNchw;
     const float* spatialPtr = spatial.data();
     if (computeHandle->useNHWC) {
       spatialNchw.resize(spatial.size());
@@ -877,38 +965,33 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // Execute entry point), and Util_CreateUserBuffer wraps a caller-owned
     // pointer: (buffer, bytes, strides, encoding) -- the name belongs to
     // Map_Add, not to Create. Errors are Snpe_ErrorCode_t: 0 = success.
-    void* inMap = api->UserBufferMapCreate();
-    if (inMap == nullptr) {
-      throw std::runtime_error("Neural net: SNPE input buffer map creation failed");
+    //
+    // The maps/encodings are created ONCE on the first eval and reused
+    // (ioBuilt): constructing and destroying them around every Execute left
+    // SNPE's internals holding pointers into freed objects -- intermittent
+    // null+8 SIGSEGV inside Snpe_SNPE_ExecuteUserBuffers -- and the churn is
+    // per-eval overhead besides. The wrapped data lives in the handle for the
+    // same reason.
+    if (!computeHandle->ioBuilt) {
+      computeHandle->ioInMap = api->UserBufferMapCreate();
+      if (computeHandle->ioInMap == nullptr) {
+        throw std::runtime_error("Neural net: SNPE input buffer map creation failed");
+      }
+      computeHandle->ioOutMap = api->UserBufferMapCreate();
+      if (computeHandle->ioOutMap == nullptr) {
+        releaseSnpeIo(api, computeHandle);
+        throw std::runtime_error("Neural net: SNPE output buffer map creation failed");
+      }
+      computeHandle->ioFloatEnc = (api->UserBufferEncodingFloatCreate != nullptr)
+                                      ? api->UserBufferEncodingFloatCreate()
+                                      : nullptr;
+      fprintf(stderr, "SNPE: float encoding handle = %p\n", computeHandle->ioFloatEnc);
     }
-    void* outMap = api->UserBufferMapCreate();
-    if (outMap == nullptr) {
-      api->UserBufferMapDelete(inMap);
-      throw std::runtime_error("Neural net: SNPE output buffer map creation failed");
-    }
-    void* floatEnc = (api->UserBufferEncodingFloatCreate != nullptr)
-                         ? api->UserBufferEncodingFloatCreate()
-                         : nullptr;
-    fprintf(stderr, "SNPE: float encoding handle = %p\n", floatEnc);
-    std::vector<void*> ownedBuffers;
-    std::vector<void*> ownedShapes;   // strides shapes; freed after the buffers
-    std::vector<void*> ownedTfN;      // per-layer TF-N encodings
 
-    auto cleanup = [&]() {
-      api->UserBufferMapDelete(inMap);
-      api->UserBufferMapDelete(outMap);
-      for (void* ub : ownedBuffers)
-        if (api->IUserBufferDelete != nullptr) api->IUserBufferDelete(ub);
-      for (void* sh : ownedShapes)
-        if (api->TensorShapeDelete != nullptr) api->TensorShapeDelete(sh);
-      for (void* enc : ownedTfN)
-        if (api->UserBufferEncodingTfNDelete != nullptr)
-          api->UserBufferEncodingTfNDelete(enc);
-      if (floatEnc != nullptr && api->UserBufferEncodingFloatDelete != nullptr)
-        api->UserBufferEncodingFloatDelete(floatEnc);
-    };
     auto fail = [&](const std::string& why) -> void {
-      cleanup();
+      // A failure during the first build must release the partial objects so
+      // the next eval can start over; after that the objects stay put.
+      if (!computeHandle->ioBuilt) releaseSnpeIo(api, computeHandle);
       throw std::runtime_error(why);
     };
 
@@ -923,7 +1006,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // matching encodings are what let SNPE treat our bytes as the tensor's.
     auto wrapAndAdd = [&](void* map, const std::string& name, const void* data,
                           size_t count, size_t elemSize, const LayerInfo& li) -> bool {
-      void* enc = floatEnc;
+      void* enc = computeHandle->ioFloatEnc;
       if (elemSize == 1) {
         if (li.step <= 0.0f) {
           fprintf(stderr, "SNPE: int8 layer '%s' has no TF-N encoding (step=0)\n",
@@ -937,7 +1020,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           fprintf(stderr, "SNPE: TfN encoding create failed for '%s'\n", name.c_str());
           return false;
         }
-        ownedTfN.push_back(enc);
+        computeHandle->ioTfN.push_back(enc);
       }
       if (enc == nullptr) return false;
       void* strides = nullptr;
@@ -950,7 +1033,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           acc *= (li.dims[(size_t)i] > 0 ? (size_t)li.dims[(size_t)i] : (size_t)1);
         }
         strides = api->TensorShapeCreateDimsSize(byteStrides.data(), byteStrides.size());
-        if (strides != nullptr) ownedShapes.push_back(strides);
+        if (strides != nullptr) computeHandle->ioShapes.push_back(strides);
       }
       void* ub = api->UtilCreateUserBuffer(const_cast<void*>(data), count * elemSize,
                                            strides, enc);
@@ -959,7 +1042,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                 name.c_str(), count * elemSize, li.dims.size(), lastSnpeError().c_str());
         return false;
       }
-      ownedBuffers.push_back(ub);
+      computeHandle->ioBuffers.push_back(ub);
       const int rc = api->UserBufferMapAdd(map, name.c_str(), ub);
       if (rc != 0) {
         fprintf(stderr, "SNPE: UserBufferMap_Add rc=%d name=%s (%s)\n", rc, name.c_str(),
@@ -969,26 +1052,28 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       return true;
     };
 
-    // Quantized-input staging for an int8 .dlc. Reserved before the loop:
-    // push_back must not reallocate, or the pointers SNPE already holds from
-    // UserBufferMap_Add would dangle.
-    std::vector<std::vector<int8_t>> inQ;
-    inQ.reserve(computeHandle->layers.size());
-
     // Inputs: match the recorded layers to the three roles by tensor name
-    // (InputSpatial / InputGlobal / InputMask from the ONNX export).
+    // (InputSpatial / InputGlobal / InputMask from the ONNX export). The
+    // float sources are handle-owned (persistent); int8 inputs quantize into
+    // handle-owned byte stores that the user buffers wrap. Refilled every
+    // eval, wrapped only on the first.
+    const bool built = computeHandle->ioBuilt;
     for (const LayerInfo& li : computeHandle->layers) {
       const float* data = nullptr;
       size_t count = 0;
+      std::vector<uint8_t>* qStore = nullptr;
       if (li.name.find("Spatial") != std::string::npos) {
         data = spatialPtr;
         count = (size_t)area * (size_t)computeHandle->numSpatialFeatures;
+        qStore = &computeHandle->ioSpatialQ;
       } else if (li.name.find("Global") != std::string::npos) {
         data = global.data();
         count = global.size();
+        qStore = &computeHandle->ioGlobalQ;
       } else if (li.name.find("Mask") != std::string::npos) {
         data = maskBuf.data();
         count = maskBuf.size();
+        qStore = &computeHandle->ioMaskQ;
       } else {
         fail("Neural net: SNPE input layer '" + li.name +
              "' does not match a KataGo export input (Spatial/Global/Mask)");
@@ -1002,81 +1087,98 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
       const void* bindPtr = static_cast<const void*>(data);
       if (li.elementSize == 1) {
-        // int8 .dlc: quantize against this layer's TF-N parameters.
+        // int8 .dlc: quantize against this layer's TF-N parameters into the
+        // persistent store (resize allocates once; later evals overwrite in
+        // place so the buffer pointer SNPE holds stays valid).
         if (li.step <= 0.0f) {
           fail("Neural net: SNPE input '" + li.name +
                "' is int8 but carries no TF-N encoding");
         }
-        inQ.emplace_back();
-        std::vector<int8_t>& q = inQ.back();
-        q.resize(count);
+        if (qStore == nullptr) {
+          fail("Neural net: SNPE input '" + li.name + "' has no staging store");
+        }
+        if (qStore->size() != count) qStore->resize(count);
         for (size_t k = 0; k < count; k++) {
           const float scaled = data[k] / li.step;
           long code = (long)(scaled >= 0 ? scaled + 0.5f : scaled - 0.5f) + li.stepFor0;
-          if (code < -128) code = -128;
-          else if (code > 127) code = 127;
-          q[k] = (int8_t)code;
+          if (code < li.codeLo) code = li.codeLo;
+          else if (code > li.codeHi) code = li.codeHi;
+          (*qStore)[k] = (uint8_t)code;  // signed codes as two's-complement bytes
         }
-        bindPtr = q.data();
+        bindPtr = qStore->data();
       }
-      if (!wrapAndAdd(inMap, li.name, bindPtr, count, li.elementSize, li)) {
-        fail("Neural net: SNPE buffer bind failed for input '" + li.name + "' (" +
-             lastSnpeError() + ")");
-      }
-    }
-
-    // Outputs: one staging vector per recorded output layer, sized by its dims.
-    // For an int8 .dlc the bytes SNPE writes are TF-N codes; dequantize them
-    // into the float vectors Stage 3 packs, using the same encoding we gave
-    // the buffer (so the codes are the tensor's own).
-    std::vector<std::vector<float>> outBufs(computeHandle->outputLayers.size());
-    std::vector<std::vector<int8_t>> outQ(computeHandle->outputLayers.size());
-    for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
-      const LayerInfo& li = computeHandle->outputLayers[i];
-      if (li.count == 0) {
-        fail("Neural net: SNPE output '" + li.name + "' has unknown element count");
-      }
-      if (li.elementSize == 1) {
-        if (li.step <= 0.0f) {
-          fail("Neural net: SNPE output '" + li.name +
-               "' is int8 but carries no TF-N encoding");
-        }
-        outQ[i].assign(li.count, 0);
-        if (!wrapAndAdd(outMap, li.name, outQ[i].data(), li.count, 1, li)) {
-          fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
-               lastSnpeError() + ")");
-        }
-      } else {
-        outBufs[i].assign(li.count, 0.0f);
-        if (!wrapAndAdd(outMap, li.name, outBufs[i].data(), li.count, 4, li)) {
-          fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+      if (!built) {
+        if (!wrapAndAdd(computeHandle->ioInMap, li.name, bindPtr, count, li.elementSize, li)) {
+          fail("Neural net: SNPE buffer bind failed for input '" + li.name + "' (" +
                lastSnpeError() + ")");
         }
       }
     }
 
-    const int execRc = api->SNPEExecuteUserBuffers(snpe, inMap, outMap);
-    cleanup();
+    // Outputs: sized once into the handle's persistent vectors (the buffers
+    // wrap them, so they must not be reallocated afterwards). For an int8
+    // .dlc the bytes SNPE writes are TF-N codes; dequantize them into the
+    // float vectors Stage 3 packs, using the same encoding we gave the
+    // buffer (so the codes are the tensor's own).
+    if (!built) {
+      computeHandle->outputTensors.resize(computeHandle->outputLayers.size());
+      computeHandle->ioOutQ.resize(computeHandle->outputLayers.size());
+      for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+        const LayerInfo& li = computeHandle->outputLayers[i];
+        if (li.count == 0) {
+          fail("Neural net: SNPE output '" + li.name + "' has unknown element count");
+        }
+        if (li.elementSize == 1) {
+          if (li.step <= 0.0f) {
+            fail("Neural net: SNPE output '" + li.name +
+                 "' is int8 but carries no TF-N encoding");
+          }
+          computeHandle->ioOutQ[i].assign(li.count, 0);
+          if (!wrapAndAdd(computeHandle->ioOutMap, li.name, computeHandle->ioOutQ[i].data(),
+                          li.count, 1, li)) {
+            fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+                 lastSnpeError() + ")");
+          }
+        } else {
+          computeHandle->outputTensors[i].assign(li.count, 0.0f);
+          if (!wrapAndAdd(computeHandle->ioOutMap, li.name,
+                          computeHandle->outputTensors[i].data(), li.count, 4, li)) {
+            fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+                 lastSnpeError() + ")");
+          }
+        }
+      }
+      // Everything is bound: from here on the objects outlive individual evals.
+      computeHandle->ioBuilt = true;
+    }
+
+    const int execRc =
+        api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
     if (execRc != 0) {
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
     }
 
-    // Dequantize int8 outputs: real = (code - stepFor0) * step.
+    // Dequantize int8 outputs: real = (code - stepFor0) * step, where the
+    // byte is read back as unsigned (0..255) or signed (-128..127) to match
+    // the convention chosen when stepFor0 was derived.
     for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
       const LayerInfo& li = computeHandle->outputLayers[i];
       if (li.elementSize != 1) continue;
-      outBufs[i].resize(li.count);
+      std::vector<float>& dst = computeHandle->outputTensors[i];
+      if (dst.size() != li.count) dst.resize(li.count);
       for (size_t k = 0; k < li.count; k++) {
-        outBufs[i][k] = (float)((int)outQ[i][k] - li.stepFor0) * li.step;
+        const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[i][k]
+                                     : (int)computeHandle->ioOutQ[i][k];
+        dst[k] = (float)(code - li.stepFor0) * li.step;
       }
     }
 
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --
     // converters disagree on order, and reading positionally can pick the
     // one-float pass tensor as the policy) and lay them out in raw.
+    // outputTensors is already filled in place (persistent, see above).
     computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
-    computeHandle->outputTensors = std::move(outBufs);
     {
       std::vector<std::vector<float>>& ots = computeHandle->outputTensors;
       int iPol = -1, iPass = -1, iValue = -1, iScore = -1, iOwn = -1;

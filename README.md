@@ -16,7 +16,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | **DSP 已打通**：自产 int8 量化 dlc 在 HTP 上推理并落子，**463 nnEval/s**（float 版274、QNN 参考1098）；int8-I/O 原生路径已就位待兼容量化产物 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | **912-915 nnEval/s**（QNN 参考1098 → 差距1.20×）：SDK 整套栈 + int8 dlc、5 输出齐全、reuse 健康、连跑零崩溃；四个修复见本节末 |
 | 4 | 性能调优 | 引擎 + 内置权重反超原版（3112 vs 1670 v/s）；自研量化 1099 evals/s 也反超参考（1070），过程见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -843,6 +843,40 @@ QAIRT 2.40 的量化器给 dlc 写入的图设置 `GraphHtpSettings option 66`�
 dlc（根治）；② 定位 QAIRT2.40 输出里触发 fp16/option66 的具体设置并从 dlc 中
 剔除（需要 model proto schema，可从 QNN 开源样例拿）；③ 短期接受 463。
 注意 `scripts/quantize_dlc.py` 里的配方产出的就是当前这个 463 配置。
+
+### 最新：912-915 nnEval/s（把1.20× 差距钉住的四个修复）
+
+上面的463 是中间态；叠加下面四个修复后，**同一台机器 10 手搜索日志两次连跑
+912 / 915 nnEval/s，reuse 2.8-3.0，连跑零崩溃**（QNN 参考1098 → 差距1.20×）：
+
+1. **`SetOutputLayers`（存根第9字段）**——SNPE 默认**只暴露1个输出**，
+   value/score/ownership/pass 全丢（reuse 退化到7-13、value 恒0）。参考引擎
+   的符号表里就有 `SetOutputLayers`，这是它拿全五个头的方式。节点名（不是
+   张量名！张量名报204）：`p2/w,matmulpass,v3/w,sv3/w,vownership/w` —— 写进
+   我们自己的存根第9个 token（`make_snpe_stub.py --output-layers`），引擎解析
+   后设置；`KATAGO_SNPE_OUTPUT_LAYERS` 可覆盖，旧8字段存根自动回退。
+2. **I/O 对象常驻化（`ioBuilt`）**——原先每次 eval 建/销 map/编码/缓冲，
+   SNPE 内部留悬空指针 → `Snpe_SNPE_ExecuteUserBuffers` 内 null+8 的偶发
+   SIGSEGV（tombstone 符号化确认）。现在首次 eval 创建、之后复用，
+   `freeComputeHandle` 统一释放；顺带消掉每 eval 的对象开销。
+3. **TF-N 无符号约定**——按有符号(−128..127)解读输出是垃圾（reuse 97、棋
+   出界）。用 `snpe-net-run` 黑盒标定拿到 **SNPE 自己产出的 int8 码**与它自
+   己的 float 输出对照：`real = min + code×step`、码空间0..255、编码表
+   `offset=-238` 即 `zp=238` —— 与 `stepFor0 = round(−min/step)` 逐位吻合。
+   按此修正后着法完全正常。`KATAGO_SNPE_TF_SIGNED=1` 保留有符号变体可 A/B。
+4. **日志级别**——`buildSnpeHandle` 曾把级别强制回 VERBOSE(4)（10手12万行
+   stderr 的真正来源，loadApi 设的 WARN 被它覆盖）→ 改回 WARN(2)。
+
+配置组合（**两套栈必须成对替换**）：`snpelibs/`（SDK 的 libSNPE +
+libSnpeHtpPrepare + libSnpeHtpV73Stub）置顶 LD_LIBRARY_PATH + 模型旁
+`hexagon/`（SDK 的无版本号 skel）→ option66=0、FP16 行=0、568 算子全 DSP；
+App 的 libSNPE 配 SDK 的 skel 会 `runtime=DSP not available` 掉到 GPU/CPU
+（14/s）——混搭必炸。int8-I/O 用 `snpe-dlc-quant` 的产物（5输出齐），
+`qairt-quantizer` 默认保 float I/O。
+
+剩余1.20×：档位已 A/B 到最优（5=burst；0→5 = 264→488）、日志/批量/融合度
+均已排除（见上表），下一步是 SNPE 单次 Execute 的开销剖析（SetProfilingLevel
++ GetRuntimeProfilingInfo 逐层耗时）与2.51时代工具链（option66 根治）。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

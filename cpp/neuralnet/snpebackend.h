@@ -45,7 +45,9 @@ struct LayerInfo {
   float min = 0.0f;   // TF-N minimum
   float step = 0.0f; // TF-N quantized step size
   long stepFor0 = 0;  // TF-N zero point: the code that represents 0.0
-                      // (= -128 - min/step for int8; only meaningful when step > 0)
+  int codeLo = 0;     // code-space bounds:0..255 (unsigned, default) or
+  int codeHi = 255;   // -128..127 (signed, KATAGO_SNPE_TF_SIGNED=1)
+  bool tfSigned = false;
   bool isInput = false;
 };
 
@@ -112,9 +114,31 @@ struct ComputeHandle {
   // Raw input/output buffers, held across calls to avoid per-inference allocs.
   std::vector<float> spatial;
   std::vector<float> global;
+  std::vector<float> maskBuf;        // area-sized mask, derived from spatial
+  std::vector<float> spatialNchw;    // NCHW copy when the descriptor is NHWC
   std::vector<float> raw;          // normalized 1094-float output layout
   std::vector<float> policy;       // area-sized, post-optimism
   std::vector<std::vector<float>> outputTensors;
+
+  // Persistent SNPE I/O objects. The maps, encodings, strides shapes and
+  // user buffers are created once on the first eval and reused afterwards:
+  // creating and destroying them around every Execute left SNPE's internals
+  // holding pointers into freed objects (intermittent null+8 SIGSEGV inside
+  // Snpe_SNPE_ExecuteUserBuffers), and the per-eval churn is overhead on top.
+  // The data the buffers wrap must outlive the buffers too -- that is what
+  // the spatial/global/mask/spatialNchw/outputTensors fields above plus the
+  // int8 staging below provide.
+  bool ioBuilt = false;
+  void* ioInMap = nullptr;
+  void* ioOutMap = nullptr;
+  void* ioFloatEnc = nullptr;
+  std::vector<void*> ioBuffers;
+  std::vector<void*> ioShapes;   // strides shapes; freed after the buffers
+  std::vector<void*> ioTfN;      // per-layer TF-N encodings
+  std::vector<uint8_t> ioSpatialQ;  // int8 input staging -- only used when
+  std::vector<uint8_t> ioGlobalQ;   // the dlc's inputs are int8
+  std::vector<uint8_t> ioMaskQ;
+  std::vector<std::vector<uint8_t>> ioOutQ;  // raw int8 output codes
 };
 
 struct InputBuffers {};
