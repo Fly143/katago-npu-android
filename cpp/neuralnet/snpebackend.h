@@ -41,6 +41,7 @@ struct LayerInfo {
   void* userBuffer = nullptr;   // Snpe_IUserBuffer_t*
   unsigned int elementSize = 1;
   size_t count = 0;
+  std::vector<int> dims;        // per-dimension sizes, as the dlc declares them
   float min = 0.0f;   // TF-N minimum
   float step = 0.0f; // TF-N quantized step size
   bool isInput = false;
@@ -75,6 +76,9 @@ struct ComputeContext {
   // Input layer metadata captured from GetInputOutputBufferAttributes at
   // context creation. Transferred to the ComputeHandle in createComputeHandle.
   std::vector<LayerInfo> inputLayers;
+  // Same for the graph's outputs: name + element count + TF-N encoding, read
+  // once here so getOutput can size and bind its user buffers every call.
+  std::vector<LayerInfo> outputLayers;
 };
 
 struct ComputeHandle {
@@ -101,6 +105,7 @@ struct ComputeHandle {
   // GetInputOutputBufferAttributes. Each entry holds the user buffer SNPE
   // requires, its element count, and the TF-N quantization parameters.
   std::vector<LayerInfo> layers;
+  std::vector<LayerInfo> outputLayers;   // same metadata for the graph outputs
 
   // Raw input/output buffers, held across calls to avoid per-inference allocs.
   std::vector<float> spatial;

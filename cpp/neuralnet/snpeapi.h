@@ -92,43 +92,59 @@ struct SnpeApi {
 
   // ---- SNPE 本体：Snpe_SNPE_* ----
   void (*SNPEDelete)(void* snpeHandle) = nullptr;
-  // 取张量名：返回名字个数，同时把 Snpe_StringList_t 经 outNames 带回来
-  // （调用方负责 StringListDelete 释放）。
-  unsigned int (*SNPEGetInputTensorNames)(void* snpeHandle, void** outNames) = nullptr;
-  unsigned int (*SNPEGetOutputTensorNames)(void* snpeHandle, void** outNames) = nullptr;
-  // 取输入/输出层的属性集（含编码/维度/对齐），返回 Snpe_IBufferAttributes_t*
-  // 数组，调用方逐个 Snpe_IBufferAttributes_Delete 释放。
-  unsigned int (*SNPEGetInputOutputBufferAttributes)(void* snpeHandle, void** outInputs,
-                                                     void** outOutputs) = nullptr;
-  bool (*SNPEExecuteUserBuffers)(void* snpeHandle, void* inputMap, void* outputMap,
-                                 unsigned int instances) = nullptr;
+  // 取张量名：直接返回 Snpe_StringList_Handle_t（SDK 的 SNPE.h 原型如此——
+  // 没有出参、也没有计数；旧绑定按 (handle, outNames) 传，出参恒空，I/O 表
+  // 整片读不到）。计数用 StringListSize 拿。
+  void* (*SNPEGetInputTensorNames)(void* snpeHandle) = nullptr;
+  void* (*SNPEGetOutputTensorNames)(void* snpeHandle) = nullptr;
+  // 取层属性：按【张量名】返回单个 Snpe_IBufferAttributes_Handle_t，调用方
+  // Delete。不是数组出参（旧绑定把 &name 当成了二维出参，拿到的必然是空）。
+  void* (*SNPEGetInputOutputBufferAttributes)(void* snpeHandle, const char* name) = nullptr;
+  // 执行：两个 UserBufferMap、无 batch 参数；返回 Snpe_ErrorCode_t（0=成功，
+  // 旧绑定按 bool 读会把成功当成失败）。注意它要的是 UserBufferMap——
+  // ApplicationBufferMap 在 C API 里没有对应的 Execute 入口。
+  int (*SNPEExecuteUserBuffers)(void* snpeHandle, void* inputMap, void* outputMap) = nullptr;
 
   // ---- 量化用户缓冲：Snpe_UserBufferMap_* / Snpe_Util_CreateUserBuffer ----
   void* (*UserBufferMapCreate)() = nullptr;
   void (*UserBufferMapDelete)(void* mapHandle) = nullptr;
-  bool (*UserBufferMapAdd)(void* mapHandle, const char* name, void* userBuffer) = nullptr;
+  // 返回 Snpe_ErrorCode_t（0=成功），不是 bool。
+  int (*UserBufferMapAdd)(void* mapHandle, const char* name, void* userBuffer) = nullptr;
   // 属性对象：Snpe_IBufferAttributes_*
   void (*IBufferAttributesDelete)(void* attrs) = nullptr;
   unsigned int (*IBufferAttributesGetElementSize)(void* attrs) = nullptr;
   void* (*IBufferAttributesGetEncodingRef)(void* attrs) = nullptr;
+  // 张量维度（返回 Snpe_TensorShape_t*，用下面的 TensorShapeRank/At 读）。
+  // 导出符号 Snpe_IBufferAttributes_GetDims 在 libSNPE 里存在，只是原先没绑——
+  // 没有它就拿不到每层元素数，user buffer 无法按真实大小分配。
+  void* (*IBufferAttributesGetDims)(void* attrs) = nullptr;
   // TF-N 编码：Snpe_UserBufferEncodingTfN_*
   void (*TfNGetMin)(void* encoding, float* outMin) = nullptr;
   void (*TfNGetQuantizedStepSize)(void* encoding, float* outStep) = nullptr;
   // 形状与缓冲：Snpe_TensorShape_* / Snpe_Util_CreateUserBuffer
-  void* (*TensorShapeCreateDimsSize)(const int* dims, unsigned int rank) = nullptr;
+  // 注意 CreateDimsSize 的维度数组是 size_t*（64 位）——按 int* 传会让 SNPE
+  // 把相邻两个 int 拼成一个垃圾维度，形状非法、CreateUserBuffer 直接返回空。
+  void* (*TensorShapeCreateDimsSize)(const size_t* dims, size_t size) = nullptr;
   void (*TensorShapeDelete)(void* shape) = nullptr;
   unsigned int (*TensorShapeRank)(void* shape) = nullptr;
   int (*TensorShapeAt)(void* shape, unsigned int index) = nullptr;
-  void* (*UtilCreateUserBuffer)(const char* name, void* shape, unsigned int numBytes) = nullptr;
-  void* (*UtilCreateUserBufferShared)(const char* name, void* shape, unsigned int numBytes,
-                                       unsigned int offset) = nullptr;
+  // 原型（SNPEUtil.h）：CreateUserBuffer(数据指针, 字节数, strides, 编码)——
+  // 直接包装调用方自己的数组，名字是 UserBufferMap_Add 的参数而不是这里的。
+  // 旧绑定按 (name, shape, numBytes) 传，参数完全对不上。
+  void* (*UtilCreateUserBuffer)(void* buffer, size_t bufSize, void* strides,
+                                void* encoding) = nullptr;
   void (*IUserBufferDelete)(void* userBuffer) = nullptr;
+  // float 编码（Snpe_UserBufferEncodingFloat_Create）：float .dlc 的缓冲用它，
+  // 传给 CreateUserBuffer 的 encoding 参数。
+  void* (*UserBufferEncodingFloatCreate)() = nullptr;
+  void (*UserBufferEncodingFloatDelete)(void* encoding) = nullptr;
 
   // ---- 用户缓冲（ApplicationBufferMap，float 直填，作为兜底）----
   void* (*ApplicationBufferMapCreate)() = nullptr;
   void (*ApplicationBufferMapDelete)(void* mapHandle) = nullptr;
   void (*ApplicationBufferMapClear)(void* mapHandle) = nullptr;
-  bool (*ApplicationBufferMapAddFloat)(void* mapHandle, const char* name, const float* data,
+  // 返回 Snpe_ErrorCode_t（0=成功），不是 bool。
+  int (*ApplicationBufferMapAddFloat)(void* mapHandle, const char* name, const float* data,
                                        size_t size) = nullptr;
 
   // ---- util：Snpe_Util_* ----

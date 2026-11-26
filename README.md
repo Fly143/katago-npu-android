@@ -16,7 +16,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | 自建 `snpebackend.cpp` 已补全为完整实现，编译链接通过；端到端推理待真机验证 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | **端到端已验证**：自产 dlc + 修正后的绑定全链路跑通并落子（CPU 回退）；DSP 传输被 skel 符号问题阻塞，见下 |
 | 4 | 性能调优 | 引擎 + 内置权重反超原版（3112 vs 1670 v/s）；自研量化 1099 evals/s 也反超参考（1070），过程见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -715,8 +715,67 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
 
 > 注：以上验证用的是参考引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
-> 本仓库自建的 `snpebackend.cpp` 已按上述调用序列补全为完整实现，
-> 编译链接通过，端到端推理待真机验证。
+
+### 自产 `.dlc` 与本仓库 SNPE 后端（阶段 3，端到端已跑通）
+
+**自产 dlc 的转换链**（`qairt-converter` 是 Python 脚本，`PYTHONPATH=<sdk>/lib/python`）：
+
+```bash
+# 1. 去掉输出端的 Identity（5 个纯透传节点；opset20 下 qairt-converter 报
+#    "Identity: unsupported version"，而带 ReduceSum 的完整模型不能降 opset——
+#    ReduceSum 要 ≥13、MaxPool 只注册到 12，两边冲突，所以只删节点不改版本）
+# 2. 三个输入都有动态 batch 维，必须用 -s 逐个给死，否则报
+#    "Missing command line inputs for dynamic inputs"
+qairt-converter -i 20b_full_noid.onnx -o 20b_full.dlc \
+    -s InputSpatial 1,22,19,19 -s InputGlobal 1,19,1,1 -s InputMask 1,1,19,19
+# 产物 89.8MB，ZIP 未加密（参考 App 的 dlc 是 XOR 加密的，我们不再解密——
+# 引擎遇到非 ZIP 头会直接报"这是别家的加密 dlc"）
+```
+
+**配套存根是 8 字段纯元数据**（与拆分式 `.tflite` 的存根不同，SNPE 路径不需要头权重）：
+
+```
+name / version / inCh / globCh / valueCh / scoreCh / policyCh / ownershipCh
+g170-b20c256x2-s5303129600-d1228401921
+40017 / 22 / 19 / 3 / 4 / 1 / 1
+```
+
+**本仓库 snpebackend 的修正清单**（全部对照 QAIRT SDK 的 `include/SNPE` 头逐个核过）：
+
+| 问题 | 修正 |
+| --- | --- |
+| `kRuntimeDsp=3` 是错的 | A/B 实测：3 → SNPE 目标 `GPU16_A740`（GPU fp16），**2 才是 DSP**（目标变 `HTP_V73_SM8550_8MB`） |
+| `GetInputTensorNames` 绑成出参 | 原型是**直接返回 StringList**，计数用 `StringListSize` |
+| `GetInputOutputBufferAttributes` 绑成数组出参 | 原型是**按张量名取单个 attrs** |
+| `ExecuteUserBuffers` 多了 batch 参数 | 原型 3 参、`Snpe_ErrorCode_t` 返回（0=成功，按 bool 读会把成功当失败） |
+| `UtilCreateUserBuffer` 参数全错 | 原型 `(buffer, bytes, strides, encoding)`——**包装调用方自己的数组**，名字属于 `UserBufferMap_Add`；strides 不能为 null |
+| `TensorShape_CreateDimsSize` 维度是 `size_t*` | 按 `int*` 传会被读成垃圾维度 → CreateUserBuffer 返回空 |
+| 输出层硬编码参考模型的 3 个名字 | 默认**不设 SetOutputLayers**（用 dlc 自己声明的输出），`KATAGO_SNPE_OUTPUT_LAYERS=a,b,c` 可覆盖 |
+| XOR 解密 | **移除**（只保留 ZIP 魔数检查，非 ZIP 报"别家加密 dlc"） |
+| 输出打包 | 按**元素数**识别 policy/pass/value/score/ownership（与 litert 的 packRaw 同策略，顺序无关） |
+
+**端到端验证**（真机，自产 dlc + 元数据存根）：Build OK → 输入绑定
+（`InputMask=361 / InputSpatial=7942 / InputGlobal=19`）→ Execute → 打包 →
+**GTP 正常落子**（`genmove` 返回 D16/Q4/R17...）。当前跑在 **CPU 回退**。
+
+**DSP 阻塞点（下一步）**：只要在我们进程里初始化 DSP，就得到
+
+```
+remote_handle_open_domain: dynamic loading failed for
+file:///libSnpeHtpV73Skel.so?snpe_2_51_0_skel_handle_invoke&_modver=1.0&_dom=cdsp
+(dlerror Undefined symbol "snpe_2_51_0_skel_handle_invoke_uri")
+```
+
+**同一进程环境下参考引擎打开同一 URI 成功**（`use SNPE on DSP` + 落子）。已逐一排除：
+
+- 预加载（`KATAGO_SNPE_PRELOAD`，默认关）、可用性探测（`KATAGO_SNPE_PROBE`，默认关）、
+  RuntimeList（`none`/`2`/`2,0`/`2,1,0` 都试过；`none` 只是退到 CPU 不碰 DSP）、
+  执行位置（/data/local/tmp 与 app lib 目录同样失败）、dlopen 标志（已是 RTLD_LOCAL）、
+  PD 会话数（单会话仍失败）、skel 文件本身（dynsym 里 `snpe_2_51_0_skel_handle_invoke_uri`
+  是 GLOBAL、ELF32/依赖与能工作的 QNN skel 完全一致）、系统目录竞争 skel（不存在）。
+- 两边差异只剩**打开前的会话语序列**：参考是 `enable→info→created→priority→Register PD
+  status notification` 一次成功；我们是两次 `Unsigned PD enable` 后失败。
+  下一步从"谁在第一次 open 之前多做了一次 session_control"入手。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
