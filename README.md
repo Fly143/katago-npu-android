@@ -756,9 +756,9 @@ g170-b20c256x2-s5303129600-d1228401921
 
 **端到端验证**（真机，自产 dlc + 元数据存根）：Build OK → 输入绑定
 （`InputMask=361 / InputSpatial=7942 / InputGlobal=19`）→ Execute → 打包 →
-**GTP 正常落子**（`genmove` 返回 D16/Q4/R17...）。当前跑在 **CPU 回退**。
+**GTP 正常落子**（`genmove` 返回 D16/Q4/R17...）。
 
-**DSP 阻塞点（下一步）**：只要在我们进程里初始化 DSP，就得到
+**DSP 已打通（根因：`ADSP_LIBRARY_PATH` 必须只有一个目录）**：
 
 ```
 remote_handle_open_domain: dynamic loading failed for
@@ -766,16 +766,33 @@ file:///libSnpeHtpV73Skel.so?snpe_2_51_0_skel_handle_invoke&_modver=1.0&_dom=cds
 (dlerror Undefined symbol "snpe_2_51_0_skel_handle_invoke_uri")
 ```
 
-**同一进程环境下参考引擎打开同一 URI 成功**（`use SNPE on DSP` + 落子）。已逐一排除：
+用参考引擎做**环境交叉实验**（同一二进制、同一模型，只变这一个环境变量），
+五组对照钉死了规律——**是条目数量，不是内容**：
 
-- 预加载（`KATAGO_SNPE_PRELOAD`，默认关）、可用性探测（`KATAGO_SNPE_PROBE`，默认关）、
-  RuntimeList（`none`/`2`/`2,0`/`2,1,0` 都试过；`none` 只是退到 CPU 不碰 DSP）、
-  执行位置（/data/local/tmp 与 app lib 目录同样失败）、dlopen 标志（已是 RTLD_LOCAL）、
-  PD 会话数（单会话仍失败）、skel 文件本身（dynsym 里 `snpe_2_51_0_skel_handle_invoke_uri`
-  是 GLOBAL、ELF32/依赖与能工作的 QNN skel 完全一致）、系统目录竞争 skel（不存在）。
-- 两边差异只剩**打开前的会话语序列**：参考是 `enable→info→created→priority→Register PD
-  status notification` 一次成功；我们是两次 `Unsigned PD enable` 后失败。
-  下一步从"谁在第一次 open 之前多做了一次 session_control"入手。
+| `ADSP_LIBRARY_PATH` 的值 | 结果 |
+| --- | --- |
+| `…/files/app/hexagon`（单条目） | ✅ skel 打开、`use SNPE on DSP`、落子 |
+| `hexagon:;/system/…`（我们引擎拼出的值，含分号） | ❌ Undefined symbol |
+| `hexagon:/system/lib/rfsa/adsp`（冒号+一个系统目录） | ❌ Undefined symbol |
+| `hexagon:/data/local/tmp/空目录`（**空目录也挂**） | ❌ Undefined symbol |
+| `dir1:dir2`（两个都是真 skel 目录） | ❌ Undefined symbol |
+
+连**空的第二个条目**都会让 DSP 侧"文件打开成功但符号解析为 undefined"——loader
+不报真实原因。修复（`snpebackend.cpp` 的 `ensureAdspLibraryPath`）：**候选目录只取
+第一个存在的（永远单条目）、绝不追加原值**；无候选时把原值裁成第一段。
+进入时的毒值 `;/system/lib/rfsa/adsp;…`（带前导分号）由进程更早的代码写入，
+打印在 `incoming ADSP_LIBRARY_PATH` 一行里留作证据。
+
+修复后：`SNPEBuilder Runtime - 2`（DSP）、**568 个算子全部 `runtime=DSP` 验证通过**
+（CPU=0）、Build OK、GTP 落子 ✓。
+
+**当前速度与下一步**：float32 dlc 在 DSP 上 **274 nnEval/s**（9 手、每手约 1 秒的
+搜索日志：rows/s 稳定 273-275），而 QNN int8 路径是 **1098**——差 4 倍的原因是
+**我们的 dlc 还没量化**（HTP 跑浮点远慢于 int8）。下一步：用 SDK 里的
+`snpe-dlc-quant.exe` / `qairt-quantizer` 对自产 dlc 做 int8 量化（校准输入用
+`InputMask/InputSpatial/InputGlobal` 三个 raw float 文件），同时给 snpebackend
+补上 int8 缓冲路径（`LayerInfo.min/step` 已经读好，输入量化、输出反量化还没用上
+——当前代码遇到非 float 输出会直接报"only float .dlc supported"）。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

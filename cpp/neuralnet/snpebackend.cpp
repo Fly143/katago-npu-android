@@ -100,21 +100,60 @@ static void ensureAdspLibraryPath(const std::string& modelPath) {
     cands.push_back(libDir + "/hexagon");
     cands.push_back(dirOfPath(libDir) + "/hexagon");
   }
-  std::string joined;
+
+  // Sanitise whatever is already set. Something earlier in our process leaves
+  // ADSP_LIBRARY_PATH looking like "…:;/system/lib/rfsa/adsp;/system/vendor/
+  // lib/rfsa/adsp;/dsp" -- semicolon segments. That value is fatal: the DSP
+  // opens the skel file fine but then resolves its symbols as undefined
+  // ("Undefined symbol snpe_2_51_0_skel_handle_invoke_uri"), so HTP never
+  // comes up. Cross-tested with the reference engine in the same environment:
+  // our value makes IT fail too, a clean hexagon-only value makes it print
+  // "use SNPE on DSP" and play. So split on both separators, drop empties
+  // and duplicates, and keep only real path entries.
+  // Append NOTHING from the incoming value once we have our own candidates.
+  // Empirically on this device with the reference engine (same binary, same
+  // model, only the env varied):
+  //   "<hexagon>"                       -> skel opens, "use SNPE on DSP", plays
+  //   "<hexagon>:;<system dirs>"        -> Undefined symbol ..._invoke_uri
+  //   "<hexagon>:<one system dir>"      -> Undefined symbol ..._invoke_uri
+  //   "<hexagon>:<an empty dir>"        -> Undefined symbol ..._invoke_uri
+  //   "<dir1>:<dir2>" (both real skels) -> Undefined symbol ..._invoke_uri
+  // It is the COUNT, not the content: any second entry -- even an empty
+  // directory -- makes the DSP-side loader resolve the skel's symbols as
+  // undefined while still reporting the file opened. So take the FIRST
+  // candidate that exists (never two), never append the incoming value, and
+  // when we have no candidate of our own, reduce the incoming value to its
+  // first entry rather than ship a multi-entry list that is known broken.
+  const char* incoming = getenv("ADSP_LIBRARY_PATH");
+  fprintf(stderr, "SNPE: incoming ADSP_LIBRARY_PATH = %s\n",
+          incoming != nullptr ? incoming : "(null)");
+  auto firstEntry = [](const char* v) -> std::string {
+    std::string e;
+    if (v == nullptr) return e;
+    for (const char* p = v; *p != '\0'; p++) {
+      if (*p == ':' || *p == ';') break;
+      e += *p;
+    }
+    while (!e.empty() && e.front() == ' ') e.erase(e.begin());
+    while (!e.empty() && e.back() == ' ') e.pop_back();
+    return e;
+  };
+  std::string chosen;
   for (const std::string& c : cands) {
-    if (!dirExists(c)) continue;
-    if (!joined.empty()) joined += ":";
-    joined += c;
+    if (dirExists(c)) {
+      chosen = c;
+      break;
+    }
   }
-  const char* existing = getenv("ADSP_LIBRARY_PATH");
-  if (existing != nullptr && *existing != '\0') {
-    if (!joined.empty()) joined += ":";
-    joined += existing;
+  if (chosen.empty()) {
+    // No candidate of our own: fall back to the first entry of whatever is
+    // set (a multi-entry value is known broken; a single entry may work).
+    chosen = firstEntry(incoming);
   }
-  if (joined.empty()) return;  // Nothing better to offer; leave as-is.
-  if (existing != nullptr && strcmp(existing, joined.c_str()) == 0) return;
-  setenv("ADSP_LIBRARY_PATH", joined.c_str(), 1);
-  fprintf(stderr, "SNPE: ADSP_LIBRARY_PATH = %s\n", joined.c_str());
+  if (chosen.empty()) return;  // Nothing to offer; leave as-is.
+  if (incoming != nullptr && strcmp(incoming, chosen.c_str()) == 0) return;
+  setenv("ADSP_LIBRARY_PATH", chosen.c_str(), 1);
+  fprintf(stderr, "SNPE: ADSP_LIBRARY_PATH = %s\n", chosen.c_str());
 }
 
 // ---- .dlc container check ----
