@@ -921,8 +921,36 @@ App 自带的两个 dlc 是 XOR 混淆的；密钥在 git 历史（`f79ad962` �
   `OutputPolicyPass/OutputPolicy/OutputValue/OutputScoreValue/OutputOwnership`。
 - **本仓库路线不变：int8**——同参数量下 int8 的 DSP 吞吐优于 fp16（参考选
   fp16 是免校准的省事做法，不是速度选择）；我们的量化链
-  （`scripts/quantize_dlc.py` + snpe-dlc-quant）继续产出 int8 dlc，正在换用
-  与运行时匹配的新版工具以根治 option66。
+  （`scripts/quantize_dlc.py` + snpe-dlc-quant）继续产出 int8 dlc。
+
+### 新版工具链已到位：QAIRT2.51 匹配运行时，免换栈
+
+从 Qualcomm softwarecenter 匿名直链拿到与设备运行时**同构建日期**的工具链
+（`v2.51.0.260929.zip`，2.77GB，`fetch-quant-tools.sh` 的 URL 规律即可用），
+用它重跑整条链（converter + snpe-dlc-quant 同源）：
+
+- **Python 是3.10**：2.51 的 Windows 包只带 `Py310/Py312` 的 pyd（3.8 没有模块，
+  3.12 又删了 `distutils`）；`onnx` 要钉 `==1.16.2`（新版没有 `onnx.version`），
+  另需 `numpy pyyaml tqdm protobuf packaging`。
+- **input_list 顺序跟着 dlc 走**：2.51 转换器声明的输入序是
+  `InputSpatial, InputGlobal, InputMask`（旧2.40链是 Mask, Spatial, Global），
+  用 `qairt-dlc-info` 的 Input Name 表为准；顺序错了报
+  `populateInputTensorFromFiles failed ... index N`。
+- **结果（App 自家运行时，不换栈）**：**901 nnEval/s**、reuse3.08、
+  transport 错误0、落子正常。option66 仍然打印但**非致命**——匹配的
+  工具链+运行时下它不再阻断 int8-I/O 执行（旧工具的同款产物是会执行失败的）。
+  部署因此简化：不需要 `snpelibs/` 换栈，App 原生 libSNPE + 原生 skel 即可。
+
+| 配置 | nnEval/s |
+| --- | --- |
+| float dlc |274 |
+| int8 + QAIRT2.40 SDK 栈（换栈）|912 |
+| **int8 + QAIRT2.51 工具 + App 运行时（本配方）** | **901** |
+| QNN int8（参考路径）|1098 |
+
+`quantize_dlc.py` 已同步：默认走 `snpe-dlc-quant`（`--use_enhanced_quantizer`）、
+输入序改为2.51声明序、docstring 记录了 python3.10/onnx 版本与 option66 的
+匹配规则；`qairt-quantizer` 降级为无经典工具时的备选。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

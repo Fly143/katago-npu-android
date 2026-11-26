@@ -13,33 +13,38 @@ Recipe (verified end to end on SM8550 / snpe_2_51_0 skel, see README):
       opset20 rejects Identity while ReduceSum needs >=13, so no single
       opset works for the whole graph)
 
-  2. this script  float .dlc -> int8 .dlc with float I/O
-       qairt-quantizer -i model.dlc -o model_int8.dlc \
-           -l input_list.txt --preserve_io_datatype
+  2. this script  float .dlc -> int8 .dlc (int8 I/O, all five outputs)
+       snpe-dlc-quant --input_dlc model.dlc --output_dlc model_int8.dlc \
+           --input_list input_list.txt --use_enhanced_quantizer
+     input_list order must match the dlc's declared input order (read it
+     from qairt-dlc-info's "Input Name" table): QAIRT2.51 declares
+     InputSpatial, InputGlobal, InputMask; the older2.40 chain declared
+     Mask, Spatial, Global. Wrong order fails with
+     "populateInputTensorFromFiles failed for input tensor ... index N".
 
-     Why --preserve_io_datatype is mandatory:
-       * plain snpe-dlc-quant / qairt-quantizer output carries a graph
-         setting (id 66) that the app's snpe_2_51_0 skel does not know;
-         with int8 I/O the graph then fails to execute ("unexpected
-         GraphHtpSettings option 66" -> remote_handle64_invoke failed).
-         With float I/O the same setting appears in the log but is no
-         longer fatal, and the engine takes its proven float user-buffer
-         path.
-       * float I/O also means the calibration inputs are plain float32
-         raw files, which is what this script generates.
+     option-66 status: every quantizer writes a GraphHtpSettings entry with
+     id66 into the dlc. With a MATCHED toolchain/runtime pair (both2.51)
+     the skel logs "unexpected GraphHtpSettings option 66" but execution
+     proceeds normally -- it is non-fatal. With an older SDK's output on the
+     app's runtime it WAS fatal for int8 I/O (remote_handle64_invoke failed,
+     no moves), which is why the toolchain version must match the device
+     runtime (or the whole SDK stack, libs + skel, must be swapped in as a
+     pair).
 
-     Known good numbers on SM8550 (b20c256,10 one-second searches):
-       float dlc on DSP      274 nnEval/s
-       int8 dlc on DSP       463 nnEval/s
-       QNN int8 (reference) 1098 nnEval/s
+     Known good numbers on SM8550 (b20c256, ten one-second searches):
+       float dlc on DSP                     274 nnEval/s
+       int8, QAIRT2.40 SDK stack            912 nnEval/s
+       int8, QAIRT2.51 tools + app runtime  901 nnEval/s   <- this recipe
+       QNN int8 (reference path)           1098 nnEval/s
 
 Usage:
   python quantize_dlc.py --dlc model.dlc --out model_int8.dlc \
       [--samples 12] [--seed 42] [--workdir ./quant_work]
 
-Environment: the QAIRT SDK's Python (SDK tools need python3.8-3.10 -- their
-native modules link python310.dll/38 -- with numpy/pyyaml/onnx/tqdm/
-protobuf installed, PYTHONPATH=<sdk>/lib/python and <sdk>/bin/.../ on PATH).
+Environment: python3.10 for the QAIRT2.51 SDK (its Windows pyds are
+Py310/Py312 only --3.8 has no module,3.12 lost distutils -- so3.10 is the
+sweet spot) with numpy/pyyaml/onnx==1.16.2/tqdm/protobuf/packaging,
+PYTHONPATH=<sdk>/lib/python and <sdk>/bin/x86_64-windows-msvc on PATH.
 """
 
 import argparse
@@ -49,13 +54,16 @@ import sys
 
 import numpy as np
 
-# SNPE input order as the engine's binding log reports it: Mask, Spatial,
-# Global. The input_list format is one line per sample, space-separated raw
-# files in that same order.
+# Input order the quantizer expects: the dlc's declared input order. The
+# QAIRT2.51 converter declares InputSpatial, InputGlobal, InputMask (the ONNX
+# declaration order); the older2.40 chain produced Mask, Spatial, Global
+# instead -- feeding the wrong order fails with
+# "populateInputTensorFromFiles failed for input tensor ... and index N".
+# qairt-dlc-info's "Input Name" table is the authority for a given dlc.
 INPUTS = [
-    ("mask", 1 * 19 * 19),
     ("spatial", 1 * 19 * 19 * 22),
     ("global", 1 * 19 * 1),
+    ("mask", 1 * 19 * 19),
 ]
 
 
@@ -98,14 +106,18 @@ def make_calibration(workdir: str, samples: int, seed: int) -> str:
 
 
 def find_quantizer(sdk: str) -> str:
-    for name in ("qairt-quantizer", "qairt-quantizer.exe"):
+    # snpe-dlc-quant is the recipe that produced every working on-device dlc
+    # (int8 I/O, all five outputs, runs on the app's matched runtime);
+    # qairt-quantizer is kept as a fallback for SDKs without the classic tool.
+    for name in ("snpe-dlc-quant.exe", "snpe-dlc-quant",
+                 "qairt-quantizer", "qairt-quantizer.exe"):
         p = os.path.join(sdk, "bin", "x86_64-windows-msvc", name)
         if os.path.exists(p):
             return p
         p = os.path.join(sdk, "bin", name)
         if os.path.exists(p):
             return p
-    raise SystemExit("qairt-quantizer not found under %s" % sdk)
+    raise SystemExit("no quantizer (snpe-dlc-quant / qairt-quantizer) under %s" % sdk)
 
 
 def main() -> None:
@@ -134,19 +146,27 @@ def main() -> None:
     env["PATH"] = os.path.join(args.sdk, "bin", "x86_64-windows-msvc") + \
         os.pathsep + env.get("PATH", "")
 
-    cmd = [
-        args.python, quantizer,
-        "-i", os.path.abspath(args.dlc),
-        "-o", os.path.abspath(args.out),
-        "-l", input_list,
-        # Mandatory: see the docstring. int8 I/O hits the option-66 skel
-        # incompatibility; float I/O runs, with int8 everywhere else.
-        "--preserve_io_datatype",
-    ]
+    if "snpe-dlc-quant" in os.path.basename(quantizer):
+        # The proven recipe: int8 I/O dlc with all five outputs. Runs on the
+        # app's own runtime when the SDK matches it (QAIRT/SNPE2.51); with a
+        # mismatched (older) SDK the same output trips the skel's option-66
+        # graph-setting rejection, which is fatal for int8 I/O.
+        cmd = [quantizer,
+               "--input_dlc", os.path.abspath(args.dlc),
+               "--output_dlc", os.path.abspath(args.out),
+               "--input_list", input_list,
+               "--use_enhanced_quantizer"]
+    else:
+        # Fallback: qairt-quantizer keeps float I/O by default (see docstring).
+        cmd = [args.python, quantizer,
+               "-i", os.path.abspath(args.dlc),
+               "-o", os.path.abspath(args.out),
+               "-l", input_list,
+               "--preserve_io_datatype"]
     print("+", " ".join(cmd))
     rc = subprocess.call(cmd, env=env)
     if rc != 0:
-        raise SystemExit("qairt-quantizer failed with %d" % rc)
+        raise SystemExit("quantizer failed with %d" % rc)
     print("wrote", args.out, "(%d bytes)" % os.path.getsize(args.out))
     print("next: push next to the engine's .bin.gz stub with the SAME stem,")
     print("      e.g. files/app/snpetest/<name>.dlc + <name>.bin.gz")
