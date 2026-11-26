@@ -314,6 +314,41 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 191/191 全量委托、0.85ms/次。
   // 找不到 libtensorflowlite.so 时退回 libLiteRt.so（它内部也是 TFLite 运行时）。
   api->hLib = openLib("libtensorflowlite.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
+  // 「dlopen 成功」不等于「能用」：BadukAI 自带的 libtensorflowlite.so 是定制
+  // 构建，只导出 tflite::impl::* 的 C++ 符号（参考引擎直接链接那套，所以它能
+  // 跑），完全没有 TFLite C API —— dlopen 成功、dlsym 却全空，23 个符号一起报
+  // 缺失后初始化失败。关键符号缺失同样要换库：优先 dispatchDir（模型目录）里
+  // 那份原生 libtensorflowlite.so（部署时放一份进去），再退回 libLiteRt.so。
+  // App 自带那份保持原样，App 的其他功能与参考引擎都不受影响。
+  if (api->hLib != nullptr && dlsym(api->hLib, "TfLiteInterpreterCreate") == nullptr) {
+    fprintf(stderr, "LiteRT: libtensorflowlite.so 缺少 TFLite C API"
+                    "（TfLiteInterpreterCreate），改试模型目录 / dispatchDir 里那份\n");
+    dlclose(api->hLib);
+    api->hLib = nullptr;
+    // 模型目录优先：BadukAI 那种把引擎和自带库放同一目录的布局里，
+    // dispatchDir 会先解析成 exeDir（同一份缺 C API 的库），只有模型目录
+    // 那份是部署时另放的原生库。每份都验符号，缺的跳过。
+    std::vector<std::string> tryDirs;
+    const std::string modelDirOfGraph = dirOf(graphPath);
+    tryDirs.push_back(modelDirOfGraph);
+    if (dispatchDir != modelDirOfGraph) tryDirs.push_back(dispatchDir);
+    for (const std::string& d : tryDirs) {
+      if (d.empty()) continue;
+      const std::string p = d + "/libtensorflowlite.so";
+      struct stat st;
+      if (stat(p.c_str(), &st) != 0) continue;
+      void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL);
+      if (h == nullptr) continue;
+      if (dlsym(h, "TfLiteInterpreterCreate") == nullptr) {
+        fprintf(stderr, "LiteRT: %s 也缺 C API，跳过\n", p.c_str());
+        dlclose(h);
+        continue;
+      }
+      fprintf(stderr, "LiteRT: 已加载 %s\n", p.c_str());
+      api->hLib = h;
+      break;
+    }
+  }
   if (api->hLib == nullptr) {
     api->hLib = openLib("libLiteRt.so", dispatchDir, RTLD_NOW | RTLD_GLOBAL);
   }
