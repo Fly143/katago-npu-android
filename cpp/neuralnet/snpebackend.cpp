@@ -192,12 +192,15 @@ struct SnpeBundle {
 // cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
 SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
                             const std::vector<std::string>& outLayerNames) {
-  // Log level: WARN (2). This used to force VERBOSE (4) here, which is where
-  // the six-figure stderr floods came from -- loadApi's level was irrelevant
-  // because every build reset it. Build diagnostics that matter are ERROR
-  // level; KATAGO_SNPE_LOGLEVEL is honoured by loadApi for anything deeper.
-  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(2);
-  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(2);
+  // Log level: WARN (2) by default. This used to force VERBOSE (4) here,
+  // which is where the six-figure stderr floods came from -- loadApi's level
+  // was irrelevant because every build reset it. KATAGO_SNPE_LOGLEVEL
+  // overrides (the env knob previously only reached loadApi and was then
+  // clobbered by this line, so verbose probes printed nothing).
+  int snpeLogLevel = 2;
+  if (const char* envLvl = getenv("KATAGO_SNPE_LOGLEVEL")) snpeLogLevel = atoi(envLvl);
+  if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(snpeLogLevel);
+  if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(snpeLogLevel);
 
   // Make the DSP skel libraries findable before anything touches the HTP
   // backend. Must run before the first dlopen of the QNN/SNPE HTP stubs,

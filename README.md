@@ -892,9 +892,21 @@ App 的 libSNPE 配 SDK 的 skel 会 `runtime=DSP not available` 掉到 GPU/CPU
 - SNPE 自带 profiling 读不到（C API 没有 GetRuntimeProfilingInfo；
   level1/2 只产生 "Failed to find profile handle" 报错）；builder 的其余
   setter（PlatformConfig 等）只覆盖 GL/GPU，无 HTP 图优化旋钮。
-- **结论：剩余20% 在 HTP 图执行内部**（同一后端，QNN 路径的 TFLite→QNN 图
-  vs 我们的 ONNX→dlc 图，编译/融合/布局差异）——可用旋钮已穷尽，下一步是
-  换新工具链（option66 根治）或图结构层面的工作。
+- **结论：残差在 HTP 图执行内部（IR/调用层），旋钮面已正式穷尽**——证据链：
+  1. **图侧 A/B（各3次干净测量）**：默认 / `ir_optimizer_mainline` /
+     `ir_optimizer_experimental` 三档全部落在 **891-921 的同一噪声带**
+     （均值898 vs903，差0.5%）；`--use_per_channel_quantization`、
+     `--use_encoding_optimizations` 也零变化（7.86 vs7.85ms/batch1）。
+  2. **DSP 侧图选项与 QNN 路径逐项相同**（两边 verbose 日志对比）：
+     `enable_advanced_activation_fusion=1`、`use_standard_optimizations=1`、
+     `fuse_memgroups=-4`、`vtcm_size=8388608`、`hvx_threads=-1→max4`、
+     `enable_dlbc=0`、`optimization_registry_list=core,test` —— 全等。
+     HVX/DLBC/融合/HMX 配置都不是差异来源。
+  3. 档位、日志、批量、host 占比（2.9%）此前均已排除。
+  → 同一后端、同一套运行时选项，残差只能来自 **ONNX→dlc 与 TFLite→QNN 两条
+  转换管线产出的图本身**（SNPE 封装层的固定开销已由"批量线性"实验证伪：
+  batch1 与 batch16 每行同价 → 无固定开销可摊）。工具链内已无可用杠杆；
+  继续缩差需要换转换管线（如把我们的 tflite 图喂给 QNN）或等新工具的图优化。
 
 ### 参考 dlc 解剖（解密后确认）：它们是 FP16，从未量化
 
