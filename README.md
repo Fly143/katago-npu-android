@@ -964,6 +964,37 @@ App 自带的两个 dlc 是 XOR 混淆的；密钥在 git 历史（`f79ad962` �
 输入序改为2.51声明序、docstring 记录了 python3.10/onnx 版本与 option66 的
 匹配规则；`qairt-quantizer` 降级为无经典工具时的备选。
 
+### 对照 B 完成：11b transformer 上 SNPE 显著快于 QNN（架构相关）
+
+自建了 b11c768（transformer，70M）的两条后端链路，**同一权重、同口径10手**：
+
+| 后端 | nnEval/s | 机制 |
+| --- | --- | --- |
+| **SNPE（int8 dlc）** | **20** | qairt-converter 整图编进 HTP，单图执行 |
+| **QNN（int8 tflite，TFLite 代理）** | **9** | `Replacing2483/2549 nodes`——266个节点未被代理接管，**碎成67个分区**，NPU↔CPU 反复同步 |
+
+结合 CNN 的结果（20b：QNN1098 > SNPE898），**快慢是架构相关的**：
+
+- **CNN：QNN 快1.2×**——代理全盘接管 + SNPE 图侧残差（上一节已归因）。
+- **Transformer：SNPE 快2.2×**——SNPE 的转换器把 RmsNorm/attention 整图编译到
+  HTP；TFLite→QNN 代理对这类算子回退 CPU，分区同步开销吃掉一切。
+  "SNPE 应该更快"的直觉**在新架构上成立**。
+- （参考引擎的 fp16 版同模型测得22 rows/s，与我们的 int8 版20基本持平——
+  这个模型上精度不是变量，**图编译方式才是**。）
+
+自建链路（全部可复现）：
+1. 官网下载全量 `kata1-tf3-b11c768-s12382M-d6533M.bin.gz`（249.9MB，URL 规律见
+   `nets.html`）；
+2. `build-onnx/katago.exe dumponnx` 导出 ONNX——**本仓库支持 nbt transformer**
+   （`transformerNHWC=true`）；
+3. 用 onnx 补丁把1870处符号 batch 维钉死为1（否则 QNN 代理以
+   "dynamic-sized tensor" 拒图，回退 CPU 静默跑不动）；
+4. `onnx2tf` → `quantize_tflite.py`（合成校准）→ int8 tflite；
+5. SNPE 侧 `qairt-converter` → `snpe-dlc-quant` → int8 dlc；
+   存根：litert 路径走 SidecarDesc 回退（4字段头+默认值），SNPE 路径走
+   8字段简化解析——两套解析器并存，测试时 `clean_measure.sh` 按存在性拷贝
+   `.dlc`/`.tflite` 兄弟文件，避免旧兄弟残留导致 dispatch 走错后端。
+
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
 导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
