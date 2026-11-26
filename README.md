@@ -161,6 +161,14 @@ O(1)，所有写入点零改动**。实测：19×19 = 0.81ms / **1099**（反超
 9×9 = 0.96ms 正确回退主图。数值：满盘两图逐位一致（快图就是删掉恒等乘法），
 小棋盘只走主图，完全正确。
 
+**快图怎么造**（一条命令链，产物放主图同目录）：
+1. 在 ONNX 上删掉**所有操作数含 `InputMask` 的 `Mul`**——每个的消费者改接到
+   另一个输入（掩码被广播，删掉后数据流不断），`onnx.checker` 过了再存；
+2. 走与主图完全相同的 `onnx2tf → MLIR 转换 → quantize_tflite.py`（同样的
+   `symmetric: False` recipe），产物命名 `20b_maskless.tflite`；
+3. 张量名/个数必须与主图一致（同源转换天然一致），引擎绑定时还会逐名复核，
+   对不上自动禁用快图。**不要**给它配 `.bin.gz`——头权重仍从主图的 sidecar 读。
+
 **小棋盘要跑起来还需要两个配置**（既有行为，与本特性无关）：NN 缓冲尺寸默认取
 对局尺寸，而图固定 19×19，契约检查会不匹配——config 里加
 `maxBoardSizeForNNBuffer = 19` + `requireMaxBoardSize = false`（`setup.cpp:136-159`）。
@@ -488,7 +496,7 @@ EOF
 python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 ```
 
-**第 4 步的四个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
+**第 4 步的六个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
 
 1. **`ai-edge-quantizer` 没有 CLI**，`python -m ai_edge_quantizer` 直接
    `No module named ai_edge_quantizer.__main__`。只能用 Python API
@@ -538,6 +546,23 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
    例外：**`SQRT/DIV/SUM/MEAN` 必须留在 float**，TFLite 的 SQRT 内核没有 int8 路径，
    强行量化会在 `Prepare` 阶段报 `Node number 2 (SQRT) failed to prepare`。
    这几个是标量归约，参考模型本来也是在图外算的，留 float 只多几对 Q/DQ。
+
+6. **【单项提速最多，0.40 ms】激活必须写 `"symmetric": False`（非对称）**：
+   `activation_tensor_config` 不写 `symmetric` 字段时 aeq 默认**对称**方案，
+   所有卷积输入/输出 `zp=0`。ReLU 后的激活是非负数据，对称量化浪费一半量程
+   （精度），更要命的是 **zp=0 会让 QNN/HTP 走另一条更慢的 int8 卷积内核**。
+   同一模型只改这一行：
+
+   | 激活方案 | 卷积输入 zp | invoke | 精度 corr |
+   | --- | --- | --- | --- |
+   | 对称（aeq 默认） | 0 | 1.35 ms | 0.99163 |
+   | **非对称（`symmetric: False`）** | −128 | **0.95 ms** | **0.99391** ↑ |
+
+   权重保持 `symmetric: True`（TFLite 双方约定：权重对称、激活非对称）。
+   **验收判据**：量化后 dump 卷积输入的 `zeroPoint`，应与参考模型一致是 **−128**
+   而不是 0。这条也是"为什么所有结构假设（节点数/流量/删空算子/挪 relu/QNN 参数）
+   全部扑空"的答案——f32/fp16 没有 zeroPoint 概念，只有 int8 才踩这个坑，
+   成本在**内核选择**而不在图结构。
 
 **`dumponnx` 的两种获取**：
 
