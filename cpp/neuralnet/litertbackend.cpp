@@ -328,9 +328,19 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     // 模型目录优先：BadukAI 那种把引擎和自带库放同一目录的布局里，
     // dispatchDir 会先解析成 exeDir（同一份缺 C API 的库），只有模型目录
     // 那份是部署时另放的原生库。每份都验符号，缺的跳过。
+    // 再往上找一两级：模型常被丢进子目录（files/app/external_model/），而
+    // 原生库习惯放在上一级（files/app/libtensorflowlite.so）——只查模型自己
+    // 那级会让"复制一对 tflite+存根就能跑"变成崩溃（int8_20b 就是这么炸的）。
     std::vector<std::string> tryDirs;
     const std::string modelDirOfGraph = dirOf(graphPath);
     tryDirs.push_back(modelDirOfGraph);
+    std::string parentDir = dirOf(modelDirOfGraph);
+    if (!parentDir.empty() && parentDir != modelDirOfGraph) {
+      tryDirs.push_back(parentDir);
+      std::string grandDir = dirOf(parentDir);
+      if (!grandDir.empty() && grandDir != parentDir && grandDir != modelDirOfGraph)
+        tryDirs.push_back(grandDir);
+    }
     if (dispatchDir != modelDirOfGraph) tryDirs.push_back(dispatchDir);
     for (const std::string& d : tryDirs) {
       if (d.empty()) continue;
