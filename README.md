@@ -509,6 +509,32 @@ python scripts/verify_int8.py m_f32.tflite m_int8.tflite
 # 同一脚本实测的两个锚点：对称激活 corr 0.99040 / 非对称 corr 0.99333
 ```
 
+**最后一步：生成存根 sidecar（没有它引擎不会走加速路径）**（`scripts/make_stub.py`）：
+
+```bash
+python scripts/make_stub.py m.bin.gz m_int8.bin.gz    # 官方完整权重 → 与 m_int8.tflite 配对的存根
+```
+
+为什么必须有这一步：引擎按"`.bin.gz` 是真权重还是存根"分派——**真权重优先走 Eigen CPU**
+（`hybridbackend.cpp`，v1.18.2 起真权重压过兄弟加速文件），所以**不能**把官方 83MB 的
+完整文件直接当 `-model` 传。加速路径（`.tflite`/`.dlc`）要的是存根：**描述符 + 头权重，
+主干剥掉**（主干本体就在 `.tflite` 里）。量化只改 `.tflite`，存根从头到尾不被碰。
+
+文件格式（`desc.cpp` / `nnhead.cpp`，gzip 内是"文本行 + 二进制浮点块"交替）：
+
+```
+<头>        name / version / in通道 / global通道 / "trunk" / 块数 / 5 个主干维度
+conv1...    主干卷积块（~93MB 大头，剥掉的就是这段）
+ginputw     全局输入权重 + trunk/norm（CPU 补算头要用的主干归一化统计，保留）
+trunk/actv / policyhead / valuehead   头权重（保留，一直到文件尾）
+```
+
+工具产出 = **重写版本号为 10008 的头 + 官方的 ginputw 块 + 官方 `trunk/norm` 起到文件尾**。
+**验收方式**：对官方 `kata1-b20c256x2-s5303129600-d1228401921.bin.gz` 生成的存根，
+解压后与 BadukAI 出厂的 `20b.bin.gz` **逐字节一致**（md5 `d5b9dc21...`，269061 B）。
+（注意 `@BIN@` 标记后**不跟换行**、floats 块以 `\n` 结尾——必须按字节匹配，按行读会把
+二进制当文本，`nnhead.cpp:30` 的注释专门强调了这点。）
+
 **第 4 步的六个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
 
 1. **`ai-edge-quantizer` 没有 CLI**，`python -m ai_edge_quantizer` 直接
