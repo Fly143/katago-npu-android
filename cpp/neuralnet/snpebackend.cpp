@@ -395,8 +395,18 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath) {
     fprintf(stderr, "SNPE: SetOutputLayers -> skipped (container's declared outputs)\n");
   }
 
-  bool perfOk = api->SNPEBuilderSetPerformanceProfile(builder, 5 /* kPerfSustainedHigh */);
-  fprintf(stderr, "SNPE: SetPerformanceProfile -> %s\n", perfOk ? "FAIL" : "OK");
+  // Performance profile. The enum is DEFAULT/BALANCED=0, HIGH_PERFORMANCE=1,
+  // POWER_SAVER=2, SYSTEM_SETTINGS=3, SUSTAINED_HIGH_PERFORMANCE=4,
+  // BURST=5, ... -- the previous comment mislabelled5 as sustained-high.
+  // The QNN/TFLite path requests htp_performance_mode=sustained_high (4) and
+  // measures0.91ms/row; SNPE with5 (BURST) measures2.06ms/row on the same
+  // model, so the profile mapping on this stack is suspect.
+  // KATAGO_SNPE_PERF_PROFILE overrides (0..9) to A/B the mapping.
+  int perfProfile = 5;
+  if (const char* env = getenv("KATAGO_SNPE_PERF_PROFILE")) perfProfile = atoi(env);
+  bool perfOk = api->SNPEBuilderSetPerformanceProfile(builder, perfProfile);
+  fprintf(stderr, "SNPE: SetPerformanceProfile(%d) -> %s\n", perfProfile,
+          perfOk ? "FAIL" : "OK");
   // Profiling level 0 (none) — reference engine calls SetProfilingLevel(0)
   // between SetPerformanceProfile and SetExecutionPriorityHint.
   if (api->SNPEBuilderSetProfilingLevel != nullptr) {

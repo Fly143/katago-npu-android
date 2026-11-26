@@ -811,10 +811,38 @@ python qairt-quantizer -i 20b_full.dlc -o 20b_pio.dlc \
 | int8 user buffer | `wrapAndAdd` 按层创建 TfN 编码、字节步长按 `elemSize` 计算；输入量化到 `int8_t` 暂存（`reserve` 防指针失效），输出执行后反量化 |
 | 量化参数来源 | `IBufferAttributes_GetEncoding_Ref` + `GetEncodingType`（10=TF8）+ `TfN_GetMin/GetQuantizedStepSize`；float dlc 上 encoding 是 FLOAT 类型、跳过 |
 
-**速度差距与下一步**：463 vs QNN 的 1098 —— 剩余 2.4× 是图优化层面
-（per-channel 量化、`--target_soc_model` 定向、converter 的 HTP 图选项），
-不是通路问题；int8-I/O（不保 float I/O）的原生路径代码也已就位，等一个不带
-option66 的量化产物即可切换。
+**速度差距的现状与已排除项**（463~467 vs QNN 的 1098，单次 Execute 折算
+2.06ms vs 0.91ms，与批量无关——GTP 里两边都是 batch≈1，benchmarknn batch16
+下同样 486，说明是 DSP 侧每次执行本身的成本）：
+
+已实测排除的嫌疑：
+
+| 嫌疑 | 结论 |
+| --- | --- |
+| SNPE VERBOSE 日志洪流（10手12.4万行） | 丢弃 stderr 只有 +5%（463→486） |
+| 批量结构 / 每次执行的固定开销 | batch1 与 batch16 每行同价 → 是每行成本 |
+| 算子数/融合度 | dlc 284 vs tflite 307，相当 |
+| 性能档位 | 0→5：264→488，已用最优（5=BURST，注释曾误标 sustained-high） |
+| preserve_io vs 默认量化 | 两者都 463~467，无关 |
+
+**剩下的主证据：量化图在 FP16 模式下执行**——量化版日志有
+`FP16 precision enabled for graph`（float 版只有 `precision mode is hybrid`），
+HTP 跑 fp16 ≈ 慢 2×，正对上 2.25× 的差距。与之纠缠的是 **option66**：
+QAIRT 2.40 的量化器给 dlc 写入的图设置 `GraphHtpSettings option 66`，App 的
+`snpe_2_51_0` skel 不认识——**int8-I/O 的 dlc 会直接执行失败，float-I/O 时非致命**
+（日志仍有该错误但能跑）。这是**工具链（2.40）与 App 运行时（2.51）的版本错配**：
+
+- 用 SDK 自带整套栈（libSNPE2.40 + 配套无版本号 skel）：option66 消失 ✓，但
+  该组合下部分算子掉到 GPU、图被切成3段，反而只有 280；且混搭（App 的
+  libSNPE + SDK 的 skel）会 `runtime=DSP not available` 掉到 GPU/CPU（14/s）——
+  **两套栈必须整体成对替换，不能混**。
+- `--use_quantize_v2`、`--preserve_io_datatype`、`snpe-dlc-quant` 与
+  `qairt-quantizer` 的产物都带 option66（或 fp16），没有开关能关掉。
+
+**下一步（按性价比）**：① 找 SNPE 2.51 时代的 SDK/工具产出匹配 skel 的量化
+dlc（根治）；② 定位 QAIRT2.40 输出里触发 fp16/option66 的具体设置并从 dlc 中
+剔除（需要 model proto schema，可从 QNN 开源样例拿）；③ 短期接受 463。
+注意 `scripts/quantize_dlc.py` 里的配方产出的就是当前这个 463 配置。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 

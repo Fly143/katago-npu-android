@@ -210,6 +210,24 @@ bool loadApi(std::string* err) {
     return false;
   }
   if (!g_ok && err != nullptr && err->empty()) *err = "libSNPE.so 关键符号不全";
+  if (g_ok) {
+    // Log level. SNPE's default is VERBOSE and it is not free: our runs
+    // emitted ~12k stderr lines per search (124,180 lines for ten genmoves)
+    // while the reference engine's whole session is85 lines -- it plainly
+    // lowers the level. WARN keeps the diagnostics that matter (the
+    // option-66 graph-setting warnings, transport errors) and drops the
+    // INFO/VERBOSE chatter that is itself per-eval overhead.
+    // KATAGO_SNPE_LOGLEVEL overrides (0=fatal 1=error 2=warn 3=info 4=verbose).
+    static std::once_flag logOnce;
+    std::call_once(logOnce, [] {
+      int level = 2;
+      if (const char* env = getenv("KATAGO_SNPE_LOGLEVEL")) level = atoi(env);
+      if (g_api->UtilInitializeLogging != nullptr) g_api->UtilInitializeLogging(level);
+      if (g_api->UtilSetLogLevel != nullptr) g_api->UtilSetLogLevel(level);
+      fprintf(stderr, "SNPE: log level = %d (0=fatal 1=error 2=warn 3=info 4=verbose)\n",
+              level);
+    });
+  }
   return g_ok;
 }
 
