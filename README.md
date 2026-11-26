@@ -145,12 +145,16 @@ rows/s = 1098（与 benchmarknn 的 1099 吻合）   复用 = 2.96
 | 阶段 | invoke | nnEval/s | 精度 corr（vs f32 源） |
 | --- | --- | --- | --- |
 | float32 | 2.64 ms | ~364 | — |
-| 只量 CONV 的 int8 | 2.23 ms | — | 0.99691 |
-| 全算子 int8（对称激活） | 1.41 ms | 663 | 0.99163 |
-| + `htp_use_fold_relu=1`（已默认） | 1.35 ms | 691 | 0.99163 |
-| + 激活改非对称（`symmetric: False`） | 0.95 ms | 943 | 0.99391 ↑ |
+| 只量 CONV 的 int8 | 2.23 ms | — | 0.99691 † |
+| 全算子 int8（对称激活） | 1.41 ms | 663 | 0.99040 |
+| + `htp_use_fold_relu=1`（已默认） | 1.35 ms | 691 | 0.99040 |
+| + 激活改非对称（`symmetric: False`） | 0.95 ms | 943 | 0.99333 ↑ |
 | **+ 满盘走免掩码快图（双模型派发）** | **0.81 ms** | **1099** | 同上（满盘逐位一致） |
 | 参考模型（老 App 的 `20b.tflite`） | 0.88 ms | 1070 | — |
+
+† conv-only 行是早期一次性脚本测得；其余 corr 均可用随仓库的
+`scripts/verify_int8.py m_f32.tflite m_int8.tflite` 原样复现（内置种子输入；
+与旧口径相差 ±0.0015，结论不变）。
 
 **双模型派发**（引擎特性，`cpp/neuralnet/litertbackend.cpp`）：官方导出每块做 43 个
 全张量掩码乘法（老模型一个都没有，这是它剩下的结构性优势），而 **19×19 满盘时
@@ -496,6 +500,15 @@ EOF
 python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 ```
 
+**量化完立刻验证**（`scripts/verify_int8.py`，随仓库提供；它同时证明文件能加载——
+aeq 外部缓冲那个 bug 在 PC 上能跑、只有手机上炸）：
+
+```bash
+python scripts/verify_int8.py m_f32.tflite m_int8.tflite
+# 预期：int8 RUN OK + corr≈0.993（非对称激活）
+# 同一脚本实测的两个锚点：对称激活 corr 0.99040 / 非对称 corr 0.99333
+```
+
 **第 4 步的六个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
 
 1. **`ai-edge-quantizer` 没有 CLI**，`python -m ai_edge_quantizer` 直接
@@ -536,8 +549,9 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
    | --- | --- | --- |
    | 不量化（float32） | 2.64 ms | — |
    | 只量 CONV | 2.23 ms | corr **0.99691**，mean_abs 0.078 |
-   | **全算子** | **1.41 ms** | corr **0.99088**，mean_abs 0.137 |
+   | **全算子** | **1.41 ms** | corr **0.99040**，mean_abs 0.137 |
    | 全算子 + `htp_use_fold_relu=1`（引擎已默认） | **1.35 ms** | 同上 |
+   | 全算子 + 激活非对称（`symmetric: False`，见第 6 坑） | **0.95 ms** | corr **0.99333**，mean_abs 0.114 |
    | 参考模型（全 int8） | 0.88 ms | — |
 
    **全算子快 1.58 倍，代价是 corr 掉 0.006。** 参考模型本身就是全 int8，所以这个量级
@@ -555,8 +569,10 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 
    | 激活方案 | 卷积输入 zp | invoke | 精度 corr |
    | --- | --- | --- | --- |
-   | 对称（aeq 默认） | 0 | 1.35 ms | 0.99163 |
-   | **非对称（`symmetric: False`）** | −128 | **0.95 ms** | **0.99391** ↑ |
+   | 对称（aeq 默认） | 0 | 1.35 ms | 0.99040 |
+   | **非对称（`symmetric: False`）** | −128 | **0.95 ms** | **0.99333** ↑ |
+
+   （corr 用 `scripts/verify_int8.py` 实测，与教程里的验证命令同一套输入。）
 
    权重保持 `symmetric: True`（TFLite 双方约定：权重对称、激活非对称）。
    **验收判据**：量化后 dump 卷积输入的 `zeroPoint`，应与参考模型一致是 **−128**
@@ -576,6 +592,22 @@ python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 
 Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-edge-quantizer`。
 `onnx2tf` 缺 `tf_keras` 会直接 `ModuleNotFoundError`，装 `tf-keras`。
+
+**已验证版本**（2026-11，Windows 实测跑通；aeq 官方已改名弃用、API 会漂，
+换版本后**必须**按第 6 坑的判据回归——量化完 dump 卷积输入 `zeroPoint` 应为 −128）：
+
+```
+ai-edge-quantizer 0.10.1    ai-edge-litert 2.3.0
+tensorflow 2.21.0           onnx2tf 1.28.8
+onnx 1.23.2                 numpy 2.4.6        flatbuffers 25.12.19
+```
+
+**`--rep-dir` 的真实标定数据怎么来**：引擎有 `KATAGO_INPUT_DUMP=<path>` 环境变量，
+跑一局/一次基准后落盘的是 `int[3] 头(symmetric, nSpatial, nGlobal) + spatial floats
++ global floats` 的裸二进制，**不是 npy**——要自己按图输入名切成 `.npy` 放进目录
+（`InputSpatial` 重排成 `[1,19,19,22]`、`InputGlobal` `[1,19]`，`InputMask` =
+spatial 第 0 通道；脚本按输入名大小写不敏感子串匹配 `.npy`）。默认的 24 个合成
+样本已够 corr 0.994，只在要榨最后一点精度时才需要走这条路。
 
 **scale8 陷阱（拆分式链路必加 `-skip-scale8`，否则差 8 倍）**：
 
