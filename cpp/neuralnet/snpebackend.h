@@ -134,7 +134,8 @@ struct ComputeHandle {
   void* ioFloatEnc = nullptr;
   std::vector<void*> ioBuffers;
   std::vector<void*> ioShapes;   // strides shapes; freed after the buffers
-  std::vector<void*> ioTfN;      // per-layer TF-N encodings
+  std::vector<void*> ioTfN;      // per-layer TF-N encodings (int8)
+  std::vector<void*> ioFloat16;  // per-layer FloatN encodings (fp16 dlcs)
   std::vector<uint8_t> ioSpatialQ;  // int8 input staging -- only used when
   std::vector<uint8_t> ioGlobalQ;   // the dlc's inputs are int8
   std::vector<uint8_t> ioMaskQ;

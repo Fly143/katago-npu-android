@@ -144,6 +144,11 @@ struct SnpeApi {
   // 传给 CreateUserBuffer 的 encoding 参数。
   void* (*UserBufferEncodingFloatCreate)() = nullptr;
   void (*UserBufferEncodingFloatDelete)(void* encoding) = nullptr;
+  // FloatN 编码（fp16 缓冲）：Snpe_UserBufferEncodingFloatN_Create(bitWidth)。
+  // App 的外挂主模型（kata1-tf3 系 .dlc）就是 fp16——没有这个我们的引擎跑不了
+  // 它自己的旗舰模型（elementSize=2 的输入输出）。
+  void* (*UserBufferEncodingFloatNCreate)(unsigned char bitWidth) = nullptr;
+  void (*UserBufferEncodingFloatNDelete)(void* encoding) = nullptr;
   // TF-N 编码（Snpe_UserBufferEncodingTfN_Create(stepFor0, stepSize, bitWidth)）：
   // int8 .dlc 的缓冲用它。语义 real = (code - stepFor0) * stepSize，其中
   // stepFor0 = 码值中代表 0.0 的那个（零点），由属性里的 min/step 推出：

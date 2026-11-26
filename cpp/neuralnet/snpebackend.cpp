@@ -1,5 +1,49 @@
 #include "../neuralnet/snpebackend.h"
 #include <chrono>
+#include <cstdint>
+
+// IEEE754 float32 <-> float16, for fp16 .dlc user buffers (the app's own
+// kata1-tf3 external models are Float_16; without this the engine cannot run
+// them at all -- elementSize2 had no path). Portable bit-twiddle so the
+// build stays toolchain-agnostic.
+static inline uint16_t snpeF32ToF16(float f) {
+  uint32_t x;
+  std::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const int32_t exp = (int32_t)((x >> 23) & 0xFF) - 127 + 15;
+  const uint32_t mant = x & 0x7FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return (uint16_t)sign;
+    const uint32_t m = (mant | 0x800000u) >> (1 - exp);
+    return (uint16_t)(sign | (m >> 13));  // denormal
+  }
+  if (exp >= 31) return (uint16_t)(sign | 0x7C00u);  // inf/nan
+  return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+static inline float snpeF16ToF32(uint16_t h) {
+  const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+  const uint32_t exp = ((uint32_t)h >> 10) & 0x1Fu;
+  const uint32_t mant = (uint32_t)h & 0x3FFu;
+  uint32_t x;
+  if (exp == 0) {
+    if (mant == 0) { x = sign; }  // signed zero
+    else {
+      int32_t e = -1;
+      uint32_t m = mant;
+      while ((m & 0x400u) == 0) { m <<= 1; e--; }
+      m &= 0x3FFu;
+      x = sign | ((uint32_t)(e + 1 - 15 + 127) << 23) | (m << 13);
+    }
+  } else if (exp == 31) {
+    x = sign | 0x7F800000u | (mant << 13);
+  } else {
+    x = sign | ((uint32_t)(exp - 15 + 127) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &x, sizeof(f));
+  return f;
+}
 #include <cmath>
 
 #ifdef USE_SNPE_BACKEND
@@ -825,6 +869,26 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   handle->numSpatialFeatures = loadedModel->desc.numInputChannels;
   handle->numGlobalFeatures = loadedModel->desc.numInputGlobalChannels;
   handle->useNHWC = inputsUseNHWC;
+  // The dlc's own InputSpatial dims decide the input layout, not the caller:
+  // our20b exports are NCHW ([1,22,19,19]) while the app's kata1-tf3 family
+  // declares NHWC ([1,19,19,22]). Guessing wrong silently feeds transposed
+  // features, so read it from the binding attrs. (handle->layers is not
+  // populated until later in this function -- read the context's copy.)
+  for (const LayerInfo& li : handle->context != nullptr ? handle->context->inputLayers
+                                                        : handle->layers) {
+    if (li.name.find("Spatial") == std::string::npos || li.dims.size() != 4) continue;
+    const int c0 = li.dims[1], c3 = li.dims[3];
+    if (c0 == handle->numSpatialFeatures && c3 != handle->numSpatialFeatures) {
+      handle->useNHWC = false;  // NCHW
+      fprintf(stderr, "SNPE: input layout from dlc = NCHW (dims %d,%d,%d,%d)\n",
+              li.dims[0], li.dims[1], li.dims[2], li.dims[3]);
+    } else if (c3 == handle->numSpatialFeatures && c0 != handle->numSpatialFeatures) {
+      handle->useNHWC = true;   // NHWC
+      fprintf(stderr, "SNPE: input layout from dlc = NHWC (dims %d,%d,%d,%d)\n",
+              li.dims[0], li.dims[1], li.dims[2], li.dims[3]);
+    }
+    break;
+  }
   // Transfer the captured input/output layer metadata from the context.
   handle->layers = context->inputLayers;
   handle->outputLayers = context->outputLayers;
@@ -854,6 +918,9 @@ static void releaseSnpeIo(SnpeApi* api, ComputeHandle* h) {
   for (void* enc : h->ioTfN)
     if (api->UserBufferEncodingTfNDelete != nullptr) api->UserBufferEncodingTfNDelete(enc);
   h->ioTfN.clear();
+  for (void* enc : h->ioFloat16)
+    if (api->UserBufferEncodingFloatNDelete != nullptr) api->UserBufferEncodingFloatNDelete(enc);
+  h->ioFloat16.clear();
   if (h->ioFloatEnc != nullptr && api->UserBufferEncodingFloatDelete != nullptr)
     api->UserBufferEncodingFloatDelete(h->ioFloatEnc);
   h->ioFloatEnc = nullptr;
@@ -1038,6 +1105,16 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           return false;
         }
         computeHandle->ioTfN.push_back(enc);
+      } else if (elemSize == 2) {
+        // fp16 .dlc (the app's kata1-tf3 external models): FloatN(16) encoding.
+        enc = api->UserBufferEncodingFloatNCreate != nullptr
+                  ? api->UserBufferEncodingFloatNCreate(16)
+                  : nullptr;
+        if (enc == nullptr) {
+          fprintf(stderr, "SNPE: FloatN encoding create failed for '%s'\n", name.c_str());
+          return false;
+        }
+        computeHandle->ioFloat16.push_back(enc);
       }
       if (enc == nullptr) return false;
       void* strides = nullptr;
@@ -1123,6 +1200,15 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           (*qStore)[k] = (uint8_t)code;  // signed codes as two's-complement bytes
         }
         bindPtr = qStore->data();
+      } else if (li.elementSize == 2) {
+        // fp16 .dlc: convert this eval's float staging into half floats.
+        if (qStore == nullptr) {
+          fail("Neural net: SNPE input '" + li.name + "' has no staging store");
+        }
+        if (qStore->size() != count * 2) qStore->resize(count * 2);
+        uint16_t* halves = reinterpret_cast<uint16_t*>(qStore->data());
+        for (size_t k = 0; k < count; k++) halves[k] = snpeF32ToF16(data[k]);
+        bindPtr = qStore->data();
       }
       if (!built) {
         if (!wrapAndAdd(computeHandle->ioInMap, li.name, bindPtr, count, li.elementSize, li)) {
@@ -1156,6 +1242,14 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
             fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
                  lastSnpeError() + ")");
           }
+        } else if (li.elementSize == 2) {
+          // fp16 .dlc: staging holds half floats (2 bytes each).
+          computeHandle->ioOutQ[i].assign(li.count * 2, 0);
+          if (!wrapAndAdd(computeHandle->ioOutMap, li.name, computeHandle->ioOutQ[i].data(),
+                          li.count, 2, li)) {
+            fail("Neural net: SNPE buffer bind failed for output '" + li.name + "' (" +
+                 lastSnpeError() + ")");
+          }
         } else {
           computeHandle->outputTensors[i].assign(li.count, 0.0f);
           if (!wrapAndAdd(computeHandle->ioOutMap, li.name,
@@ -1178,18 +1272,25 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     }
     tExecEnd = snpeClk::now();
 
-    // Dequantize int8 outputs: real = (code - stepFor0) * step, where the
-    // byte is read back as unsigned (0..255) or signed (-128..127) to match
-    // the convention chosen when stepFor0 was derived.
+    // Dequantize int8 outputs / convert fp16 outputs into the float vectors
+    // Stage 3 packs. int8: real = (code - stepFor0) * step, byte read as
+    // unsigned (0..255) or signed (-128..127) to match the convention chosen
+    // when stepFor0 was derived. fp16: plain IEEE half -> float.
     for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
       const LayerInfo& li = computeHandle->outputLayers[i];
-      if (li.elementSize != 1) continue;
+      if (li.elementSize != 1 && li.elementSize != 2) continue;
       std::vector<float>& dst = computeHandle->outputTensors[i];
       if (dst.size() != li.count) dst.resize(li.count);
-      for (size_t k = 0; k < li.count; k++) {
-        const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[i][k]
-                                     : (int)computeHandle->ioOutQ[i][k];
-        dst[k] = (float)(code - li.stepFor0) * li.step;
+      if (li.elementSize == 2) {
+        const uint16_t* halves = reinterpret_cast<const uint16_t*>(
+            computeHandle->ioOutQ[i].data());
+        for (size_t k = 0; k < li.count; k++) dst[k] = snpeF16ToF32(halves[k]);
+      } else {
+        for (size_t k = 0; k < li.count; k++) {
+          const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[i][k]
+                                       : (int)computeHandle->ioOutQ[i][k];
+          dst[k] = (float)(code - li.stepFor0) * li.step;
+        }
       }
     }
     tPostEnd = snpeClk::now();
@@ -1197,16 +1298,27 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --
     // converters disagree on order, and reading positionally can pick the
     // one-float pass tensor as the policy) and lay them out in raw.
+    // Two policy layouts exist, selected by count exactly like onnxbackend's
+    // numPolicyChannels branch:
+    //   1ch: policy = area                 (base logits only)
+    //   2ch: policy = area*2               (base + optimism logits; the
+    //        bound tensor is NATIVE/NHWC, so the channels interleave at
+    //        stride2) and pass = 2         (base + optimism pass)
     // outputTensors is already filled in place (persistent, see above).
     computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
     {
       std::vector<std::vector<float>>& ots = computeHandle->outputTensors;
-      int iPol = -1, iPass = -1, iValue = -1, iScore = -1, iOwn = -1;
+      int iPol = -1, iPol2 = -1, iPass = -1, iPass2 = -1;
+      int iValue = -1, iScore = -1, iOwn = -1;
       for (size_t i = 0; i < ots.size(); i++) {
         const size_t n = ots[i].size();
-        if (n == (size_t)area) {
-          if (iPol < 0) iPol = (int)i;  // exports list policy first
+        if (n == (size_t)area * 2) {
+          iPol2 = (int)i;  // two-channel policy (base + optimism)
+        } else if (n == (size_t)area) {
+          if (iPol < 0 && iPol2 < 0) iPol = (int)i;  // exports list policy first
           else if (iOwn < 0) iOwn = (int)i;
+        } else if (n == 2) {
+          iPass2 = (int)i;  // two-channel pass (base + optimism)
         } else if (n == 1) {
           if (iPass < 0) iPass = (int)i;
         } else if (n == 3) {
@@ -1215,7 +1327,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           if (iScore < 0) iScore = (int)i;
         }
       }
-      if (iPol < 0) {
+      if (iPol < 0 && iPol2 < 0) {
         std::string sizes;
         for (size_t i = 0; i < ots.size(); i++) {
           if (i) sizes += ",";
@@ -1231,16 +1343,34 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         const size_t n = src.size() < maxCount ? src.size() : maxCount;
         std::copy(src.begin(), src.begin() + n, computeHandle->raw.begin() + offset);
       };
-      const std::vector<float>& pol = ots[(size_t)iPol];
-      const size_t n = pol.size() < (size_t)area ? pol.size() : (size_t)area;
-      std::copy(pol.begin(), pol.begin() + n, computeHandle->raw.begin() + kPolicyOffset);
-      // This export has no separate optimistic-policy head; mirror policy so
-      // the optimism blend below is a no-op rather than a zeroed read.
-      std::copy(pol.begin(), pol.begin() + n,
-                computeHandle->raw.begin() + kOptimisticPolicyOffset);
-      const float pass = iPass >= 0 && !ots[(size_t)iPass].empty() ? ots[(size_t)iPass][0] : 0.0f;
-      computeHandle->raw[kPolicyOffset + area] = pass;
-      computeHandle->raw[kOptimisticPolicyOffset + area] = pass;
+      if (iPol2 >= 0) {
+        // Two-channel policy: NHWC [1,H,W,2] -> channel0 = base at even
+        // indices, channel1 = optimism at odd; the write-back below blends
+        // them with policyOptimism (same as onnxbackend).
+        const std::vector<float>& p2 = ots[(size_t)iPol2];
+        for (size_t i = 0; i < (size_t)area && i * 2 + 1 < p2.size(); i++) {
+          computeHandle->raw[kPolicyOffset + i] = p2[i * 2];
+          computeHandle->raw[kOptimisticPolicyOffset + i] = p2[i * 2 + 1];
+        }
+      } else {
+        const std::vector<float>& pol = ots[(size_t)iPol];
+        const size_t n = pol.size() < (size_t)area ? pol.size() : (size_t)area;
+        std::copy(pol.begin(), pol.begin() + n, computeHandle->raw.begin() + kPolicyOffset);
+        // Single-channel export has no optimistic-policy head; mirror policy so
+        // the optimism blend below is a no-op rather than a zeroed read.
+        std::copy(pol.begin(), pol.begin() + n,
+                  computeHandle->raw.begin() + kOptimisticPolicyOffset);
+      }
+      if (iPass2 >= 0) {
+        const std::vector<float>& pp = ots[(size_t)iPass2];
+        const float base = pp.size() > 0 ? pp[0] : 0.0f;
+        computeHandle->raw[kPolicyOffset + area] = base;
+        computeHandle->raw[kOptimisticPolicyOffset + area] = pp.size() > 1 ? pp[1] : base;
+      } else {
+        const float pass = iPass >= 0 && !ots[(size_t)iPass].empty() ? ots[(size_t)iPass][0] : 0.0f;
+        computeHandle->raw[kPolicyOffset + area] = pass;
+        computeHandle->raw[kOptimisticPolicyOffset + area] = pass;
+      }
       copyInto(kValueOffset, iValue, 3);
       copyInto(kScoreOffset, iScore, 6);
       copyInto(kOwnershipOffset, iOwn, (size_t)area);

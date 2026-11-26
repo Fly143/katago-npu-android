@@ -167,6 +167,8 @@ void doLoad(std::string* err) {
   LOAD_SYM(UtilCreateUserBuffer, "Snpe_Util_CreateUserBuffer");
   LOAD_SYM(UserBufferEncodingFloatCreate, "Snpe_UserBufferEncodingFloat_Create");
   LOAD_SYM(UserBufferEncodingFloatDelete, "Snpe_UserBufferEncodingFloat_Delete");
+  LOAD_SYM(UserBufferEncodingFloatNCreate, "Snpe_UserBufferEncodingFloatN_Create");
+  LOAD_SYM(UserBufferEncodingFloatNDelete, "Snpe_UserBufferEncodingFloatN_Delete");
   LOAD_SYM(UserBufferEncodingTfNCreate, "Snpe_UserBufferEncodingTfN_Create");
   LOAD_SYM(UserBufferEncodingTfNDelete, "Snpe_UserBufferEncodingTfN_Delete");
   LOAD_SYM(IUserBufferDelete, "Snpe_IUserBuffer_Delete");
