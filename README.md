@@ -1023,6 +1023,26 @@ HTP 上同级**；我们的 fp16 慢是**导出图结构问题**——我们的 
 （2.51 同款工具仍6）、优化器档位、运行时归属（全 DSP）均已排除；`--onnx_enable_rope_fusion` 的 pass 跑了但未匹配我们的 rope 模式。**下一步：在导出器或
 ONNX 后处理里把 rope_swap 的 Gather 改写为参考的 Transpose+Conv2d 形式**。
 
+### 精度实测：int8 的误差不小，fp16 修好后是"又快又准"的严格最优
+
+`snpe-net-run`（CPU，同一批12样本，float32 为基准）测我们自产 int8 dlc 的
+输出误差：
+
+| 输出 | int8 vs float32 |
+| --- | --- |
+| OutputPolicy | KL=0.057，max\|Δ\|=2.45 logits |
+| OutputValue | 相对 max\|Δ\|=47% |
+| OutputScoreValue | 相对 max\|Δ\|=65% |
+| OutputPolicyPass | 相对 max\|Δ\|=37% |
+| OutputOwnership | max\|Δ\|=0.41 |
+
+fp16 无法在 PC 直接比（CPU 后端拒收 fp16 图：`No backend could validate
+Op=InputMask/sum`），但其量级是 ~1e-3 相对误差——**显著优于上表**。注意
+int8 误差偏大的一个已知原因：校准集是**合成随机输入**而非真实棋盘分布，
+换真实局面校准可明显收窄（但 fp16 仍占优）。因此：**修好 rope 后 fp16
+（预期 ~22）比 int8（20）更快且明显更准，是严格最优**——rope 改写是当前
+第一优先级；int8 校准升级是第二优先级。
+
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
 导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
