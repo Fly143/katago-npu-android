@@ -68,6 +68,80 @@ SNPE 后端端到端已在真机验证（见阶段 3 与下文各节）。
   真实校准看起来比合成校准更差（实测过一次：policy KL 0.36→1.36），纯粹是
   测试输入出了校准分布。
 
+### 量化模型的三个适用边界（都实测过，不是猜的）
+
+固定形状 + 定范围量化必然会带来一些"这条模型只在这个范围里有效"的限制。三个
+边界、成因和结论如下。
+
+**1. 小棋盘：不是量化的锅，缺一个配置项**
+
+`.dlc` / `.tflite` 是**固定 19×19 的图**（输入 `[1,22,19,19]`，内部 reshape 全是
+361）。而 GTP 默认 `nnXLen = boardXSize`，所以 `boardsize 13` 时引擎按 13×13=169
+准备输入，撞上图要求的 361：
+
+```
+Neural net: SNPE input 'InputMask' expects 361 elements, engine has 169
+```
+
+**修法是上游自带的 config 项，不用改代码、不用重新导出**：
+
+```ini
+gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘 padding 到 19×19
+```
+
+实测：加上后 13×13 正常落子（C13 / B13）；`requireExactNNLen` 同时被置 false，
+即允许"棋盘比图小"。KataGo 用 spatial 的 mask（棋盘外的点置 0）表达棋盘大小，
+全局特征里**没有**棋盘尺寸字段，所以 19×19 的图服务小棋盘是设计内行为。
+
+**2. 超大棋盘：当前构建是编译期上限 19**
+
+`cpp/game/board.h` 的 `COMPILE_MAX_BOARD_LEN` 默认 19，`Board::MAX_LEN` 取它。
+我们的 `build-android.sh` 没有覆盖，所以：
+
+```
+? unacceptable size (Board::MAX_LEN is 19, consider increasing and recompiling)
+```
+
+要支持更大棋盘需要两件事一起做：
+- 重新编译：`-DCOMPILE_MAX_BOARD_LEN=39`（上游 `NNPos::MAX_BOARD_LEN` 最大 39）；
+- **重新导出对应尺寸的加速图**——大棋盘的 NN buffer 比 19×19 大，固定形状的
+  dlc/tflite 装不下。可行形态是按尺寸各导一份（9/13/19/…），运行时按
+  `boardsize` 挑兄弟文件；或对大棋盘退到 Eigen CPU 后端。
+
+**3. 大 komi：会被 int8 输入量化截断，已修**
+
+komi 是**归一化输入**而不是权重：`rowGlobal[5] = selfKomi/20`
+（`fillRowV7`，version 40017 起用 /20；更早的 V3-V5 用 /15），并且
+`selfKomi` 先被 clamp 到 `±(棋盘面积+1)`。
+
+所以 int8 的 InputGlobal 量化区间就是 **komi 的可用范围**。实测 dump 引擎发出的
+真实输入值，与部署 dlc 的编码区间对比：
+
+| komi | 引擎发出的 `rowGlobal[5]` | 网络实际收到（真实校准 ±0.5） |
+| --- | --- | --- |
+| 7.5 | 0.3750 | 0.3750（komi 7.50）✓ |
+| 9.5 | 0.4750 | 0.4750（komi 9.50）✓ |
+| **20** | 1.0000 | **0.4976（komi 9.95）✗ 饱和** |
+| **200** | ∓10.0000 | **∓0.5015（komi ∓10.03）✗ 饱和** |
+
+即：用真实局面校准出来的 int8 模型**只对 komi ±10 以内的对局可信**。
+
+**修法（`make_calibration.py --global-fill 20`）**：往校准集里追加两行"真实特征
++ 极端 komi"的样本，把输入区间撑到目标范围。两个必须注意的点：
+
+- **量化器不能加 `--use_enhanced_quantizer`**。它会"优化"区间并把这些离群点当
+  噪声裁掉——实测加了 enhanced 后，极值样本只影响了内部张量（`±4.44`），输入
+  编码仍是 `±0.5`；换成 regular 量化（严格取 min/max）后立即变成
+  `-1.0039..0.9961`（komi ±20）。
+- 范围不是越宽越好：`--global-fill 20` → komi ±20、komi 精度 0.156；
+  若按上游 clamp 上限填 362，区间变成 ±18.1、komi 精度退化到 2.84。默认 20 够用。
+
+修复后实测 **944 nnEval/s**（原 942，无退化）、落子正常。
+
+**顺带说明 spatial 侧**：InputSpatial/InputMask 的量化区间是 `0..1`（特征本身
+就归一到这个范围），不受棋盘大小或 komi 影响；小棋盘的差异只体现在 mask 的 0
+更多，仍在区间内。
+
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
 同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。

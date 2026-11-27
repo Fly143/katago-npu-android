@@ -76,6 +76,14 @@ def main():
     ap.add_argument("--holdout", type=int, default=0,
                     help="keep the last N samples for testing instead of calibrating on them")
     ap.add_argument("--limit", type=int, default=0, help="use at most N calibration samples")
+    ap.add_argument("--global-fill", nargs="?", const=20.0, type=float, default=None,
+                    metavar="KOMI",
+                    help="append samples that widen the global-input range so this komi "
+                         "magnitude survives int8 (default 20). Without it, a real-position "
+                         "set that only saw ordinary komi calibrates the input to about "
+                         "+-0.5 (= komi +-10) and larger komi saturates. Note the quantiser "
+                         "must run WITHOUT --use_enhanced_quantizer, which optimises the "
+                         "range and discards these outliers")
     args = ap.parse_args()
 
     samples = load_dump(args.dump)
@@ -104,11 +112,39 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
 
+    # Optional: widen the global input to the full legal komi span. The engine
+    # encodes komi as rowGlobal[5] = selfKomi/20 and clamps selfKomi to
+    # +-(boardArea+1); ordinary games only ever produce about +-0.5, so an
+    # int8 quantiser calibrated purely on those clamps any komi beyond +-10.
+    # Adding two synthetic rows (real features, extreme komi) costs nothing in
+    # accuracy -- the global vector is only 19 wide -- and removes the limit.
+    extra = {}
+    if args.global_fill is not None:
+        komi_span = args.global_fill / 20.0    # engine encodes komi as selfKomi/20
+        base = min(cal_idx)
+        for tag, val in (("kmax", komi_span), ("kmin", -komi_span)):
+            g = samples[base]["global"].copy()
+            if g.size > 5:
+                g[5] = val
+            stem = "global_%s" % tag
+            p = os.path.join(args.out, stem + ".raw")
+            g.astype(np.float32).tofile(p)
+            extra[stem] = {"global": p, "sample": base}
+        print("global-fill: added rows with komi/20 = +-%.3f (covers komi +-%.1f)"
+              % (komi_span, komi_span * 20))
+
     # --- SNPE / snpe-dlc-quant: one line per sample, in the dlc's input order
     lines = []
     for i in cal_idx:
         lines.append(" ".join(os.path.abspath(os.path.join(
             args.dump, "%s_%04d.raw" % (stem, i))) for stem in order))
+    for stem, info in extra.items():
+        base = info["sample"]
+        parts = []
+        for s in order:
+            parts.append(os.path.abspath(info["global"]) if s == "global"
+                         else os.path.abspath(os.path.join(args.dump, "%s_%04d.raw" % (s, base))))
+        lines.append(" ".join(parts))
     list_path = os.path.join(args.out, "input_list.txt")
     with open(list_path, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -120,6 +156,11 @@ def main():
         spatial.append(samples[i]["spatial"].reshape(ch, side, side).transpose(1, 2, 0))
         glob_.append(samples[i]["global"].reshape(1, 1, side))
         mask.append(samples[i]["mask"].reshape(side, side, 1))
+    for stem, info in extra.items():   # keep the global-fill rows in both formats
+        base = info["sample"]
+        spatial.append(samples[base]["spatial"].reshape(ch, side, side).transpose(1, 2, 0))
+        glob_.append(np.fromfile(info["global"], dtype=np.float32).reshape(1, 1, side))
+        mask.append(samples[base]["mask"].reshape(side, side, 1))
     np.save(os.path.join(args.out, "inputspatial.npy"), np.stack(spatial).astype(np.float32))
     np.save(os.path.join(args.out, "inputglobal.npy"), np.stack(glob_).astype(np.float32))
     np.save(os.path.join(args.out, "inputmask.npy"), np.stack(mask).astype(np.float32))
