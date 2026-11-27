@@ -1073,6 +1073,60 @@ tflite 侧 PC 验证也踩坑：Windows TF 解释器加载该量化模型原生�
 （0xC0000354，XNNPACK/参考算子都炸），量化参数只能用 flatbuffer schema 直接
 解析检查——设备上 QNN 路径运行正常，属平台差异。
 
+### rope/qkv 改写把图结构做到与参考完全一致，但速度仍是 10：根因是 runlist
+
+按参考 dlc 的实际结构改写我们的 ONNX 图（两个 pass，均在
+`scripts/` 之外的本轮临时脚本里验证）：
+
+1. **rope 相邻对交换**：`Gather(axis, [1,0,3,2,...])` → 精确的**置换矩阵
+   MatMul**（0/1 矩阵，逐比特等价，已验证 `max|d|=0`）。参考用的是
+   `Transpose+Conv2d` 形式，所以最终改为 **NHWC 下 Transpose→1x1 Conv(32×32
+   置换核)→Transpose**，与参考逐算子一致。
+2. **q/k/v 三投影融合**：我们每块有 `MatMul(Wq)/MatMul(Wk)/MatMul(Wv)` 三次
+   GEMM（99 个），参考是**一个 361→1152 的 FC + Split**。融合后
+   `[x]@[Wq|Wk|Wv]` 等价（无 bias，逐比特相等），Split 是免费视图。
+
+改写后算子直方图与参考**完全一致**：
+
+| op | 参考 | 我们（rope-conv + qkv） |
+| --- | --- | --- |
+| Reshape | 474 | **474** |
+| Transpose | 232 | **232** |
+| FullyConnected | 187 | **187** |
+| Conv2d | 79 | **79** |
+| MatMul | 66 | **66** |
+| RmsNorm / Softmax / Split / ElementWiseNeuron | 66/33/33/61 | **66/33/33/61** |
+| Eltwise_Binary | 624 | 658 |
+| 总计 | 1862 | 1896 |
+
+**但速度没变（仍 ~10）**。于是转向 HTP 编译产物本身，用我们的引擎开
+`KATAGO_SNPE_LOGLEVEL=4` 抓 `finalize_runlist`：
+
+| | 参考 dlc | 我们的 dlc |
+| --- | --- | --- |
+| in_runlist | **67,026** | **525,549** |
+| runlist 主项 | 40,651 | 282,925 |
+| vec 项 | 24,797 | 33,119 |
+| pending_dummy_ops | 3,000 | 20,202 |
+| target ops | 1298 | 1285 |
+
+**算子数几乎相同，但我们的 DSP 指令数多 7.8 倍、dummy(对齐/填充)操作多
+6.7 倍。** 这就是 2 倍多性能差距的真正来源——不是图结构，而是**同一份算子图
+在 HTP 上被编译成了 7 倍冗余的指令流**（大量 DMA/对齐搬运）。NCHW 导出同样
+是 523K，与布局无关；`remote-weight rewrite` 两边都是 0 候选；两侧 DSP 侧
+runtime options 逐项相同。
+
+**顺带纠正两个测量陷阱（都影响过结论）**：
+- `SNPE time:` 的 execute/total 含**多线程排队等待**，比真实每行耗时高 4-7 倍
+  （78 次调用对应 103 行，与端到端完全吻合，但分项耗时不可加总）。**只有端到端
+  rows/s 可信**。
+- 11b 的存根必须带第9字段（5 个输出**节点名**），否则 `SetOutputLayers` 被跳过、
+  只暴露 1 个输出，测出来的速度与参考（5 输出）不可比。
+
+下一步（已定位方向）：让转换器产出与参考同等质量的 HTP 图——候选包括离线
+`snpe-dlc-graph-prepare`（`--htp_cached_weights` / `--enable_reference_weight_sharing`，
+已能成功生成带 SM8550 cache 的 dlc，待接线验证）以及对比 2.39 系转换器的图重写。
+
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
 导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
