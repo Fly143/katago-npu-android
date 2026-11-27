@@ -1045,6 +1045,27 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       spatialPtr = spatialNchw.data();
     }
 
+    // Calibration dump: KATAGO_DUMP_INPUTS=<dir> writes each row's staged
+    // inputs -- exactly the bytes the dlc receives (NCHW spatial, global,
+    // mask) -- as raw files. Collect real positions this way and feed them to
+    // quantize_dlc.py (input_list) / quantize_tflite.py (stacked .npy) instead
+    // of the synthetic [-1,1] set; synthetic calibration is what leaves the
+    // value/score heads with tens of percent error.
+    if (const char* dumpDirEnv = getenv("KATAGO_DUMP_INPUTS")) {
+      const int n = computeHandle->dumpCounter++;
+      char dumpPath[4096];
+      auto dumpFile = [&](const char* what, const float* p, size_t count) {
+        snprintf(dumpPath, sizeof(dumpPath), "%s/%s_%04d.raw", dumpDirEnv, what, n);
+        if (FILE* f = fopen(dumpPath, "wb")) {
+          fwrite(p, sizeof(float), count, f);
+          fclose(f);
+        }
+      };
+      dumpFile("spatial", spatialPtr, spatial.size());
+      dumpFile("global", global.data(), global.size());
+      dumpFile("mask", maskBuf.data(), maskBuf.size());
+    }
+
     // The C API's Execute takes UserBufferMap (ApplicationBufferMap has no
     // Execute entry point), and Util_CreateUserBuffer wraps a caller-owned
     // pointer: (buffer, bytes, strides, encoding) -- the name belongs to
