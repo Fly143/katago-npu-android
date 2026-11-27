@@ -5,9 +5,71 @@
 
 #ifdef USE_SNPE_BACKEND
 
+#include <dlfcn.h>
 #include <memory>
+#include <stdio.h>
 #include <string>
 #include <vector>
+
+// The HTP stubs (libSnpeHtpV73Stub.so / libQnnHtpV73Stub.so) declare NEEDED
+// libcdsprpc.so -- Qualcomm's FastRPC client. The stock APK does not ship it,
+// so on a fresh install it is absent from the app's lib dir, and a bare
+// dlopen("libcdsprpc.so") also misses because the app's linker namespace does
+// not search /vendor/lib64 by name. Measured result without it:3820
+// "library \"libcdsprpc.so\" not found ... in namespace (default)" lines,
+// loadRemoteSymbols err4000, every op reporting "DSP not available".
+//
+// Preloading by absolute path makes the later NEEDED resolution hit an
+// already-loaded library instead of searching. Idempotent, and it has to run
+// BEFORE the first QNN/SNPE init latches the transport.
+//
+// Where to look: a copy staged under the app's own data dir works regardless of
+// the linker namespace (that dir is always permitted), so a release bundle can
+// ship libcdsprpc.so next to the models. /vendor/lib64 is public per
+// public.libraries.txt, but a bare-name dlopen still misses it from the app's
+// namespace, and the absolute path is refused from a shell-spawned namespace --
+// so both are tried, data dir first.
+inline void snpeEnsureFastrpcLoaded() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  if (dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL) != nullptr) return;
+
+  // /data/data/<pkg>/files/lib/libcdsprpc.so, derived from our own path
+  // (/data/app/.../<pkg>-<suffix>/lib/arm64/libkatago.so).
+  Dl_info di;
+  if (dladdr(reinterpret_cast<void*>(&snpeEnsureFastrpcLoaded), &di) != 0 &&
+      di.dli_fname != nullptr) {
+    std::string libPath = di.dli_fname;
+    size_t cut = libPath.rfind("/lib/");
+    if (cut != std::string::npos) {
+      std::string appRoot = libPath.substr(0, cut);
+      size_t slash = appRoot.rfind('/');
+      std::string leaf = slash == std::string::npos ? appRoot : appRoot.substr(slash + 1);
+      size_t dash = leaf.find('-');
+      std::string pkg = dash == std::string::npos ? leaf : leaf.substr(0, dash);
+      if (!pkg.empty()) {
+        std::string staged = "/data/data/" + pkg + "/files/lib/libcdsprpc.so";
+        if (dlopen(staged.c_str(), RTLD_NOW | RTLD_GLOBAL) != nullptr) {
+          fprintf(stderr, "SNPE: preloaded %s\n", staged.c_str());
+          return;
+        }
+      }
+    }
+  }
+  static const char* kCandidates[] = {
+      "/vendor/lib64/libcdsprpc.so",
+      "/system/vendor/lib64/libcdsprpc.so",
+      "/vendor/lib/libcdsprpc.so",
+  };
+  for (const char* p : kCandidates) {
+    if (dlopen(p, RTLD_NOW | RTLD_GLOBAL) != nullptr) {
+      fprintf(stderr, "SNPE: preloaded %s (absent from the app lib dir)\n", p);
+      return;
+    }
+  }
+  fprintf(stderr, "SNPE: WARNING libcdsprpc.so unavailable; DSP will not work\n");
+}
 
 // SNPE's flat C API is resolved at runtime by snpeapi.cpp (dlopen + dlsym into a
 // function-pointer table). No Qualcomm header is included and no SNPE library is

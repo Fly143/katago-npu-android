@@ -249,6 +249,9 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
   // Make the DSP skel libraries findable before anything touches the HTP
   // backend. Must run before the first dlopen of the QNN/SNPE HTP stubs,
   // because FastRPC reads this variable during its one-shot initialisation.
+  // Also make sure the FastRPC client itself is loaded (fresh installs lack
+  // libcdsprpc.so in the app lib dir -- see snpebackend.h).
+  snpeEnsureFastrpcLoaded();
   ensureAdspLibraryPath(dlcPath);
 
   // Read the .dlc into an in-memory buffer. DlContainer_OpenBuffer opens the

@@ -256,6 +256,10 @@ __attribute__((constructor)) static void earlyAdspSetup() {
 }
 
 void globalInitialize() {
+  // FastRPC client must be loaded before the first QNN/SNPE init below latches
+  // the DSP transport; on a fresh install it is not in the app's lib dir and
+  // the bare-name search misses /vendor/lib64 (see snpebackend.h).
+  snpeEnsureFastrpcLoaded();
   // FastRPC reads ADSP_LIBRARY_PATH once, on first init, and then REWRITES the
   // variable to the platform default. In a HYBRID build that first init happens
   // inside LiteRT/QNN's globalInitialize, i.e. before the SNPE backend runs, so

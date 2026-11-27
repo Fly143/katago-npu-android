@@ -425,6 +425,37 @@ line 5  SNPE: incoming ADSP_LIBRARY_PATH = ;/system/lib/rfsa/adsp;...    (两行
 **发版前必须做的验收**：在一台**干净安装**的设备上跑完整回归（重装 → 部署 →
 实际对局），因为在开发机上"看起来好的"环境往往已经被手工改过。
 
+### 最耗时的一个假象：`su <uid>` 测试 ≠ App 真实环境
+
+排查"为什么 dlc 加载不了"时，`su <AppUid>` 起的引擎报了几千条
+`library "libcdsprpc.so" not found ... in namespace (default)` + skel err4000，
+据此追了 FastRPC、ADSP_LIBRARY_PATH、SELinux label 一整轮。**这些失败是测试
+方法本身造成的**：
+
+- `libcdsprpc.so`（FastRPC 客户端）**本来就在** `/vendor/etc/public.libraries.txt`
+  里，真实 App 的 linker namespace 可以按名访问它。证据是时间线：用户在 `00:52`
+  报告"App 跑 20b tflite 正常"，而我们把 `libcdsprpc.so` 复制进 App lib 目录是
+  `01:09` 的事——**那之前 App lib 里没有这个库，App 照样跑通了 QNN/DSP**。
+- `su <uid>` 派生的进程用的不是 App 的 classloader namespace：按名搜不到 vendor
+  公开库，绝对路径 `/vendor/lib64/...` 也会被拒。同样的二进制、同样的模型，
+  `su` 起来满屏报错，App 里跑得好好的。
+- 由此，之前那条 `t12`（`SNPE inference execution failed`，00:41）也是 `su`
+  测试的产物，不能当作"App 会失败"的证据；`00:48:59` 那次"一直初始化"更可能是
+  **11b 首次 HTP 编译慢**（86MB transformer，1–2 分钟），不是崩溃。
+
+**给引擎加的自愈**（`snpebackend.h: snpeEnsureFastrpcLoaded()`）：启动时先按名
+`dlopen("libcdsprpc.so")`，失败再试 `/data/data/<pkg>/files/lib/`（release 包可把
+库解压到这里）和 `/vendor/lib64/` 绝对路径，都不行才打 WARNING；幂等，且在第一次
+QNN/SNPE 初始化之前跑。注意 **Android 不允许从 App 私有数据目录 dlopen**——实测
+`files/lib` 下即使 owner 和 SELinux label 全对也加载失败，所以这条只是兜底，
+真正的保证是真实 App namespace 对公开库的访问。
+
+**测试规程**（避免再浪费时间）：
+- 验证"App 会不会坏"必须**在 App 里操作**，`su <uid>` 只能验证引擎自身逻辑；
+- 首次加载要给 HTP 编译留1–2 分钟，别把"编译中"当成"卡死"；
+- App lib 目录（`/data/app/...`）root 可写但**重装即丢**——凡放这里的文件都要
+  假设它会消失。
+
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
 同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。
