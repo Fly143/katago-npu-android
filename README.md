@@ -310,6 +310,38 @@ step, 16)`，码空间 0..65535），`step==0` 才是 fp16（`FloatN(16)`）。�
 推导正确（InputGlobal 得 32768、output 得 61901/65535），5 输出绑定正常、落子合理
 （第一手 C19 与 float32 一致）。
 
+**可以直接覆盖 ±362**（引擎自身的 komi clamp 上限 = 棋盘面积+1）：用
+`--global-fill 362` + `--act_bitwidth 16`，得到
+
+```
+InputGlobal  uFxp_16  komi ±362, resolution 0.011 目
+实测 policy KL=0.0433, top-1 10/12   （与 ±200 的 0.0437 持平）
+```
+
+也就是说 **16 位定点一次就能覆盖引擎允许的全部 komi 范围，且精度几乎不损失**
+（0.011 目 vs 只覆盖 ±20 时纯 int8 的 0.156 目还好 14 倍）。速度仍是 520 nnEval/s。
+
+#### 20b 上 tflite/QNN 其实更快——但它的 komi 量化范围有坑
+
+同样 20b，两条后端的历史实测是 **tflite/QNN 1098 nnEval/s > SNPE 944**，所以
+`tflite` 才是 20b 的主力路径。但检查量化参数时发现现有 tflite 模型的
+`InputGlobal` 是 **per-tensor** 单 scale，范围只有：
+
+| 模型 | InputGlobal 量化范围 | 等效 komi |
+| --- | --- | --- |
+| `20b_int8.tflite`（1098 那个）| 0.0 .. 2.00 | **0 .. +40，负 komi 全被截断** |
+| `pool_int8_asym.tflite` | -0.029 .. 1.79 | -0.6 .. +36 |
+
+komi 是 `selfKomi/20` 而 `selfKomi` 是**当前行棋方视角**，白方为负——所以现有
+tflite 模型在白方评估时把 komi 一律截成 0，等价于系统性偏差半个 komi。这是
+速度测试看不出来的（`nnEval/s` 与它无关），必须查量化参数才会暴露。
+
+已试过用真实校准（`--rep-dir` 指向含 komi±362 极值行的 npy）重新量化 20b tflite，
+结果范围仍是 0..2.2 —— 和 SNPE 侧的 `--use_enhanced_quantizer` 同样的毛病：
+**量化器把极值当离群值裁掉了**。所以 tflite 路径要拿到宽 komi 范围，需要
+（a）关掉/绕开那套范围优化，或（b）改用 TFLite 的 **16x8 量化**（16 位激活 +
+8 位权重，官方支持的混合精度方案）。这两条都还没验证，是 tflite 侧的待办。
+
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
 同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。
