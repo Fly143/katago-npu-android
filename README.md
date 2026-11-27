@@ -342,6 +342,39 @@ tflite 模型在白方评估时把 komi 一律截成 0，等价于系统性偏�
 （a）关掉/绕开那套范围优化，或（b）改用 TFLite 的 **16x8 量化**（16 位激活 +
 8 位权重，官方支持的混合精度方案）。这两条都还没验证，是 tflite 侧的待办。
 
+#### 关键：App 自己的 20b.tflite 用的是「float32 I/O + int8 内部」
+
+沿着 komi 范围问题去查 App 自带的模型，发现它根本不是 int8 I/O：
+
+```
+D:\DS\go\20b.tflite（App 内置，25.4MB）
+  tensor dtypes: INT8×245, INT32×57, FLOAT32×5
+  inputs : swa_model/BiasAdd, swa_model/Reshape_3,
+           swa_model/mask_sum_hw_sqrt, swa_model/inv_mask_sum_hw   ← 全是 FLOAT32
+  output : swa_model/add_93                                        ← FLOAT32
+```
+
+**float32 进、float32 出、中间 int8** —— 这是 TFLite 标准的「全整数量化 + float I/O」。
+对照我们自产的模型（`pool_int8_asym` 输入是 `INT8`）和参考 dlc（4961 个张量全
+`Float_16`、零量化编码，即纯 fp16）：
+
+| 模型 | I/O 精度 | 内部 | komi 范围 |
+| --- | --- | --- | --- |
+| App 内置 `20b.tflite` | **float32** | int8 | **不受限**（根本没量化 I/O）|
+| 我们自产 tflite | int8 | int8 | ±40 且负值被截断 |
+| 参考 `kata1-tf3-*.dlc` | Float_16 | Float_16（纯 fp16）| 不受限 |
+
+**所以 komi 被限制住是我们自己选的 int8-I/O 造成的，不是量化的必然。**
+正确做法是照 App 的样子做 **float32 I/O + int8 内部**：
+
+- komi **完全不受限**（不用 `--global-fill`，也不用 16 位定点）
+- 只在图的入口/出口各做一次 float↔int8 转换，内部仍全 int8，速度基本不损
+- **引擎无需改动**：float I/O 走的就是 `wrapAndAdd` 里 `elemSize==4` 的现成分支
+
+这也说明前面那条 act16（520 nnEval/s、±362）其实是绕远路——正确的解法在
+I/O 类型上，不在激活位宽上。**待办：把 tflite 量化流程改成 float32 I/O**，
+届时一份权重即可覆盖任意 komi 且保持 int8 速度。
+
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
 同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。
