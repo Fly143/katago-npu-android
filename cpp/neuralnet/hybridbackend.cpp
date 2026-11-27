@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 
 #include "../core/logger.h"
 #include "../neuralnet/desc.h"
@@ -185,10 +187,103 @@ static BackendKind detectBackend(const std::string& modelPath, std::string* reas
 // every function below switches on the model's BackendKind once. Adding a
 // backend means adding one case per function plus the compile-time #ifdef.
 
+// FastRPC reads ADSP_LIBRARY_PATH exactly once, on its first initialisation, and
+// then REWRITES the variable to the system default
+// (";/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"). In a HYBRID build
+// that first init happens inside LiteRT/QNN's globalInitialize -- i.e. before the
+// SNPE backend ever runs, so the SNPE side would set ADSP_LIBRARY_PATH far too
+// late and the DSP would never find libSnpeHtpV73Skel.so ("loadRemoteSymbols
+// failed with err 4000"). Proven by contrast on device: the same skel (identical
+// md5) loads fine under snpe-net-run but not under our engine.
+//
+// So resolve the directory here, before anything touches FastRPC. Order:
+//   1. KATAGO_HEXAGON_DIR (explicit override)
+//   2. an existing ADSP_LIBRARY_PATH whose FIRST entry is a real directory
+//      (FastRPC treats a multi-entry value as broken, so keep only entry one)
+//   3. derived from our own library path:
+//        /data/app/.../<pkg>-<suffix>/lib/arm64/libkatago.so
+//          -> /data/data/<pkg>/files/app/hexagon
+//        which is where the app unpacks its DSP skeletons.
+static std::string resolveHexagonDir() {
+  if (const char* explicitDir = getenv("KATAGO_HEXAGON_DIR")) {
+    if (explicitDir[0] != '\0') return std::string(explicitDir);
+  }
+  auto dirExists = [](const std::string& p) {
+    struct stat st;
+    return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+  };
+  // Derive from our own library path FIRST. An inherited ADSP_LIBRARY_PATH is
+  // not trustworthy here: something in the process already rewrote it to the
+  // platform default (/odm/lib/rfsa/adsp etc), which contains no skel of ours.
+  Dl_info di;
+  if (dladdr(reinterpret_cast<void*>(&resolveHexagonDir), &di) != 0 &&
+      di.dli_fname != nullptr) {
+    std::string libPath = di.dli_fname;
+    // .../lib/arm64/libkatago.so -> /data/app/.../<pkg>-<suffix>
+    const std::string marker = "/lib/";
+    size_t cut = libPath.rfind(marker);
+    if (cut != std::string::npos) {
+      std::string appRoot = libPath.substr(0, cut);
+      size_t slash = appRoot.rfind('/');
+      std::string leaf = slash == std::string::npos ? appRoot : appRoot.substr(slash + 1);
+      size_t dash = leaf.find('-');                   // <pkg>-<suffix>
+      std::string pkg = dash == std::string::npos ? leaf : leaf.substr(0, dash);
+      if (!pkg.empty()) {
+        std::string cand = "/data/data/" + pkg + "/files/app/hexagon";
+        if (dirExists(cand)) return cand;
+      }
+    }
+  }
+  // Then an inherited value's first entry, if it is a real directory.
+  if (const char* incoming = getenv("ADSP_LIBRARY_PATH")) {
+    std::string first;
+    for (const char* p = incoming; *p != '\0'; p++) {
+      if (*p == ':' || *p == ';') break;
+      first += *p;
+    }
+    if (dirExists(first)) return first;
+  }
+  return std::string();
+}
+
+// Run before main(): FastRPC (libcdsprpc) latches ADSP_LIBRARY_PATH when the
+// process first touches the DSP, and that can happen earlier than any explicit
+// globalInitialize call. Doing it here also keeps working when the engine is
+// embedded as a library and the host app never sets the variable itself.
+__attribute__((constructor)) static void earlyAdspSetup() {
+  const std::string dir = resolveHexagonDir();
+  if (!dir.empty()) setenv("ADSP_LIBRARY_PATH", dir.c_str(), 1);
+}
+
 void globalInitialize() {
+  // FastRPC reads ADSP_LIBRARY_PATH once, on first init, and then REWRITES the
+  // variable to the platform default. In a HYBRID build that first init happens
+  // inside LiteRT/QNN's globalInitialize, i.e. before the SNPE backend runs, so
+  // setting it only once beforehand is not enough: measured on device, the value
+  // is correct at "HYBRID: ADSP_LIBRARY_PATH = ..." and already back to
+  // ";/system/lib/rfsa/adsp;..." two lines later when SNPE reads it, leaving the
+  // DSP unable to find libSnpeHtpV73Skel.so ("loadRemoteSymbols err 4000").
+  // Hence: set it before LiteRT (so FastRPC's one-shot read sees it) AND restore
+  // it after LiteRT, before SNPE, so the SNPE side also reads the right value.
+  const std::string hexDir = resolveHexagonDir();
+  if (!hexDir.empty()) {
+    setenv("ADSP_LIBRARY_PATH", hexDir.c_str(), 1);
+    fprintf(stderr, "HYBRID: ADSP_LIBRARY_PATH = %s (before LiteRT init)\n",
+            hexDir.c_str());
+  } else {
+    fprintf(stderr, "HYBRID: no hexagon dir resolved; leaving ADSP_LIBRARY_PATH=%s\n",
+            getenv("ADSP_LIBRARY_PATH") != nullptr ? getenv("ADSP_LIBRARY_PATH") : "(unset)");
+  }
 #ifdef USE_LITERT_BACKEND
   NeuralNetLiteRT::globalInitialize();
 #endif
+  // LiteRT/QNN's init resets ADSP_LIBRARY_PATH to the platform default; put our
+  // value back before the SNPE backend reads it.
+  if (!hexDir.empty()) {
+    setenv("ADSP_LIBRARY_PATH", hexDir.c_str(), 1);
+    fprintf(stderr, "HYBRID: ADSP_LIBRARY_PATH restored to %s (LiteRT init clobbered it)\n",
+            hexDir.c_str());
+  }
 #ifdef USE_SNPE_BACKEND
   NeuralNetSNPE::globalInitialize();
 #endif

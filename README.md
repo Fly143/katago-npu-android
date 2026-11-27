@@ -375,6 +375,56 @@ D:\DS\go\20b.tflite（App 内置，25.4MB）
 I/O 类型上，不在激活位宽上。**待办：把 tflite 量化流程改成 float32 I/O**，
 届时一份权重即可覆盖任意 komi 且保持 int8 速度。
 
+### 部署陷阱：App 重装会同时打断三件事（发版必看）
+
+App 重新安装后引擎突然不能用 SNPE/QNN，排查下来是**三个独立问题叠在一起**，
+而且前两个的报错都指向"skel 加载失败"，很容易误判：
+
+| 变化 | 症状 | 修法 |
+| --- | --- | --- |
+| UID 从 `u0_a389` 变成 `u0_a390` | 我们推到 `files/` 下的文件属主不对，App 读不到 | 脚本里**动态取** `stat -c %u:%g <appdir>`，不要硬编码 UID |
+| `files/app/hexagon/` 只剩 QNN 的 skel | `libSnpeHtpV73Skel.so` 不见了（原版 App 走 QNN，不带 SNPE skel）| 补 SNPE skel；QNN 路径不受影响 |
+| `gtp.cfg` 被重置 | `gtpForceMaxNNSize` 丢失，小棋盘又崩 | 重装后重新写入 |
+
+**最隐蔽的一个**：`ADSP_LIBRARY_PATH` 在 HYBRID 构建里会被**重置**。
+实测日志顺序（同一个进程）：
+
+```
+line 2  HYBRID: ADSP_LIBRARY_PATH = /data/data/<pkg>/files/app/hexagon  (我们设的)
+line 5  SNPE: incoming ADSP_LIBRARY_PATH = ;/system/lib/rfsa/adsp;...    (两行后就被改回去了)
+```
+
+原因是 LiteRT/QNN 的 `globalInitialize()` 在 dlopen 时会触发 **FastRPC 的一次性
+初始化**，它读完 `ADSP_LIBRARY_PATH` 就把变量**重写成平台默认值**；之后 SNPE 后端
+再设已经太晚，DSP 永远找不到 skel（`loadRemoteSymbols failed with err 4000`）。
+对比实验证明与 skel 本身无关：**同一个 skel（md5 相同）用 `snpe-net-run` 能正常加载**。
+
+现在的处理（`hybridbackend.cpp`）：
+- `resolveHexagonDir()` 优先**从自身库路径推导** App 的 hexagon 目录
+  （`/data/app/.../<pkg>-<suffix>/lib/arm64/libkatago.so` → `/data/data/<pkg>/files/app/hexagon`），
+  不再信任被改写过的继承值；
+- 一个 `__attribute__((constructor))` 在 **main 之前**设置一次（FastRPC 可能在
+  任何显式初始化之前就碰 DSP）；
+- `globalInitialize()` 里在 LiteRT 之后、SNPE 之前**再恢复一次**。
+
+**另有两条环境事实值得记住**：
+- **运行引擎的 UID 会影响 DSP 访问**：同一份配置用 root 跑报 568 条 skel 错误，
+  换成 App 自己的 UID 跑降到 2 条。测试必须用 App 的 UID 才有意义。
+- **`files/` 下新建目录的 SELinux label 会缺 App 的 MLS categories**
+  （App 自己的是 `app_data_file:s0:c134,c257,c512,c768`，新建的是 `s0`），
+  `restorecon` 也补不回来——这类文件应当由 App 自己创建，或用
+  `chcon` 复制 App 的完整上下文。
+
+**对发版的结论**：引擎必须**自包含**或**完全由 App 提供环境**，不能依赖
+"用户设备上恰好存在某个 skel"。具体是两条路：
+1. **发布包自带运行库**（SNPE 全套约 125MB：`libSNPE.so` + `libSnpeHtpPrepare.so` +
+   stub + skel，模型包解压到 App 私有目录时由 App 创建，label 自动正确）；
+2. **主推 tflite/QNN 路径**——App 本来就自带完整 QNN 栈且日常在用，
+   零额外依赖，而且 20b 上 QNN 本来就比 SNPE 快（1098 vs 944 nnEval/s）。
+
+**发版前必须做的验收**：在一台**干净安装**的设备上跑完整回归（重装 → 部署 →
+实际对局），因为在开发机上"看起来好的"环境往往已经被手工改过。
+
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
 同机对照（小米 13 Pro / SM8550 / **20b 权重**，双方都是 App 内置的那份 `20b.tflite`）。
