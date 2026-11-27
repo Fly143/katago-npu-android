@@ -127,6 +127,10 @@ def main() -> None:
     ap.add_argument("--samples", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workdir", default=None, help="calibration scratch dir")
+    ap.add_argument("--input-list", default=None,
+                    help="use this calibration input_list instead of generating synthetic "
+                         "data -- build it from real positions with scripts/make_calibration.py "
+                         "(see the accuracy note in the docstring)")
     ap.add_argument("--sdk", default=os.environ.get("QAIRT_SDK", ""),
                     help="QAIRT SDK root (or set QAIRT_SDK)")
     ap.add_argument("--python", default=sys.executable,
@@ -137,7 +141,17 @@ def main() -> None:
         raise SystemExit("--sdk or QAIRT_SDK is required")
     workdir = args.workdir or os.path.join(os.path.dirname(os.path.abspath(args.out)),
                                            "quant_work")
-    input_list = make_calibration(workdir, args.samples, args.seed)
+    if args.input_list:
+        input_list = os.path.abspath(args.input_list)
+        if not os.path.exists(input_list):
+            raise SystemExit("--input-list %s does not exist" % input_list)
+        with open(input_list) as f:
+            nlines = sum(1 for line in f if line.strip())
+        print("calibration: %d real samples from %s" % (nlines, input_list))
+    else:
+        input_list = make_calibration(workdir, args.samples, args.seed)
+        print("calibration: %d SYNTHETIC samples (see docstring -- real positions "
+              "cut policy KL ~10x)" % args.samples)
 
     quantizer = find_quantizer(args.sdk)
     env = dict(os.environ)

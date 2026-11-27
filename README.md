@@ -16,7 +16,7 @@
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | **912-915 nnEval/s**（QNN 参考1098 → 差距1.20×）：SDK 整套栈 + int8 dlc、5 输出齐全、reuse 健康、连跑零崩溃；四个修复见本节末 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | **942 nnEval/s**（QNN 参考 1098）：App 原生运行时 + 自产 int8 dlc（真实局面校准），5 输出齐全、reuse 健康、连跑零崩溃 |
 | 4 | 性能调优 | 引擎 + 内置权重反超原版（3112 vs 1670 v/s）；自研量化 1099 evals/s 也反超参考（1070），过程见下 |
 | 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
 
@@ -24,7 +24,49 @@
 `arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
 HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符号齐全，
 `DT_NEEDED` 只含 `libz/libm/libdl/libc`（TFLite 与 SNPE 均运行期 dlopen，不链接）。
-未完成：SNPE 后端端到端推理尚未在真机验证。
+SNPE 后端端到端已在真机验证（见阶段 3 与下文各节）。
+
+### 最终路线：**int8 + 真实局面校准**（本条为结论，展开见后文）
+
+模型与精度已经定案，不再分叉：
+
+- **精度走 int8**。fp16 理论上更准，但在这台机器的 HTP 上，我们自己的转换链
+  把同一份算子图编译出了 **7.8 倍的 DSP 指令流**（`in_runlist` 525K vs 参考
+  67K，算子直方图、权重逐字节体积、运行时选项全部已对齐），导致 fp16 在
+  transformer 上只有 9.6 rows/s 而参考 dlc 有 22；这个差距只能在转换器/编译器
+  一侧解决，不是图结构问题。**int8 的 20b 路线不受此影响，是生产方案。**
+- **校准用真实棋盘局面**，不用合成随机数。引擎的 `KATAGO_DUMP_INPUTS` 把每次
+  推理真正喂给 dlc 的输入转储出来，跑几手棋就能收集几十个真实局面：
+
+  | 模型 | 指标 | 合成校准 | **真实校准** |
+  | --- | --- | --- | --- |
+  | 11b transformer | policy KL | 0.4541 | **0.0468**（9.7×↓） |
+  | 11b transformer | Score/Value 相对误差 | ~0.27 / ~0.21 | **~0.16 / ~0.13** |
+  | **20b（生产）** | policy KL | 0.0946 | **0.0778** |
+  | **20b（生产）** | **top-1 选点一致率** | 9/12 | **11/12（75%→92%）** |
+
+  速度不受影响：20b 真实校准版 **942 nnEval/s**（合成版 912-915，差异在噪声内）。
+- 完整可复现流程（三个脚本都已入库）：
+
+  ```bash
+  # 1) 收集真实局面：跑几手棋，引擎把喂给模型的输入原样转储
+  KATAGO_DUMP_INPUTS=/data/local/tmp/cal ./libkatago.so gtp -model 20b.bin.gz -config gtp.cfg
+  adb pull /data/local/tmp/cal ./cal
+
+  # 2) 切分校准/留出测试，同时产出 dlc 与 tflite 两种格式的校准数据
+  python scripts/make_calibration.py --dump ./cal --out ./calib \
+      --holdout 12 --order mask,spatial,global     # 顺序以 qairt-dlc-info 为准
+
+  # 3) 量化（真实校准）
+  python scripts/quantize_dlc.py --dlc float.dlc --out int8.dlc \
+      --input-list ./calib/input_list.txt
+  python scripts/quantize_tflite.py float.tflite int8.tflite --rep-dir ./calib
+  ```
+
+  `--holdout` 会把最后 N 个样本排除在校准集之外并在 `split.json` 里标出，
+  用来测"量化器没见过"的局面的误差。**校准集与测试集绝不能混用**——混用会让
+  真实校准看起来比合成校准更差（实测过一次：policy KL 0.36→1.36），纯粹是
+  测试输入出了校准分布。
 
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
@@ -499,6 +541,20 @@ EOF
 # 4+5. int8 量化 + 设备可读化。一个脚本搞定（见 scripts/quantize_tflite.py）：
 python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
 ```
+
+这一步默认用**合成校准数据**（够用来收敛 min/max 区间）。要精度就用真实局面：
+引擎带 `KATAGO_DUMP_INPUTS=<dir>` 跑几手棋会把喂给模型的输入原样转储，再用
+`scripts/make_calibration.py` 切成校准/留出测试两套，`--rep-dir` 指过去即可：
+
+```bash
+KATAGO_DUMP_INPUTS=/data/local/tmp/cal ./libkatago.so gtp -model m.bin.gz -config gtp.cfg
+adb pull /data/local/tmp/cal ./cal
+python scripts/make_calibration.py --dump ./cal --out ./calib --holdout 12
+python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite --rep-dir ./calib
+```
+
+（注意 tflite 侧**纯真实局面**校准可能产生 scale≈4e-12 的病态张量导致 delegate
+崩溃，需要掺少量合成样本兜底——详见「真实局面校准」一节的教训 3。）
 
 **量化完立刻验证**（`scripts/verify_int8.py`，随仓库提供；它同时证明文件能加载——
 aeq 外部缓冲那个 bug 在 PC 上能跑、只有手机上炸）：
@@ -989,7 +1045,7 @@ App 自带的两个 dlc 是 XOR 混淆的；密钥在 git 历史（`f79ad962` �
    （`transformerNHWC=true`）；
 3. 用 onnx 补丁把1870处符号 batch 维钉死为1（否则 QNN 代理以
    "dynamic-sized tensor" 拒图，回退 CPU 静默跑不动）；
-4. `onnx2tf` → `quantize_tflite.py`（合成校准）→ int8 tflite；
+4. `onnx2tf` → `quantize_tflite.py`（**真实局面校准**，见「真实局面校准」）→ int8 tflite；
 5. SNPE 侧 `qairt-converter` → `snpe-dlc-quant` → int8 dlc；
    存根：litert 路径走 SidecarDesc 回退（4字段头+默认值），SNPE 路径走
    8字段简化解析——两套解析器并存，测试时 `clean_measure.sh` 按存在性拷贝
@@ -1023,12 +1079,12 @@ HTP 上同级**；我们的 fp16 慢是**导出图结构问题**——我们的 
 （2.51 同款工具仍6）、优化器档位、运行时归属（全 DSP）均已排除；`--onnx_enable_rope_fusion` 的 pass 跑了但未匹配我们的 rope 模式。**下一步：在导出器或
 ONNX 后处理里把 rope_swap 的 Gather 改写为参考的 Transpose+Conv2d 形式**。
 
-### 精度实测：int8 的误差不小，fp16 修好后是"又快又准"的严格最优
+### 一次走偏的实测：合成校准的高误差曾让人以为该转 fp16
 
-`snpe-net-run`（CPU，同一批12样本，float32 为基准）测我们自产 int8 dlc 的
-输出误差：
+用 `snpe-net-run`（Windows/CPU，12 个合成样本，float32 为基准）测自产 int8 dlc
+时，误差看起来很大：
 
-| 输出 | int8 vs float32 |
+| 输出 | int8 vs float32（**合成校准 + PC/CPU 路径，已作废的测法**） |
 | --- | --- |
 | OutputPolicy | KL=0.057，max\|Δ\|=2.45 logits |
 | OutputValue | 相对 max\|Δ\|=47% |
@@ -1036,38 +1092,60 @@ ONNX 后处理里把 rope_swap 的 Gather 改写为参考的 Transpose+Conv2d �
 | OutputPolicyPass | 相对 max\|Δ\|=37% |
 | OutputOwnership | max\|Δ\|=0.41 |
 
-fp16 无法在 PC 直接比（CPU 后端拒收 fp16 图：`No backend could validate
-Op=InputMask/sum`），但其量级是 ~1e-3 相对误差——**显著优于上表**。注意
-int8 误差偏大的一个已知原因：校准集是**合成随机输入**而非真实棋盘分布，
-换真实局面校准可明显收窄（但 fp16 仍占优）。因此：**修好 rope 后 fp16
-（预期 ~22）比 int8（20）更快且明显更准，是严格最优**——rope 改写是当前
-第一优先级；int8 校准升级是第二优先级。
+当时据此判断"int8 精度不行，应该修 fp16"。**这个判断建立在两个错误上**，后来
+都被推翻了：一是校准用合成随机数（换成 50 个真实局面后 11b 的 policy KL 从
+0.4541 降到 0.0468），二是这组数是在 Windows CPU 路径上测的、根本没走到 dlc 的
+int8 输入/激活编码（详见上一节教训 2）。fp16 本身仍在 PC 上无法直接比（CPU
+后端拒收 fp16 图：`No backend could validate Op=InputMask/sum`）。
 
-### 真实局面校准已落地（优先级②完成）：留出测试 policy KL 改善9.7×
+**所以结论反过来了**：在真实局面校准下 int8 的精度足够，而 fp16 的速度优势在这
+台机器上不成立（图结构完全对齐后仍慢 2.3 倍，见后两节的 runlist 分析）。精度不
+再是需要转 fp16 的理由。
 
-引擎新增 **`KATAGO_DUMP_INPUTS=<dir>`**（getOutput Stage1 之后、按行写出
-`spatial/global/mask_NNN.raw`——正是 dlc 收到的 NCHW 字节），跑20手棋收集
-**62个真实局面**。校准/测试切分：**前50做校准、后12留出做测试**（绝不混用）。
+### 真实局面校准（最终方案的一部分）：留出测试 policy KL 改善 9.7×，20b 选点一致率 75%→92%
 
-**留出12个真实局面、真机 DSP、float32 为基准**（`snpe-net-run --use_dsp`，
-Android 版工具在 `bin/aarch64-android/`）：
+引擎的 **`KATAGO_DUMP_INPUTS=<dir>`** 在 `getOutput` Stage1 之后、按行写出
+`spatial/global/mask_NNNN.raw`——**正是 dlc 实际收到的字节**（NCHW、已做完
+对称变换）。跑 20 手棋即可收集几十个真实局面（实测 62 个）。
+
+切分：**前 50 做校准、后 12 留出做测试，绝不混用**
+（`scripts/make_calibration.py --holdout 12` 会写进 `split.json`）。
+
+**11b transformer，留出 12 个真实局面，真机 DSP，float32 为基准**
+（`snpe-net-run --use_dsp`，Android 版工具在 `bin/aarch64-android/`）：
 
 | int8 dlc | policy KL | policy max\|Δ\| | Score/Value 相对误差(均) |
 | --- | --- | --- | --- |
-| 合成校准 |0.4541 |2.49 | ~0.27 / ~0.21 |
-| **真实校准 cal50** | **0.0468**（9.7×↓） | **1.47** | **~0.16 / ~0.13** |
+| 合成校准 | 0.4541 | 2.49 | ~0.27 / ~0.21 |
+| **真实校准（50 局面）** | **0.0468**（9.7×↓） | **1.47** | **~0.16 / ~0.13** |
 
-**三个方法论教训（都踩过）**：
+**20b（生产模型），同样 12 个留出真实局面**：
+
+| int8 dlc | policy KL | policy max\|Δ\| | **top-1 选点一致** |
+| --- | --- | --- | --- |
+| 合成校准 | 0.0946 | 1.79 | 9/12 |
+| **真实校准（50 局面）** | **0.0778** | 1.66 | **11/12** |
+
+速度不受影响：20b 真实校准版 **942 nnEval/s**（合成版 912-915，噪声内）。
+CNN 对校准不如 transformer 敏感，所以 20b 的 KL 改善幅度（18%）远小于 11b
+（9.7×），但**选点一致率从 75% 提到 92%** 是实质收益。
+
+**三个方法论教训（都踩过，写下来避免再犯）**：
 1. **测试集必须与校准同分布**：最初拿"合成随机"当测试集，真实校准反而
-   "更差"（policy KL0.36→1.36）——纯属 OOD 错觉，换留出真实测试立即反转；
+   "更差"（policy KL 0.36→1.36）——纯属 OOD 错觉，换留出真实测试立即反转；
 2. **Windows CPU 后端测不了校准效果**：`snpe-net-run` PC 版无 DSP 运行时，
    CPU 路径把输入当 float 直喂（不走 dlc 的输入编码表），两份不同校准的 dlc
-   输出**逐字节相同**——之前 PC 上的 KL0.057 其实只是权重量化误差；校准只在
+   输出**逐字节相同**——PC 上算出的 KL 其实只是权重量化误差；校准只在
    int8 边界生效，**必须上真机**；
-3. **纯真实校准会让 tflite 出3个 scale≈4e-12 的病态张量**（真实局面下某些
-   中间量近似恒定→零区间），delegate 原生崩溃；**混合校准（50真实+12合成）
-   归零坏 scale**（合成样本给死张量兜底区间），QNN 路径恢复9 nnEval/s。
-   dlc 侧的 snpe-dlc-quant 对同样数据无此问题（cal50 直接可用）。
+3. **纯真实校准会让 tflite 出 3 个 scale≈4e-12 的病态张量**（真实局面下某些
+   中间量近似恒定→零区间），delegate 原生崩溃；**混合校准（50 真实 + 12 合成）
+   归零坏 scale**（合成样本给死张量兜底区间），QNN 路径恢复 9 nnEval/s。
+   dlc 侧的 `snpe-dlc-quant` 对同样数据无此问题（真实校准直接可用）。
+
+**输入顺序按 dlc 声明序，不能凭经验**：同样是我们自己的 ONNX，11b 的 dlc 声明
+`Spatial, Global, Mask`，20b 的声明 `Mask, Spatial, Global`（顺序错了会报
+`populateInputTensorFromFiles failed ... index N`）。以 `qairt-dlc-info` 的
+`Input Name` 表为准，对应 `make_calibration.py --order`。
 
 tflite 侧 PC 验证也踩坑：Windows TF 解释器加载该量化模型原生崩溃
 （0xC0000354，XNNPACK/参考算子都炸），量化参数只能用 flatbuffer schema 直接
@@ -1155,11 +1233,17 @@ runtime options 逐项相同。
    offline cache（生成成功但 FCB dlc 只暴露 1 个输出，需要额外接线）、
    `enable_tensor_deduplication`（无效）、布局 NCHW/NHWC（runlist 相同）。
 
-**当前状态**：11b fp16 在 SNPE 上 9.6 rows/s（5 输出、落子正常），参考 dlc 同机
-22 rows/s。图结构、权重、算子数、运行时选项、精度格式全部对齐，**唯一未解的
-差异是 HTP 把这些算子编译成了 7.8 倍的指令流**——这只能从转换器/编译器一侧解决
-（2.39 系工具或离线 prepare 的正确接线）。**int8 的 20b 路线（912/901）不受此影响，
-仍是生产方案。**
+**结论（此线到此归档）**：11b fp16 在 SNPE 上 9.6 rows/s（5 输出、落子正常），
+参考 dlc 同机 22 rows/s。图结构、权重逐字节体积、算子数、运行时选项、精度格式
+**全部已对齐**，唯一未解的差异是 HTP 把同一份算子图编译成了 **7.8 倍的指令流**
+（`in_runlist` 525,549 vs 67,026；dummy 对齐操作 20,202 vs 3,000）。这只可能从
+转换器/编译器一侧解决（2.39 系工具、或正确接线的离线 prepare + cache），不是
+图上还能再优化的东西——`ir_optimizer` 三档、per-channel、encoding-opts、
+tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
+
+**因此生产路线定为 int8**：20b + 真实局面校准 = **942 nnEval/s**，与 QNN 参考
+（1098）差 1.17×，精度已实测（选点一致率 92%）。fp16 这条线保留为记录，等
+转换器侧的突破再考虑。
 
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
