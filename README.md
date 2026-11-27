@@ -95,18 +95,41 @@ gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘
 
 **2. 超大棋盘：当前构建是编译期上限 19**
 
-`cpp/game/board.h` 的 `COMPILE_MAX_BOARD_LEN` 默认 19，`Board::MAX_LEN` 取它。
-我们的 `build-android.sh` 没有覆盖，所以：
+`cpp/game/board.h` 的 `COMPILE_MAX_BOARD_LEN` 默认 19，`Board::MAX_LEN` 取它，
+`NNPos::MAX_BOARD_LEN` 和 `MAX_NN_POLICY_SIZE`（= 面积+1）都从它派生——**全部是
+编译期常量，运行时改不了**。我们的 `build-android.sh` 没有覆盖，所以：
 
 ```
 ? unacceptable size (Board::MAX_LEN is 19, consider increasing and recompiling)
 ```
 
-要支持更大棋盘需要两件事一起做：
-- 重新编译：`-DCOMPILE_MAX_BOARD_LEN=39`（上游 `NNPos::MAX_BOARD_LEN` 最大 39）；
-- **重新导出对应尺寸的加速图**——大棋盘的 NN buffer 比 19×19 大，固定形状的
-  dlc/tflite 装不下。可行形态是按尺寸各导一份（9/13/19/…），运行时按
-  `boardsize` 挑兄弟文件；或对大棋盘退到 Eigen CPU 后端。
+上游为此提供了两个档（`cpp/CMakeLists.txt`）：
+
+| 选项 | 上限 | 官方备注 |
+| --- | --- | --- |
+| 默认 | 19 | — |
+| `-DUSE_BIGGER_BOARDS_EXPENSIVE=1` | **50** | *"will use more memory and slow down KataGo, even when playing on boards of size 19"* |
+| `-DCOMPILE_MAX_BOARD_LEN=N` | N | 手写值，`Board::MAX_LEN` 直接用 |
+
+**所以"支持 50 路"的代价是 19 路也一起变慢、内存变大**——这正是它名字里
+`EXPENSIVE` 的意思。实践上应该**编译两份引擎**（19 路标准版 + 50 路大棋盘版），
+按场景选，而不是只出一份 50 路版。
+
+而且引擎支持 ≠ 能用：大棋盘还需要**对应尺寸的加速图**（19×19 的固定 dlc 装不下
+25×25 的 buffer），以及**针对大棋盘训练的模型**（官方说明：官方网络未为大棋盘
+训练，`should work fine for mildly larger sizes (21,23,25)`）。
+
+**棋盘尺寸实测矩阵**（部署的固定 19×19 int8 图 + `20b`）：
+
+| boardsize | 无 `gtpForceMaxNNSize` | 加该配置 |
+| --- | --- | --- |
+| 9 | ✗ `expects 361, engine has 81` | ✓ 正常落子 |
+| 13 | ✗ `expects 361, engine has 169` | ✓ |
+| 17 | ✗ `expects 361, engine has 289` | ✓ |
+| 19 | ✓ | ✓ |
+| **20 / 21** | ✗ `unacceptable size (MAX_LEN is 19)` | ✗ 同样拒绝（编译期）|
+
+即：**任意 ≤19×19 共用一个模型**（padding 进 19×19），>19 才需要重编引擎+重导图。
 
 **3. 大 komi：会被 int8 输入量化截断，已修**
 
@@ -141,6 +164,29 @@ komi 是**归一化输入**而不是权重：`rowGlobal[5] = selfKomi/20`
 **顺带说明 spatial 侧**：InputSpatial/InputMask 的量化区间是 `0..1`（特征本身
 就归一到这个范围），不受棋盘大小或 komi 影响；小棋盘的差异只体现在 mask 的 0
 更多，仍在区间内。
+
+**komi 范围 ↔ 精度是个定量权衡**（8 bit 线性量化，255 级，`rowGlobal[5] = komi/20`）：
+
+| 覆盖范围 | InputGlobal 区间 | 一级代表 | komi 分辨率 | komi=7.5 会被量化成 |
+| --- | --- | --- | --- | --- |
+| komi ±10 | ±0.5 | 0.0039 | 0.078 目 | ≈7.50 |
+| **komi ±20（当前部署）** | ±1.0 | 0.0078 | **0.156 目** | ≈7.50 |
+| komi ±50 | ±2.5 | 0.0196 | 0.39 目 | ≈7.45 |
+| komi ±200 | ±10.0 | 0.0784 | **1.57 目** | **≈7.84（误差 0.34 目）** |
+| komi ±362（引擎 clamp 上限）| ±18.1 | 0.142 | 2.84 目 | ≈6.8~8.5 |
+
+**结论：覆盖极端 komi 会连带牺牲常规 komi 的精度**——因为量化区间是整条曲线共用的，
+撑到 ±200 时 komi=7.5 会有约 0.34 目的量化误差。所以「一份权重通吃」不是好方案，
+应该按用途分：
+
+- **常规对局权重**：`--global-fill 20`（komi 分辨率 0.156 目，几乎无损）；
+- **极端 komi 权重**：`--global-fill 200`（分辨率 1.57 目）——但极端 komi 下胜负
+  早已悬殊，1.57 目的分辨率对决策影响可以忽略；
+- 若两份都嫌麻烦且极端场景要求高精度，该场景直接用**非量化**模型（fp16/float32
+  或 Eigen），int8 本来就是拿精度换速度。
+
+（komi 分辨率=1.57 目时，常规 komi 的 0.34 目误差主要影响**形势判断的绝对值**，
+对**着法选择**影响较小——搜索会用胜率反馈部分抵消，但不如专用权重干净。）
 
 ### 性能：已反超 BadukAI 原版（同机同模型同场景）
 
