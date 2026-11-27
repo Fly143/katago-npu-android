@@ -821,6 +821,18 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
             }
             if (li.stepFor0 < li.codeLo) li.stepFor0 = li.codeLo;
             if (li.stepFor0 > li.codeHi) li.stepFor0 = li.codeHi;
+          } else if (li.elementSize == 2 && li.step > 0.0f) {
+            // uFxp_16 (encoding type II / TF16): 16-bit fixed point. Same
+            // TF-N rule as int8 but over a 0..65535 code space, so
+            // stepFor0 = round(-min/step) can use the full 16-bit range --
+            // that is what lets one encoding cover a wide input (e.g. komi
+            // +-200) at 0.006 ju resolution instead of int8's 1.57.
+            // fp16 tensors also report elementSize 2 but carry step==0.
+            li.codeLo = 0;
+            li.codeHi = 65535;
+            li.stepFor0 = (long)std::lround(-(double)li.min / (double)li.step);
+            if (li.stepFor0 < li.codeLo) li.stepFor0 = li.codeLo;
+            if (li.stepFor0 > li.codeHi) li.stepFor0 = li.codeHi;
           }
         }
         fprintf(stderr, "SNPE:   encoding=%p type=%d min=%g step=%g sfp=%ld\n",
@@ -1127,15 +1139,30 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         }
         computeHandle->ioTfN.push_back(enc);
       } else if (elemSize == 2) {
-        // fp16 .dlc (the app's kata1-tf3 external models): FloatN(16) encoding.
-        enc = api->UserBufferEncodingFloatNCreate != nullptr
-                  ? api->UserBufferEncodingFloatNCreate(16)
-                  : nullptr;
-        if (enc == nullptr) {
-          fprintf(stderr, "SNPE: FloatN encoding create failed for '%s'\n", name.c_str());
-          return false;
+        if (li.step > 0.0f) {
+          // uFxp_16 (TF16): 16-bit fixed point, not a float at all -- give it a
+          // TF-N encoding with bitwidth 16 so SNPE reads our uint16 codes.
+          enc = api->UserBufferEncodingTfNCreate != nullptr
+                    ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 16)
+                    : nullptr;
+          if (enc == nullptr) {
+            fprintf(stderr, "SNPE: TfN(16) encoding create failed for '%s'\n", name.c_str());
+            return false;
+          }
+          computeHandle->ioTfN.push_back(enc);
+        } else {
+          // fp16 .dlc (the app's kata1-tf3 external models, and --float_bitwidth
+          // 16 exports): FloatN(16) encoding. step==0 distinguishes it from the
+          // fixed-point case above.
+          enc = api->UserBufferEncodingFloatNCreate != nullptr
+                    ? api->UserBufferEncodingFloatNCreate(16)
+                    : nullptr;
+          if (enc == nullptr) {
+            fprintf(stderr, "SNPE: FloatN encoding create failed for '%s'\n", name.c_str());
+            return false;
+          }
+          computeHandle->ioFloat16.push_back(enc);
         }
-        computeHandle->ioFloat16.push_back(enc);
       }
       if (enc == nullptr) return false;
       void* strides = nullptr;
@@ -1222,13 +1249,25 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         }
         bindPtr = qStore->data();
       } else if (li.elementSize == 2) {
-        // fp16 .dlc: convert this eval's float staging into half floats.
         if (qStore == nullptr) {
           fail("Neural net: SNPE input '" + li.name + "' has no staging store");
         }
         if (qStore->size() != count * 2) qStore->resize(count * 2);
-        uint16_t* halves = reinterpret_cast<uint16_t*>(qStore->data());
-        for (size_t k = 0; k < count; k++) halves[k] = snpeF32ToF16(data[k]);
+        if (li.step > 0.0f) {
+          // uFxp_16: quantize to uint16 codes against the layer's TF-N params.
+          uint16_t* codes = reinterpret_cast<uint16_t*>(qStore->data());
+          for (size_t k = 0; k < count; k++) {
+            const double scaled = (double)data[k] / (double)li.step;
+            long code = (long)std::lround(scaled) + li.stepFor0;
+            if (code < li.codeLo) code = li.codeLo;
+            else if (code > li.codeHi) code = li.codeHi;
+            codes[k] = (uint16_t)code;
+          }
+        } else {
+          // fp16: convert this eval's float staging into half floats.
+          uint16_t* halves = reinterpret_cast<uint16_t*>(qStore->data());
+          for (size_t k = 0; k < count; k++) halves[k] = snpeF32ToF16(data[k]);
+        }
         bindPtr = qStore->data();
       }
       if (!built) {
@@ -1303,9 +1342,15 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       std::vector<float>& dst = computeHandle->outputTensors[i];
       if (dst.size() != li.count) dst.resize(li.count);
       if (li.elementSize == 2) {
-        const uint16_t* halves = reinterpret_cast<const uint16_t*>(
+        const uint16_t* codes = reinterpret_cast<const uint16_t*>(
             computeHandle->ioOutQ[i].data());
-        for (size_t k = 0; k < li.count; k++) dst[k] = snpeF16ToF32(halves[k]);
+        if (li.step > 0.0f) {
+          // uFxp_16: real = (code - stepFor0) * step over the 16-bit code space.
+          for (size_t k = 0; k < li.count; k++)
+            dst[k] = (float)(((double)codes[k] - (double)li.stepFor0) * (double)li.step);
+        } else {
+          for (size_t k = 0; k < li.count; k++) dst[k] = snpeF16ToF32(codes[k]);
+        }
       } else {
         for (size_t k = 0; k < li.count; k++) {
           const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[i][k]
