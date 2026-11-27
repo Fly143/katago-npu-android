@@ -1127,6 +1127,40 @@ runtime options 逐项相同。
 `snpe-dlc-graph-prepare`（`--htp_cached_weights` / `--enable_reference_weight_sharing`，
 已能成功生成带 SM8550 cache 的 dlc，待接线验证）以及对比 2.39 系转换器的图重写。
 
+### 后续验证：权重已逐字节对齐，runlist 差距仍在（瓶颈锁定在 HTP 编译层）
+
+顺着 runlist 线索又做了三件事，结论是把"图"这一层彻底排除了：
+
+1. **权重去重**：dumponnx 给每个 attention 块的 q/k 各存一份 `ropecos` /
+   `ropesinsigned`，ONNX 里 1026 个 initializer 只有 504 个不同（36.6MB 纯重复；
+   转换器的 `--enable_tensor_deduplication` 并不合并它们）。用按内容 hash 的
+   ONNX 去重 pass 合并后重新转换：
+
+   | | dlc 总大小 | model.params.bin |
+   | --- | --- | --- |
+   | 参考 | 160.6 MB | **159.2 MB** |
+   | 我们（去重前） | 178.9 MB | 177.5 MB |
+   | 我们（去重后） | **160.6 MB** | **159.2 MB** |
+
+   **与参考逐字节同规格。** 但 runlist 仍是 523,800（参考 67,026），引擎端实测
+   仍是 9.6 rows/s（参考 22）——**权重体积不是原因**。
+
+2. **纯 dlc 推理对比**（`snpe-net-run --use_dsp`，同一输入重复 N 次，绕开我们的
+   引擎）：参考 750 ms/行，我们去重后 1200 ms/行（1.6×；去重前同口径为 3.2×，
+   说明去重确实省了 DDR 流量，但没触及主因）。
+
+3. **已排除的其他方向**：2.40 转换器（崩在 `ReduceOp::canonicalizeOp`，
+   axes 读成垃圾值，这是 2.40 自身 bug；想降到 opset11 绕过也被
+   `No Adapter From Version 18 for Split` 挡住）、`snpe-dlc-graph-prepare` 的
+   offline cache（生成成功但 FCB dlc 只暴露 1 个输出，需要额外接线）、
+   `enable_tensor_deduplication`（无效）、布局 NCHW/NHWC（runlist 相同）。
+
+**当前状态**：11b fp16 在 SNPE 上 9.6 rows/s（5 输出、落子正常），参考 dlc 同机
+22 rows/s。图结构、权重、算子数、运行时选项、精度格式全部对齐，**唯一未解的
+差异是 HTP 把这些算子编译成了 7.8 倍的指令流**——这只能从转换器/编译器一侧解决
+（2.39 系工具或离线 prepare 的正确接线）。**int8 的 20b 路线（912/901）不受此影响，
+仍是生产方案。**
+
 ### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
 
 导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
