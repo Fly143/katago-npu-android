@@ -1671,6 +1671,14 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    `D:\DS\go\新建文件夹\katago-npu-android`，尽可能覆盖高通机型，
    **最低从骁龙888（Hexagon v68）开始**——stub 需 v68/v69/v73/v75/v79/v81/v85
    全套 + 对应 skel + libSNPE/libSnpeHtpPrepare/libcdsprpc 等 FastRPC 依赖。
+6. **棋盘尺寸切换的正确性验证**（用户提出，必须实测）：加速图是固定19×19，
+   小棋盘靠 `gtpForceMaxNNSize=true` 填充进图——**要验证的不是"能不能开"，而是
+   "分析选点是否越界"**：显示9路棋盘时，引擎/权重是否仍按19路分析、给出的选点
+   是否落在9路之外（如 D16）。验收标准三条：
+   (a) `boardsize9` 被接受；(b) 每手 `genmove` 都在 A1..H9/J9 内（KataGo 跳过 I 列）；
+   (c) `kata-raw-nn` 的 policy 在盘外区域概率≈0（mask 生效）。
+   `boardsize>19` 直接被 `Board::MAX_LEN=19` 拒绝——超过19路必须走第4项的大棋盘引擎。
+
 
 ## 集成方需要自己负责的部分（本仓库只提供引擎）
 
