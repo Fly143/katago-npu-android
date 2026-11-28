@@ -45,6 +45,9 @@ command -v "$CMAKE" >/dev/null 2>&1 || {
   exit 1
 }
 
+# EXTRA_CMAKE_ARGS lets one build pass extra -D flags (e.g.
+# -DUSE_BIGGER_BOARDS_EXPENSIVE=1 for the50x50 engine) together with a
+# separate BUILD_DIR, so both variants coexist.
 CMAKE_ARGS=(
   -G Ninja
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake"
@@ -54,6 +57,10 @@ CMAKE_ARGS=(
   -DUSE_BACKEND="$BACKEND"
   -DEIGEN3_INCLUDE_DIRS="$EIGEN3_INCLUDE_DIRS"
 )
+if [ -n "${EXTRA_CMAKE_ARGS:-}" ]; then
+  # shellcheck disable=SC2206
+  CMAKE_ARGS+=($EXTRA_CMAKE_ARGS)
+fi
 
 # HYBRID 分支的 USE_LITERT_BACKEND / USE_SNPE_BACKEND 编译宏由 CMakeLists
 # 在 USE_BACKEND=HYBRID 时自动添加（cpp/CMakeLists.txt 约 1690 行），

@@ -1686,6 +1686,14 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    就是9×9 网格、盘外≈0），**但分析质量降级**。修法：校准集掺入小棋盘填充样本
    （`boardsize9` 自弈 + `KATAGO_DUMP_INPUTS`，即 dump9 那套），让 int8 覆盖
    OOD 激活范围；f32 的盘外峰值属于模型本身 OOD，无解但被 mask 无害。
+   **（用户决定：小棋盘切换先记录、暂停推进。）** 相关已知事实：
+   - folder2 有9×9 专用权重 `kata9x9-b18c384nbt-20231025.bin.gz`（待办3），
+     比拿19×19 权重填充更对路——9×9 专用权重的图本身就是9×9，
+     不需要填充，但 `gtpForceMaxNNSize` 与它的交互未验证；
+   -13×13 没有专用权重，只能走19×19 填充（同第7项的 OOD 退化问题）；
+   - `gtpForceMaxNNSize` 的确切语义还没在源码里定位到
+     （`grep gtpForceMaxNNSize cpp/*.cpp` 无命中，可能宏名不同）。
+
 
 
 
