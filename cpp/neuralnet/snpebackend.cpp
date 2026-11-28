@@ -1052,20 +1052,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // with the code space (unsigned0..255 by default, signed -128..127 under
     // KATAGO_SNPE_TF_SIGNED=1) and stepFor0 fixed once at context creation.
 
-    // The .dlc's tensors are NCHW (verified in the model proto: inputs are
-    // 1,22,19,19 / 1,19,1,1 / 1,1,19,19). Stage 1 built `spatial` in whatever
-    // layout the descriptor asked for, so transpose when it is NHWC.
-    // Handle-owned so the user buffer's pointer stays valid across evals.
-    auto& spatialNchw = computeHandle->spatialNchw;
+    // Stage 1 already built `spatial` in the layout the dlc declares
+    // (computeHandle->useNHWC is set from the dlc's own InputSpatial dims
+    // above), so it is fed as-is. An earlier revision transposed NHWC ->
+    // NCHW here on the assumption that "the .dlc's tensors are NCHW"; that
+    // assumption was only ever true for our own 20b exports. For the app's
+    // kata1-tf3 family, whose InputSpatial is [1,19,19,22], it fed
+    // channel-major bytes into a channel-last input, which scrambles every
+    // feature: measured on an empty board the engine's buffer had361 nonzeros
+    // spread as ~16-17 per channel instead of361 in channel0, and the model
+    // then answered with a flat policy (every move chosen from the first row).
+    // Verified the other way round: the same official dlc, fed a correctly
+    // laid-out empty board through snpe-net-run, predicts col5/row13,
+    // col12/row14, col7/row15 -- a normal opening policy.
     const float* spatialPtr = spatial.data();
-    if (computeHandle->useNHWC) {
-      spatialNchw.resize(spatial.size());
-      const size_t nch = (size_t)computeHandle->numSpatialFeatures;
-      for (size_t c = 0; c < nch; c++)
-        for (size_t hw = 0; hw < (size_t)area; hw++)
-          spatialNchw[c * (size_t)area + hw] = spatial[hw * nch + c];
-      spatialPtr = spatialNchw.data();
-    }
 
     // Calibration dump: KATAGO_DUMP_INPUTS=<dir> writes each row's staged
     // inputs -- exactly the bytes the dlc receives (NCHW spatial, global,
