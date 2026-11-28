@@ -1646,6 +1646,32 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 两个标量 shape 都是 `[1]`，形状分不开——引擎按**量化 scale** 区分（`sqrt(Σ)` 量级 ~19、`1/Σ` ~0.003，
 标定出的 scale 差几个数量级），float32 图才退回节点名。
 
+## 待办（2026-11-28 记录，按用户指令）
+
+1. **dlc 的 float32 I/O + int8 内部**：目标 = 高精度（I/O 无量化损失）+ int8 速度 +
+   komi 不受限（±362）。`snpe-dlc-quant` 实测拒绝 `--act_bitwidth 32`（只收8/16），
+   `--use_native_dtype` 只管输入文件读取方式；候选路径是
+   `--dump_encoding_json` 导出编码 → 删掉3个输入+5个输出张量的编码 →
+   `--override_params --float_fallback` 让无编码张量保持 float（待实验）。
+   若 dlc 侧确实做不到，退路是 act16（±362 @0.011目，约半速）或极端 komi 校准行。
+2. **humanv0 第4输入 `InputMeta`**（sgf 元数据，192维）：`b18c384nbt-humanv0.bin.gz`
+   的 ONNX 有 `model.sgf_metadata_encoder`，qairt-converter 报
+   `Node model.sgf_metadata_encoder.mul1: 'InputMeta'`。原版引擎能直接加载该权重
+   （未量化），需查反汇编确认原版如何喂第4输入（`katago_full_disasm.txt` 中
+   `InputMeta`/`sgf_metadata` 字符串计数为0——可能在字符串段外或名字被裁剪，
+   需换法查），再给引擎加第4输入支持。
+3. **9×9 单独处理**：`kata9x9-b18c384nbt-20231025.bin.gz` → dumponnx `-nn-x-len 9
+   -nn-y-len 9` → board=9 的 dlc/tflite；且9×9 运行时**不能**开
+   `gtpForceMaxNNSize`（会把9×9 pad 到19×19 图），需要独立配置或自动检测。
+4. **50×50 大棋盘引擎**：上游有 `USE_BIGGER_BOARDS_EXPENSIVE`（`COMPILE_MAX_BOARD_LEN`
+   最高50），需编第二个引擎；原版 BadukAI 也带大棋盘引擎
+   `libkatago_large_boards_cpu.so`（7871400字节，在 APK lib 目录），
+   查有无其反汇编可参考；`M2-b28c512nbt` 是大棋盘专属权重（第4项与本项配套）。
+5. **打包交付**：编译完引擎后，引擎 + 完整运行库放到
+   `D:\DS\go\新建文件夹\katago-npu-android`，尽可能覆盖高通机型，
+   **最低从骁龙888（Hexagon v68）开始**——stub 需 v68/v69/v73/v75/v79/v81/v85
+   全套 + 对应 skel + libSNPE/libSnpeHtpPrepare/libcdsprpc 等 FastRPC 依赖。
+
 ## 集成方需要自己负责的部分（本仓库只提供引擎）
 
 本仓库是**引擎**，不是 App。下面这些是**宿主 App 的职责**，这里只记录契约，
