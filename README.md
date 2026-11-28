@@ -1648,12 +1648,27 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
 ## 待办（2026-11-28 记录，按用户指令）
 
-1. **dlc 的 float32 I/O + int8 内部**：目标 = 高精度（I/O 无量化损失）+ int8 速度 +
-   komi 不受限（±362）。`snpe-dlc-quant` 实测拒绝 `--act_bitwidth 32`（只收8/16），
-   `--use_native_dtype` 只管输入文件读取方式；候选路径是
-   `--dump_encoding_json` 导出编码 → 删掉3个输入+5个输出张量的编码 →
-   `--override_params --float_fallback` 让无编码张量保持 float（待实验）。
-   若 dlc 侧确实做不到，退路是 act16（±362 @0.011目，约半速）或极端 komi 校准行。
+1. **dlc 的 float32 I/O + int8 内部**（2026-11-29 凌晨实测，路线走通一半后卡住）：
+   - 已验证可行的部分：`snpe-dlc-quant --dump_encoding_json` 导出编码 → 删8个
+     I/O 张量编码 → `qairt-converter --quantization_overrides` →
+     `snpe-dlc-quant --override_params --float_fallback`（不带 input_list）。
+     产物 `b11_fio.dlc` 的 I/O 确实是 `Float_32`、内部4534个 `uFxp_8` ✓。
+   - 卡住的点：**HTP 校验拒绝 `RmsNorm`（error1002 "Layer parameter value is
+     invalid"）**，因为 float32 边界沿输入前处理链（InputMask/sum、biasshift、
+     conv_spatial…）传播，RmsNorm 的输入成了 float32。
+   - 尝试过且失败的映射修复：编码 dump 用量化器内部张量名（带 `/42_fc`、`/0`
+     后缀），转换器按图张量名查——按节点名重命名（fio3：1910 float，更糟）、
+     按张量名剥后缀（未完成验证）都对不齐；`212` 个 float 节点的张量名**精确
+     命中 JSON 却仍 float**（float_fallback 的边界传播规则压过了编码）。
+   - **结论倾向**：SNPE 侧没有 tflite 那种原生 float-I/O 支持
+     （`--act_bitwidth32` 直接报错 only8 or16），override/fallback 路线被
+     转换器的传播语义挡住。**dlc 要 ±362 komi 的现实答案是 act16**
+     （uFxp_16，实测 KL0.043 / ±362 @0.011目 / 约半速）；float32 I/O 是
+     tflite 路径的固有优势。若要继续攻 dlc float-I/O，下一抓手是搞清
+     float_fallback 的边界传播规则（或给 RmsNorm 前插 Quantize 屏障）。
+   - 产物（可复用）：`b11_ns_enc2/3/4.json`（编码各版本）、`b11_fio{,2,3}.dlc`、
+     `b11_ns.dlc`（未简化 float 图）、`b11_ns_q.dlc`（未简化正常量化，**HTP 可跑**）。
+
 2. **humanv0 第4输入 `InputMeta`**（sgf 元数据，192维）：`b18c384nbt-humanv0.bin.gz`
    的 ONNX 有 `model.sgf_metadata_encoder`，qairt-converter 报
    `Node model.sgf_metadata_encoder.mul1: 'InputMeta'`。原版引擎能直接加载该权重
@@ -1663,10 +1678,17 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 3. **9×9 单独处理**：`kata9x9-b18c384nbt-20231025.bin.gz` → dumponnx `-nn-x-len 9
    -nn-y-len 9` → board=9 的 dlc/tflite；且9×9 运行时**不能**开
    `gtpForceMaxNNSize`（会把9×9 pad 到19×19 图），需要独立配置或自动检测。
-4. **50×50 大棋盘引擎**：上游有 `USE_BIGGER_BOARDS_EXPENSIVE`（`COMPILE_MAX_BOARD_LEN`
-   最高50），需编第二个引擎；原版 BadukAI 也带大棋盘引擎
-   `libkatago_large_boards_cpu.so`（7871400字节，在 APK lib 目录），
-   查有无其反汇编可参考；`M2-b28c512nbt` 是大棋盘专属权重（第4项与本项配套）。
+4. **50×50 大棋盘引擎**（2026-11-29 凌晨：**引擎已编好并验证**）：
+   `build-android/arm64-v8a-big/libkatago.so`（`-DUSE_BIGGER_BOARDS_EXPENSIVE=1`，
+   `EXTRA_CMAKE_ARGS` 由 build-android.sh 新增支持），设备实测
+   `boardsize 9/13/19/21/30/50` 全接受、51 拒绝（`MAX_LEN is 50`）✓；
+   宿主导出工具 `build-onnx-big/katago.exe`（`USE_ONNX_EXPORT=ON` + 同 flag，
+   需 vcvars64 + zlib.dll）也已编好。`M2-b28c512nbt` 已按50×50 导出
+   （`M2_50.onnx`278MB → `M2_50_f32.dlc`279MB → stub `M2_50.bin.gz`），
+   **剩余：设备自弈校准 → int8 → 空50/21路金标准 → 大棋盘引擎实测对局**。
+   原版 BadukAI 的大棋盘引擎 `libkatago_large_boards_cpu.so`（7871400字节）
+   在 APK lib 目录，尚无其反汇编（`katago_full_disasm.txt` 是主库的）。
+
 5. **打包交付**：编译完引擎后，引擎 + 完整运行库放到
    `D:\DS\go\新建文件夹\katago-npu-android`，尽可能覆盖高通机型，
    **最低从骁龙888（Hexagon v68）开始**——stub 需 v68/v69/v73/v75/v79/v81/v85
