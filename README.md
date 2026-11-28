@@ -1678,6 +1678,15 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    (a) `boardsize9` 被接受；(b) 每手 `genmove` 都在 A1..H9/J9 内（KataGo 跳过 I 列）；
    (c) `kata-raw-nn` 的 policy 在盘外区域概率≈0（mask 生效）。
    `boardsize>19` 直接被 `Board::MAX_LEN=19` 拒绝——超过19路必须走第4项的大棋盘引擎。
+7. **小棋盘上 int8 校准退化**（第6项实测的新发现）：9路填充输入喂 int8 dlc，
+   policy 内部7×7 **完全相同（bit-exact 常数）**——校准数据全是19×19 满盘，
+   OOD 的填充输入让中间激活饱和。对照：同一输入 f32 dlc 有结构（distinct=42），
+   但其峰值落在盘外墙区（19×19 训练的模型看到角落孤岛本身就是 OOD），
+   被 mask 挡掉后盘内质量也一般。**功能正确**（genmove 全在界内、policy 打印
+   就是9×9 网格、盘外≈0），**但分析质量降级**。修法：校准集掺入小棋盘填充样本
+   （`boardsize9` 自弈 + `KATAGO_DUMP_INPUTS`，即 dump9 那套），让 int8 覆盖
+   OOD 激活范围；f32 的盘外峰值属于模型本身 OOD，无解但被 mask 无害。
+
 
 
 ## 集成方需要自己负责的部分（本仓库只提供引擎）
