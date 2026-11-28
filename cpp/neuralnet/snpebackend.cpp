@@ -1009,25 +1009,30 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // Stage 1: apply the requested symmetry to the input features. Done here
     // rather than by the accelerator so the graph stays small and identical
     // for all eight symmetries.
-    // Persistent staging (handle-owned): the user buffers SNPE wraps point
-    // into these, so they must outlive the buffers -- see the ioBuilt block
-    // in Stage 2. assign() keeps the old value-initialisation semantics.
+    //
+    // LAYOUT WARNING: SymmetryHelpers::copyInputsWithSymmetry does NOT convert
+    // layouts -- it reads and writes in the SAME layout, chosen by its useNHWC
+    // flag (the NHWC branch indexes src by cSize, the NCHW branch by wSize).
+    // KataGo's rowSpatialBuf is channel-last, which is why the Eigen backend
+    // outright rejects the other case:
+    //     eigenbackend.cpp: "inputsUseNHWC = false unsupported"
+    // So the copy must ALWAYS run with useNHWC=true; when the dlc declares NCHW
+    // (our own 20b/b11 exports) the result is transposed afterwards. Passing the
+    // dlc's own flag into the copy, as this code used to, made it read the
+    // channel-last source as channel-major and fed every NCHW dlc scrambled
+    // features -- which surfaced as "every model plays the first row" (measured:
+    // b11 f32 opening on B19 instead of D4/Q4).
+    const size_t nch = (size_t)computeHandle->numSpatialFeatures;
     auto& spatial = computeHandle->spatial;
-    spatial.assign((size_t)area * computeHandle->numSpatialFeatures, 0.0f);
-    SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1, computeHandle->nnYLen,
-                                            computeHandle->nnXLen, computeHandle->numSpatialFeatures,
-                                            computeHandle->useNHWC, in->symmetry);
+    spatial.assign((size_t)area * nch, 0.0f);
+    SymmetryHelpers::copyInputsWithSymmetry(in->rowSpatialBuf.data(), spatial.data(), 1,
+                                           computeHandle->nnYLen, computeHandle->nnXLen, nch,
+                                           /*useNHWC=*/true, in->symmetry);
 
-    // InputMask = spatial channel 0, in the same [y][x] layout. Must be written
-    // alongside spatial: the graph has many consumers of the mask.
+    // InputMask = spatial channel 0 (channel-last), same [y][x] order.
     auto& maskBuf = computeHandle->maskBuf;
     maskBuf.assign((size_t)area, 0.0f);
-    if (computeHandle->useNHWC) {
-      const size_t nch = (size_t)computeHandle->numSpatialFeatures;
-      for (size_t i = 0; i < (size_t)area; i++) maskBuf[i] = spatial[i * nch];
-    } else {
-      for (size_t i = 0; i < (size_t)area; i++) maskBuf[i] = spatial[i];
-    }
+    for (size_t i = 0; i < (size_t)area; i++) maskBuf[i] = spatial[i * nch];
 
     // Global input: the row's global features, symmetry-applied.
     auto& global = computeHandle->global;
@@ -1065,7 +1070,18 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // Verified the other way round: the same official dlc, fed a correctly
     // laid-out empty board through snpe-net-run, predicts col5/row13,
     // col12/row14, col7/row15 -- a normal opening policy.
+    // `spatial` holds the symmetry-applied features in channel-last order, which
+    // is what an NHWC dlc wants. A dlc that declares InputSpatial as
+    // [1,C,H,W] needs the channel-major form instead, so transpose it here.
     const float* spatialPtr = spatial.data();
+    if (!computeHandle->useNHWC) {
+      auto& nchw = computeHandle->spatialNchw;
+      nchw.resize(spatial.size());
+      for (size_t c = 0; c < nch; c++)
+        for (size_t hw = 0; hw < (size_t)area; hw++)
+          nchw[c * (size_t)area + hw] = spatial[hw * nch + c];
+      spatialPtr = nchw.data();
+    }
 
     // Calibration dump: KATAGO_DUMP_INPUTS=<dir> writes each row's staged
     // inputs -- exactly the bytes the dlc receives (NCHW spatial, global,

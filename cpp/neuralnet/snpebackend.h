@@ -177,7 +177,7 @@ struct ComputeHandle {
   std::vector<float> spatial;
   std::vector<float> global;
   std::vector<float> maskBuf;        // area-sized mask, derived from spatial
-  std::vector<float> spatialNchw;    // NCHW copy when the descriptor is NHWC
+  std::vector<float> spatialNchw;    // channel-major copy, only when the dlc declares NCHW
   std::vector<float> raw;          // normalized 1094-float output layout
   std::vector<float> policy;       // area-sized, post-optimism
   std::vector<std::vector<float>> outputTensors;
