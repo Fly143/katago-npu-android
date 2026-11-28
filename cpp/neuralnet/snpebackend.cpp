@@ -846,9 +846,13 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
         li.count = readDims(attrs, li.dims);
         if (api->IBufferAttributesDelete != nullptr) api->IBufferAttributesDelete(attrs);
       }
-      fprintf(stderr, "SNPE: %s layer %u name='%s' count=%zu elemSize=%u min=%g step=%g\n",
+      fprintf(stderr, "SNPE: %s layer %u name='%s' count=%zu elemSize=%u min=%g step=%g dims=[%d,%d,%d,%d]\n",
               isInput ? "input" : "output", i, li.name.c_str(), li.count, li.elementSize,
-              (double)li.min, (double)li.step);
+              (double)li.min, (double)li.step,
+              li.dims.size() > 0 ? (int)li.dims[0] : -1,
+              li.dims.size() > 1 ? (int)li.dims[1] : -1,
+              li.dims.size() > 2 ? (int)li.dims[2] : -1,
+              li.dims.size() > 3 ? (int)li.dims[3] : -1);
       out.push_back(li);
     }
   };
@@ -1382,13 +1386,19 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       std::vector<std::vector<float>>& ots = computeHandle->outputTensors;
       int iPol = -1, iPol2 = -1, iPass = -1, iPass2 = -1;
       int iValue = -1, iScore = -1, iOwn = -1;
+      // SNPE returns bound outputs in ITS OWN order (measured: ownership first,
+      // then pass, policy, score, value), not the order SetOutputLayers was
+      // given. Assigning by arrival used to let the first area-sized tensor
+      // (ownership) claim iPol, after which iOwn stayed -1: ownership packed as
+      // all zeros (the "situation" display collapses) while the real policy
+      // tensor was ignored. So: collect first, assign after -- two passes.
+      std::vector<int> areaTensors;
       for (size_t i = 0; i < ots.size(); i++) {
         const size_t n = ots[i].size();
         if (n == (size_t)area * 2) {
           iPol2 = (int)i;  // two-channel policy (base + optimism)
         } else if (n == (size_t)area) {
-          if (iPol < 0 && iPol2 < 0) iPol = (int)i;  // exports list policy first
-          else if (iOwn < 0) iOwn = (int)i;
+          areaTensors.push_back((int)i);
         } else if (n == 2) {
           iPass2 = (int)i;  // two-channel pass (base + optimism)
         } else if (n == 1) {
@@ -1397,6 +1407,44 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           if (iValue < 0) iValue = (int)i;
         } else if (n == 4 || n == 6) {
           if (iScore < 0) iScore = (int)i;
+        }
+      }
+      // Two area-sized tensors (policy + ownership) cannot be told apart by
+      // count, and SNPE's return order is not the SetOutputLayers order --
+      // measured on a11b dlc it was ownership FIRST. Trusting the order packed
+      // the ownership map as the policy: its0/1 values softmax to a flat
+      // distribution, which is exactly the "every move is wrong" symptom (and
+      // it silently poisoned the20b dlc too, whose engine-side policy was
+      // never cross-checked against snpe-net-run). KataGo's ownership head is
+      // the one whose tensor name says so in every export seen so far
+      // (OutputOwnership_0231, vownership/w/325_0231), so pick by name and
+      // fall back to arrival order only when the name carries no hint.
+      auto looksLikeOwnership = [&](int idx) {
+        std::string s = computeHandle->outputLayers[(size_t)idx].name;
+        for (char& c : s) c = (char)tolower((unsigned char)c);
+        return s.find("own") != std::string::npos;
+      };
+      if (iPol2 >= 0) {
+        // Two-channel policy present: the remaining area-sized tensor (if any)
+        // is the ownership map.
+        for (int idx : areaTensors) {
+          if (looksLikeOwnership(idx)) { iOwn = idx; break; }
+        }
+        if (iOwn < 0 && !areaTensors.empty()) iOwn = areaTensors[0];
+      } else if (areaTensors.size() >= 1) {
+        // Single-channel policy: the non-ownership area tensor is the policy,
+        // the ownership-named one (when present) is ownership.
+        for (int idx : areaTensors) {
+          if (!looksLikeOwnership(idx)) { iPol = idx; break; }
+        }
+        if (iPol < 0) iPol = areaTensors[0];
+        for (int idx : areaTensors) {
+          if (idx != iPol && looksLikeOwnership(idx)) { iOwn = idx; break; }
+        }
+        if (iOwn < 0 && areaTensors.size() >= 2) {
+          for (int idx : areaTensors) {
+            if (idx != iPol) { iOwn = idx; break; }
+          }
         }
       }
       if (iPol < 0 && iPol2 < 0) {
@@ -1416,13 +1464,26 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         std::copy(src.begin(), src.begin() + n, computeHandle->raw.begin() + offset);
       };
       if (iPol2 >= 0) {
-        // Two-channel policy: NHWC [1,H,W,2] -> channel0 = base at even
-        // indices, channel1 = optimism at odd; the write-back below blends
-        // them with policyOptimism (same as onnxbackend).
+        // Two-channel policy: split base / optimism according to the tensor's
+        // ACTUAL dims, because converters differ on whether the bound node
+        // output is NHWC [1,H,W,2] (channels interleaved at stride2) or the
+        // transposed NCHW [1,2,H,W] (channels in two contiguous halves).
+        // Reading it the wrong way silently scrambles the policy -- which is
+        // what made every move choice wrong.
         const std::vector<float>& p2 = ots[(size_t)iPol2];
-        for (size_t i = 0; i < (size_t)area && i * 2 + 1 < p2.size(); i++) {
-          computeHandle->raw[kPolicyOffset + i] = p2[i * 2];
-          computeHandle->raw[kOptimisticPolicyOffset + i] = p2[i * 2 + 1];
+        const std::vector<int>& dims = computeHandle->outputLayers[iPol2].dims;
+        bool channelLast = dims.size() == 4 && dims[3] == 2 && dims[1] != 2;
+        if (channelLast) {
+          for (size_t i = 0; i < (size_t)area && i * 2 + 1 < p2.size(); i++) {
+            computeHandle->raw[kPolicyOffset + i] = p2[i * 2];
+            computeHandle->raw[kOptimisticPolicyOffset + i] = p2[i * 2 + 1];
+          }
+        } else {
+          const size_t half = p2.size() / 2;
+          for (size_t i = 0; i < (size_t)area && i < half; i++) {
+            computeHandle->raw[kPolicyOffset + i] = p2[i];
+            computeHandle->raw[kOptimisticPolicyOffset + i] = p2[half + i];
+          }
         }
       } else {
         const std::vector<float>& pol = ots[(size_t)iPol];
