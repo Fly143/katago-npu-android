@@ -236,12 +236,15 @@ struct SnpeBundle {
 // cannot drift apart. Returns a SnpeBundle (caller owns and releases it).
 SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
                             const std::vector<std::string>& outLayerNames) {
-  // Log level: WARN (2) by default. This used to force VERBOSE (4) here,
-  // which is where the six-figure stderr floods came from -- loadApi's level
-  // was irrelevant because every build reset it. KATAGO_SNPE_LOGLEVEL
-  // overrides (the env knob previously only reached loadApi and was then
-  // clobbered by this line, so verbose probes printed nothing).
-  int snpeLogLevel = 2;
+  // Log level: ERROR (1) by default. WARN (2) looked harmless but SNPE's own
+  // library emits ~5000 WARN/INFO lines (plus blank continuation lines) while
+  // preparing a large graph -- about 1 MB of stderr for ONE model load. The app
+  // reads our stdout/stderr through a pipe with a 64KB buffer, so that overflow
+  // deadlocks the engine: one thread blocks in pipe_write, everyone waits on it,
+  // and the app sees a model stuck at "initialising". Command-line harnesses
+  // redirect stderr to a file, which is why this only ever showed up in the app.
+  // KATAGO_SNPE_LOGLEVEL overrides for a verbose capture.
+  int snpeLogLevel = 1;
   if (const char* envLvl = getenv("KATAGO_SNPE_LOGLEVEL")) snpeLogLevel = atoi(envLvl);
   if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(snpeLogLevel);
   if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(snpeLogLevel);
