@@ -1792,6 +1792,36 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
    另：27样本校准的 int8（同结构）也会塌（row1垃圾），88样本正常——
    校准样本地板40+ 的教训再次验证。
+
+   **校准源/样本量对照实验（2026-11-30 凌晨，留出测试=全新一局自对弈83局面，
+   所有模型均未见过）**：
+
+   | 校准集 | KL mean | KL med | spearman | top1一致 |
+   | --- | --- | --- | --- | --- |
+   | 自对弈 ×68 |0.1577 |0.1238 |0.920 |52/83 |
+   | 自对弈 ×88 | **0.1496** | **0.1165** | **0.924** |48/83 |
+   | 自对弈 ×88 +fill362 |0.1668 |0.1397 |0.920 |45/83 |
+   | 评级谱 ×150（katagoarchive）|0.2930 |0.2411 |0.892 |42/83 |
+   | 评级谱 ×150 +fill362 |0.2600 |0.2376 |0.895 |44/83 |
+
+   三个结论：
+   1. **分布 > 数量**：同源自对弈68个完胜异源评级谱150个（KL差近2倍）。
+      katagotraining/katagoarchive 的评级谱是高访问强棋，与引擎低访问自对弈
+      的激活分布差异，盖过了样本量优势——**跑谱不适合直接做本部署的校准**。
+      （同源68→88只挤出 KL-5%、top1 持平——同源已进边际递减区。）
+   2. **fill362 的代价很小**（88样本下）：KL+0.017、spearman 持平、top1 -4pp
+      ——±362 可以常驻携带，之前的"妥协"担忧在足量样本下不成立。
+   3. 同局相邻位置会虚高（a68 同局测试 KL0.093 vs 全新局0.158）——
+      **校准/测试必须跨局**，教训记录。
+
+   管线打通记录：katagoarchive.org 官方批量源（每日 tar.bz2，最近8天7288局，
+   采样24局）→ 设备端单进程 `writetrainingdata`（-max-visits1，KATAGO_DUMP_INPUTS
+   直出引擎输入 dump）→ 配置三键 dataBoardLen/maxApproxRowsPerTrainFile/
+   allowedBoardSizes=19-19 + -config 单文件（多 config 触发 include 绝对路径禁令）+
+   -what-data-source go4go（ogs 要评分属性、rating 非法值）+ SGF 补 DT[日期] 否则
+   SimpleDate 空串崩 + 训练数据写出断言会在中途崩（dump 已落盘不受影响）。
+   另：su 内联命令引号会被 adb 吞，一律用脚本文件；app 目录读取需 setenforce0
+   （完事 setenforce1 恢复）。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
