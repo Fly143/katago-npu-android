@@ -1660,6 +1660,42 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    | **rope 旁路探针**（删66个 Gather，输出作废只测速）| **10.3** |
    | act16（4种量化参数）|3.9（恒定，与编码无关）|
 
+   **split-half rope 落地后（2026-11-29 中午，已提交5a9f993d）与逐层 profiling 定位**：
+
+   修复链（b11, h2h11 协议, fp16, 同引擎同机）：
+   swap-Gather rope **6.1** → split-half+Q/K权重置换 **9.0**（+48%，ORT 等价
+   1.9e-6，金标准=官方四点）→ NCHW trunk+全 Conv 投影 **9.5** → 官方 **21.9**。
+
+   两个结构性修复（都已验证等价）：
+   1. **rope**：applyRope/applyRopeHeadLast 改 split-half（Split→X1*cos-X2*sin,
+      X1*sin+X2*cos→Concat），Q/K 投影输出通道做块内 even-odd 置换
+      （permuteRopeOutChannels，x'[i]=x[2i], x'[i+D/2]=x[2i+1]），split 对 i
+      = 原交错对 i 同角 θ_i，Q'K'^T=QK^T 精确。**故意不融合**（b11 learnable
+      rope，pass 切 head0 缓存给所有头 = 数值错）；官方也是分解式（Split 在，
+      Gather=0）。注意：融合探针证明 rope 曾占~40%（旁路10.3）。
+   2. **投影**：NCHW trunk（-transformer-nhwc false）走 buildMatMul→ONNX Conv
+      →dlc Conv2d（FC253→0）；NHWC trunk 的 projMatMulNhwc 发 MatMul→FC。
+      但官方是 FC187+Conv79 混合——FC/Conv 不是决定因素（我们 FC 版6.1、Conv 版9.5、
+      官方 FC 版21.9）。
+
+   **逐层 profiling（snpe-diagview→chrometrace，linting 级，两边同条件）**：
+   - 总量：官方91.9s vs 我们230.2s（2.5×）；**均匀**变慢（中位层19.8→35.6μs，
+     热点不集中——不是个别算子），全 fp16 ✓，注意力核心算子计数逐项相同
+     （MatMul66/Softmax33/RmsNorm66/Transpose232 全等）。
+   - **#1 剩余目标：`/scores`（QKᵀ）单层 ours~2950ms vs official~470ms（6×）**，
+     ×33 层 ≈ 总差距60%。**Wait 层** ours8997 vs official729ms（同步等待爆炸）。
+   - transpose 形态差异：官方每注意力 `qh/transpose`+`kh/transpose`（两个），
+     我们只有 `qT/transpose`（一个）；`svT/transpose` 两边相同(~230ms)。
+     官方另有独有层 `InputMask/bias/reshapeExpand`(3.5s) 和
+     `ffn_linear*/nhwc_post_reshape`（他们多341个 Reshape 的去处）。
+   - 我们独有：`qT/transpose`、`rope_y2`、`scoresscaled`（命名差异+结构差异，
+     官方-only417 名 vs 我们-only649 名）。
+   - 官方 CREATE（HTP 首次编译）31.9s vs 我们103.6s（3.25×，与历史 runlist
+     525K vs67K 一致——编译慢的图执行也慢）。
+
+   下一步（按性价比）：改 scores 的操作数布局实验（对齐官方双 transpose 形态 /
+   排查 Wait 来源——怀疑 qT Transpose 物化后 HTP 读取停顿），目标把 /scores
+   从2950ms 拉到~470ms ≈ 直接到官方水平。
    已排除：转换器工具（qairt vs snpe-onnx-to-dlc 同为6.1）、I/O 布局、trunk
    布局、float_bitwidth、ir_optimizer 开关、5输出绑定（官方+5输出仍21.8）。
    **两个真凶**：
