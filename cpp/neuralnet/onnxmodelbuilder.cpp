@@ -858,21 +858,13 @@ struct Builder {
     int nH = att.numHeads, nKV = att.numKVHeads, hd = att.qHeadDim, vhd = att.vHeadDim;
 
     string xnNhwc = transformerRMSNormNhwc(inNhwc, att.preLN);            // [N,H,W,C]
-    // RoPE-fed projections: permute output channels so the split-half rope below
-    // reproduces the model's interleaved-pair convention exactly (see
-    // permuteRopeOutChannels). V is not roped and must stay untouched.
-    // (MatMulLayerDesc is move-only, so no copy of att.qProj here.)
+    // RoPE-fed projections keep their native channel order: the swap-based rope
+    // (applyRopeHeadLast) already implements the model's interleaved-pair
+    // convention directly, so no output-channel permutation is needed. (The
+    // permutation existed only for the split-half rope experiment.)
     string qNhwc, kNhwc;
-    if(att.useRope) {
-      MatMulLayerDesc qProj = permuteRopeOutChannels(att.qProj, nH, hd);
-      MatMulLayerDesc kProj = permuteRopeOutChannels(att.kProj, nKV, hd);
-      qNhwc = projMatMulNhwc(xnNhwc, qProj);
-      kNhwc = projMatMulNhwc(xnNhwc, kProj);
-    }
-    else {
-      qNhwc = projMatMulNhwc(xnNhwc, att.qProj);  // [N,H,W,nH*hd]
-      kNhwc = projMatMulNhwc(xnNhwc, att.kProj);  // [N,H,W,nKV*hd]
-    }
+    qNhwc = projMatMulNhwc(xnNhwc, att.qProj);  // [N,H,W,nH*hd]
+    kNhwc = projMatMulNhwc(xnNhwc, att.kProj);  // [N,H,W,nKV*hd]
     string vNhwc = projMatMulNhwc(xnNhwc, att.vProj);  // [N,H,W,nKV*vhd]
 
     // [N,H,W,heads*dim] -> [N,S,heads,dim] (free reshape, dim last) -> [N,heads,S,dim]
@@ -925,20 +917,11 @@ struct Builder {
     int nH = att.numHeads, nKV = att.numKVHeads, hd = att.qHeadDim, vhd = att.vHeadDim;
 
     string xn = transformerRMSNorm(input, att.preLN, maskName);
-    // RoPE-fed projections: same output-channel permutation as the NHWC path so
-    // split-half rope on [N,heads,hd,S] equals the model's interleaved pairs.
-    // (MatMulLayerDesc is move-only, so no copy of att.qProj here.)
-    string q, k;
-    if(att.useRope) {
-      MatMulLayerDesc qProj = permuteRopeOutChannels(att.qProj, nH, hd);
-      MatMulLayerDesc kProj = permuteRopeOutChannels(att.kProj, nKV, hd);
-      q = projConv(xn, qProj);  // [N, nH*hd, H, W]
-      k = projConv(xn, kProj);  // [N, nKV*hd, H, W]
-    }
-    else {
-      q = projConv(xn, att.qProj);  // [N, nH*hd, H, W]
-      k = projConv(xn, att.kProj);  // [N, nKV*hd, H, W]
-    }
+    // RoPE-fed projections keep their native channel order (see NHWC path):
+    // the swap-based rope implements the interleaved convention directly, so no
+    // output-channel permutation is needed.
+    string q = projConv(xn, att.qProj);  // [N, nH*hd, H, W]
+    string k = projConv(xn, att.kProj);  // [N, nKV*hd, H, W]
     string v = projConv(xn, att.vProj);  // [N, nKV*vhd, H, W]
 
     // Reshape to [N, heads, dim, S]  (channels are head-major: head h occupies [h*dim, (h+1)*dim))
@@ -946,21 +929,34 @@ struct Builder {
     string kh = reshape(k, {0, nKV, hd, seqLen}, att.name + "/k");
     string vh = reshape(v, {0, nKV, vhd, seqLen}, att.name + "/v");
 
+    // Per-layer profiling of the reference dlc shows its execution order is
+    // reshape -> transpose -> rope (NOT rope then transpose like we had), and
+    // both scores operands are rope output / fresh-transpose output. Our old
+    // order made scores' B operand a rope Concat/reshape view, and /scores ran
+    //6x slower than the reference (2950ms vs470ms per attention block, ~60% of
+    // the whole-model gap). Match the reference shape: transpose both q and k
+    // to [N,H,S,D] first, rope there (HeadLast), then hand scores a freshly
+    // transposed k as its [N,H,D,S] operand.
+    string qhT = transpose(qh, {0, 1, 3, 2}, att.name + "/qT");  // [N,heads,S,dim]
+    string khT = transpose(kh, {0, 1, 3, 2}, att.name + "/kT");  // [N,heads,S,dim]
+
     if(att.useRope) {
       int ropeNumPairs = hd / 2;
       vector<float> cosTable, sinTable;
       att.computeRopeCosSin(nnXLen, nnYLen, seqLen, cosTable, sinTable);
-      qh = applyRope(qh, nH, hd, seqLen, ropeNumPairs, cosTable, sinTable, att.learnableRope, nKV, nH, att.name + "/qrope");
-      kh = applyRope(kh, nKV, hd, seqLen, ropeNumPairs, cosTable, sinTable, att.learnableRope, nKV, nH, att.name + "/krope");
+      qhT = applyRopeHeadLast(qhT, nH, hd, seqLen, ropeNumPairs, cosTable, sinTable, att.learnableRope, nKV, nH, att.name + "/qrope");
+      khT = applyRopeHeadLast(khT, nKV, hd, seqLen, ropeNumPairs, cosTable, sinTable, att.learnableRope, nKV, nH, att.name + "/krope");
     }
 
-    // GQA: expand K/V from nKV to nH heads (head axis is 1 of [N,heads,dim,S]) before the matmuls.
-    kh = expandKVHeads(kh, nKV, nH, 1, att.name + "/k");
+    // GQA: expand K/V from nKV to nH heads (head axis is 1 in both layouts).
+    khT = expandKVHeads(khT, nKV, nH, 1, att.name + "/k");
     vh = expandKVHeads(vh, nKV, nH, 1, att.name + "/v");
 
-    // scores = (Q^T K) * scale: qh/kh are [N,heads,dim,S]; transpose qh to [N,heads,S,dim], matmul kh.
-    string qT = transpose(qh, {0, 1, 3, 2}, att.name + "/qT");  // [N,heads,S,dim]
-    string scores = addNode("MatMul", {qT, kh}, uniq(att.name + "/scores"), att.name + "/scores");  // [N,heads,S,S]
+    // scores = (Q^T K) * scale: q operand is [N,heads,S,dim] (rope output), k
+    // operand is a fresh transpose back to [N,heads,dim,S] so the strided side
+    // of the matmul is a materialised Transpose output like the reference's.
+    string kS = transpose(khT, {0, 1, 3, 2}, att.name + "/kS");  // [N,heads,dim,S]
+    string scores = addNode("MatMul", {qhT, kS}, uniq(att.name + "/scores"), att.name + "/scores");  // [N,heads,S,S]
     string scaleName = addScalarInitializer(uniq(att.name + "/scale"), 1.0f / sqrtf((float)hd));
     string scoresScaled = addNode("Mul", {scores, scaleName}, uniq(att.name + "/scoresscaled"), att.name + "/scoresscaled");
     string scoresMasked = scoresScaled;
@@ -986,52 +982,62 @@ struct Builder {
     const string& input, int heads, int hd, int seqLen, int ropeNumPairs,
     const vector<float>& cosTable, const vector<float>& sinTable,
     bool learnableRope, int numKVHeads, int /*numHeads*/, const string& nameBase) {
-    // Split-half RoPE on [N, heads, S, hd]: Split the pair dim into first/second
-    // half, rotate each split pair (i, i+hd/2) by theta_i, Concat back. With the
-    // Q/K projection permutation (permuteRopeOutChannels) split-half pair i IS
-    // the model's interleaved pair (2i, 2i+1) with the same angle, so this is
-    // bit-exact; attention stays exact because Q'K'^T = QK^T.
-    //
-    // Why not the swap-Gather form: HTP compiles Gather poorly -- a rope-bypass
-    // probe measured +69% eval speed (6.1 ->10.3 nnEval/s) and the reference
-    // dlc carries zero Gather ops. Why not fuse via FuseRotaryEmbedding: b11's
-    // rope is learnable (per-head tables) and the pass normalises the cache by
-    // slicing head0 for all heads, which is wrong here -- stay decomposed, which
-    // is also what the reference dlc does (Split present, Gather absent).
+    // Interleaved-pair RoPE on [N, heads, S, hd]: y = x*cosFull + swap(x)*sinSigned
+    // (sinSigned folds the sign; swap exchanges the two channels of each pair).
+    // The reference dlc implements the swap as Transpose (rope_swapTranspose_1 ->
+    // rope_swapConv), NOT as a Gather: our original swap-Gather compiled into a
+    // slow HTP Gather (bypass probe: rope cost ~40% of eval time,6.1 ->10.3
+    // nnEval/s). Reshape -> Transpose -> Reshape gives the identical permutation
+    // with cheap ops and is the reference's shape, so no Q/K weight permutation
+    // is needed (that existed only to make split-half math equivalent).
     const int half = hd / 2;
-    vector<float> cosPair((size_t)heads * seqLen * ropeNumPairs);
-    vector<float> sinPair((size_t)heads * seqLen * ropeNumPairs);
+    vector<float> cosFull((size_t)heads * seqLen * hd);
+    vector<float> sinSigned((size_t)heads * seqLen * hd);
     for(int h = 0; h < heads; h++)
       for(int s = 0; s < seqLen; s++)
         for(int p = 0; p < ropeNumPairs; p++) {
           int tableIdx = learnableRope ? ((h * numKVHeads / heads) * ropeNumPairs + p) * seqLen + s
                                        : p * seqLen + s;
-          size_t o = ((size_t)h * seqLen + s) * ropeNumPairs + p;
-          cosPair[o] = cosTable[tableIdx];
-          sinPair[o] = sinTable[tableIdx];  // plain sin; the Sub below applies the sign
+          float c = cosTable[tableIdx], sn = sinTable[tableIdx];
+          size_t i0 = ((size_t)h * seqLen + s) * hd + (2 * p + 0);
+          size_t i1 = ((size_t)h * seqLen + s) * hd + (2 * p + 1);
+          cosFull[i0] = c;     cosFull[i1] = c;
+          sinSigned[i0] = -sn; sinSigned[i1] = sn;
         }
-    string cosName = addInitializer(nameBase + "/ropecos", {1, heads, seqLen, ropeNumPairs},
-                                    cosPair.data(), cosPair.size());
-    string sinName = addInitializer(nameBase + "/ropesin", {1, heads, seqLen, ropeNumPairs},
-                                    sinPair.data(), sinPair.size());
+    string cosName = addInitializer(nameBase + "/ropecos", {1, heads, seqLen, hd},
+                                    cosFull.data(), cosFull.size());
+    string sinName = addInitializer(nameBase + "/ropesinsigned", {1, heads, seqLen, hd},
+                                    sinSigned.data(), sinSigned.size());
 
-    string x1 = uniq(nameBase + "/rope_h1"), x2 = uniq(nameBase + "/rope_h2");
-    string splitIdx = addInt64Initializer(uniq(nameBase + "/ropesplit"),
-                                          vector<int64_t>{(int64_t)half, (int64_t)(hd - half)});
-    addNodeMulti("Split", {input, splitIdx}, {x1, x2}, nameBase + "/rope_split");
-    { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "axis"); a->set_type(onnx::AttributeProto::INT); a->set_i(3); }
+    // swap(x): pair-swap is NOT a block permutation (reshape+transpose cannot
+    // express it -- ORT caught that attempt at50% error). The reference dlc does
+    // it as rope_swapTranspose_1 + rope_swapConv: move to channel-first, apply
+    // the pair permutation as a Conv1x1 permutation matrix, transpose back.
+    // Channel-LAST Gather was a slow HTP Gather (bypass probe: rope cost ~40%
+    // of eval time,6.1 ->10.3 nnEval/s); channel-FIRST Gather (measured:9.2
+    // nnEval/s, no better than split-half) likely leaves rope_out strided, which
+    // would explain why our scores MatMul runs4.5x slower than the reference
+    // even though the op row is byte-identical (same dims/flags/type) -- a Conv
+    // output is contiguous by construction, which is what the reference has.
+    // Math below is the original interleaved form, so the Q/K projections keep
+    // their native channel order.
+    string xc = transpose(input, {0, 3, 1, 2}, nameBase + "/rope_swaptoch");   // [N,hd,H,S]
+    // permutation kernel: out[o] = in[sigma(o)], sigma swaps (2p, 2p+1)
+    vector<float> permW((size_t)hd * hd, 0.0f);
+    for(int p = 0; p < ropeNumPairs; p++) {
+      permW[(size_t)(2 * p) * hd + (2 * p + 1)] = 1.0f;
+      permW[(size_t)(2 * p + 1) * hd + (2 * p)] = 1.0f;
+    }
+    string wName = addInitializer(nameBase + "/rope_swapw", {hd, hd, 1, 1}, permW.data(), permW.size());
+    string sw = uniq(nameBase + "/rope_swap");
+    addNode("Conv", {xc, wName}, sw, nameBase + "/rope_swap");
+    { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "kernel_shape");
+      a->set_type(onnx::AttributeProto::INTS); a->add_ints(1); a->add_ints(1); }
+    string xSwap = transpose(sw, {0, 2, 3, 1}, nameBase + "/rope_swapback");   // [N,H,S,hd]
 
-    // y1 = x1*cos - x2*sin   (first-half positions = the even channels2i)
-    // y2 = x1*sin + x2*cos   (second-half positions = the odd channels2i+1)
-    string a1 = addNode("Mul", {x1, cosName}, uniq(nameBase + "/rope_t1"), nameBase + "/rope_t1");
-    string b1 = addNode("Mul", {x2, sinName}, uniq(nameBase + "/rope_t2"), nameBase + "/rope_t2");
-    string y1 = addNode("Sub", {a1, b1}, uniq(nameBase + "/rope_y1"), nameBase + "/rope_y1");
-    string a2 = addNode("Mul", {x1, sinName}, uniq(nameBase + "/rope_t3"), nameBase + "/rope_t3");
-    string b2 = addNode("Mul", {x2, cosName}, uniq(nameBase + "/rope_t4"), nameBase + "/rope_t4");
-    string y2 = addNode("Add", {a2, b2}, uniq(nameBase + "/rope_y2"), nameBase + "/rope_y2");
-    string cat = addNode("Concat", {y1, y2}, uniq(nameBase + "/rope_out"), nameBase + "/rope_out");
-    { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "axis"); a->set_type(onnx::AttributeProto::INT); a->set_i(3); }
-    return cat;
+    string term1 = addNode("Mul", {input, cosName}, uniq(nameBase + "/rope_t1"), nameBase + "/rope_t1");
+    string term2 = addNode("Mul", {xSwap, sinName}, uniq(nameBase + "/rope_t2"), nameBase + "/rope_t2");
+    return addNode("Add", {term1, term2}, uniq(nameBase + "/rope_out"), nameBase + "/rope_out");
   }
 
   // Build a stack of residual blocks (used by the trunk and recursively by nested bottleneck blocks).

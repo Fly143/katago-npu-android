@@ -1706,6 +1706,31 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    2. **投影层结构**：官方 qkv/ff = Conv2d×66（4D直算），我们 =
       flatten+FullyConnected×253（+33 Reshape、-66 Conv）——旁路 rope 后
       仍差2.1×，主要嫌疑。
+   **速度攻关终局记录（2026-11-29 下午，结构路线全部证伪）**：
+
+   rope 形态全家桶（b11, h2h11 协议, fp16, 全部 ORT 对拍等价 + 金标准=官方四点）：
+   swap-Gather(原版)6.1 → 轴1-Gather9.2 → split-half9.5 → **Conv置换(官方形态)9.4** →
+   rope 旁路上限10.3 → **官方21.9**。所有形态聚在9.2-9.5 ⇒ rope 已不是瓶颈。
+
+   结构匹配到极限也没用：NHWC trunk+FC 投影+Conv-swap rope+E7 顺序（reshape→transpose→
+   rope→scores 双新转置来源，与官方层名 khT/transpose 逐一对齐）= **算子直方图98%对齐**
+   （14类中8类精确相等：Conv2d79/Concat2/MatMul66/RmsNorm66/Softmax33/Reduce4/
+   ElementWise61/Eltwise_Unary1 全等；总1896 vs1862），速度**仍然9.2**。
+   剩余差异 = 官方融合 QKV（FC187+Split33，我们 q/k/v 分开=+66FC）、Reshape -33。
+
+   全部排除项：转换器73个 flag 逐项 diff 只差2个无关项（rope_fusion 默认/input_dim）、
+   MAC 总量+5%、稳态内存341.6MiB 全同、无嵌入缓存、I/O 维度全同、复用相同
+   （avg_batch1.2 vs1.2）、纯吞吐 batches/s7.5 vs18.7（2.5×，单 eval EXEC~2×，
+   8线程并发故 sum(EXEC)>墙钟）、逐层均匀1.8×（中位19.8→35.6μs，热点分散）。
+
+   **唯一存活假设 = 转换器版本**：官方 converterVersion=2.39.0.250925215840_163802，
+   我们2.51.0.260929；同一个运行时 HTP 编译器（App 的2.51）对两份 dlc 的 IR 编译质量
+   不同（CREATE32s vs103s、历史 runlist67K vs525K）。2.39 SDK 社区仓只有2.40+（实测
+   NoSuchKey），Windows 版需高通应用中心登录——**需要高通账号下载 QAIRT2.39 才能验证**。
+   次级未测项：融合 QKV（官方 Split33 形态，鉴于98%对齐无效，先验低）。
+
+   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
+   ③接受现状（fp16=9.4；int8 percentile 已25.3 v/s ≥ 官方24.5）④继续结构挖掘。
 
    **修复路线**（rope，数学等价可证）：interleaved rope 对 (2i,2i+1) 用角θ_i
    ⟺ 先做固定的 even-odd 置换 x'=[evens,odds] 再做 split-half rope（split 对
