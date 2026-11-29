@@ -1729,7 +1729,36 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    NoSuchKey），Windows 版需高通应用中心登录——**需要高通账号下载 QAIRT2.39 才能验证**。
    次级未测项：融合 QKV（官方 Split33 形态，鉴于98%对齐无效，先验低）。
 
-   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
+
+   **2.39 验证 + 融合 QKV（2026-11-29 下午第二轮）**：
+
+   QAIRT2.39 免登录直链拿到（社区仓包名是 `2.39.0.250926` 不是 converterVersion
+   串；apigwx 直链 `https://apigwx-aws.qualcomm.com/qsc/public/v1/api/download/
+   software/sdks/Qualcomm_AI_Runtime_Community/All/2.39.0.250926/v2.39.0.250926.zip`）。
+   **包里有 x86_64-windows-msvc 版转换器，不用 WSL**。重要坑：2.39 的 pyd 只支持
+   Python3.6/3.8（`libPyQnnModelTools38.pyd`），用3.10 跑会 ABI 错位——症状是
+   Reduce 轴读成随机垃圾值（每次运行都变：-1751070028/643/15…），**换 py3.8
+   venv 后一切正常**（连最小模型的"垃圾轴"都是这个原因，差点误改图）。
+   Windows 版缺 pandas（qnn-onnx-converter 需要），pip 被代理 TLS 拦，
+   **uv 装即可**。
+
+   决定性实验（全部证伪）：
+   - **官方同版本转换器2.39 + 官方 recipe =9.2**（与2.51 完全相同）→ 版本假设死
+   - 静态 batch=1（官方 input_dim=None 对齐）=9.1 → 死
+   - 同检查点官方版 s12382M_dec =**21.9**（与 s12002M 的21.8 相同）→ 检查点死
+   - **融合 QKV**（列拼接权重+三路 Split，ORT 逐位精确0误差）：算子直方图
+     **13类中11类与官方精确相等**（FC187/Reshape474/Split33/Conv79/MatMul66/
+     RmsNorm66/Softmax33/Concat2/Reduce4/Neuron61/Unary1 全等），仅剩
+     Eltwise+34、Transpose-66；速度9.2→**9.8**
+
+   最终状态：**同检查点、同转换器版本、同 flags、98%+算子直方图、同运行时——
+   官方21.9 vs 我们9.8**。所有可测变量（版本/布局/rope形态/顺序/来源/检查点/
+   batch/复用/形状）全部受控排除，差距在现有工具看不见的 IR 层（张量步长标注/
+   节点次序/子图划分）或官方 ONNX 本身。今天全程：6.1→9.8（+61%）。
+
+   剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
+   验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
+   "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
    ③接受现状（fp16=9.4；int8 percentile 已25.3 v/s ≥ 官方24.5）④继续结构挖掘。
 
    **修复路线**（rope，数学等价可证）：interleaved rope 对 (2i,2i+1) 用角θ_i

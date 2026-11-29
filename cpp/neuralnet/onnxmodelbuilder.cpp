@@ -858,14 +858,43 @@ struct Builder {
     int nH = att.numHeads, nKV = att.numKVHeads, hd = att.qHeadDim, vhd = att.vHeadDim;
 
     string xnNhwc = transformerRMSNormNhwc(inNhwc, att.preLN);            // [N,H,W,C]
-    // RoPE-fed projections keep their native channel order: the swap-based rope
-    // (applyRopeHeadLast) already implements the model's interleaved-pair
-    // convention directly, so no output-channel permutation is needed. (The
-    // permutation existed only for the split-half rope experiment.)
-    string qNhwc, kNhwc;
-    qNhwc = projMatMulNhwc(xnNhwc, att.qProj);  // [N,H,W,nH*hd]
-    kNhwc = projMatMulNhwc(xnNhwc, att.kProj);  // [N,H,W,nKV*hd]
-    string vNhwc = projMatMulNhwc(xnNhwc, att.vProj);  // [N,H,W,nKV*vhd]
+    // Fused QKV projection: one MatMul with the column-concatenated q/k/v
+    // weights, then a3-way Split. The reference dlc does exactly this (its
+    // shape histogram carries [361,1152] fused tensors and a33-node Split
+    // that we lack, plus66 fewer [1,12,361,32]/[361,1152] split tensors);
+    // separate q/k/v projections were the last remaining structural gap.
+    // Column-concatenation leaves every weight untouched, so the math is exact.
+    string qNhwc, kNhwc, vNhwc;
+    {
+      const MatMulLayerDesc& q = att.qProj;
+      const MatMulLayerDesc& k = att.kProj;
+      const MatMulLayerDesc& v = att.vProj;
+      testAssert(q.inChannels == k.inChannels && k.inChannels == v.inChannels);
+      const int inC = q.inChannels;
+      const int outQ = q.outChannels, outK = k.outChannels, outV = v.outChannels;
+      MatMulLayerDesc fq;
+      fq.name = att.name + "/qkvproj";
+      fq.inChannels = inC;
+      fq.outChannels = outQ + outK + outV;
+      fq.weights.resize((size_t)inC * fq.outChannels);
+      for (int i = 0; i < inC; i++)
+        for (int j = 0; j < outQ; j++)
+          fq.weights[(size_t)i * fq.outChannels + j] = q.weights[(size_t)i * outQ + j];
+      for (int i = 0; i < inC; i++)
+        for (int j = 0; j < outK; j++)
+          fq.weights[(size_t)i * fq.outChannels + outQ + j] = k.weights[(size_t)i * outK + j];
+      for (int i = 0; i < inC; i++)
+        for (int j = 0; j < outV; j++)
+          fq.weights[(size_t)i * fq.outChannels + outQ + outK + j] = v.weights[(size_t)i * outV + j];
+      string qkv = projMatMulNhwc(xnNhwc, fq);  // [N,H,W,outQ+outK+outV]
+      string qo = uniq(att.name + "/qs"), ko = uniq(att.name + "/ks"), vo = uniq(att.name + "/vs");
+      string sizes = addInt64Initializer(uniq(att.name + "/qkvsizes"),
+                                         vector<int64_t>{(int64_t)outQ, (int64_t)outK, (int64_t)outV});
+      addNodeMulti("Split", {qkv, sizes}, {qo, ko, vo}, att.name + "/qkvsplit");
+      { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "axis");
+        a->set_type(onnx::AttributeProto::INT); a->set_i(3); }
+      qNhwc = qo; kNhwc = ko; vNhwc = vo;
+    }
 
     // [N,H,W,heads*dim] -> [N,S,heads,dim] (free reshape, dim last) -> [N,heads,S,dim]
     string qh = transpose(reshape(qNhwc, {-1, seqLen, nH, hd}, att.name + "/q"), {0, 2, 1, 3}, att.name + "/qh");
