@@ -1648,6 +1648,38 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
 ## 待办（2026-11-28 记录，按用户指令）
 
+   **fp16 速度攻关的变量排除记录（2026-11-29 上午，b11，h2h11 协议，同引擎同机）**：
+
+   | 配置 | nnEval/s |
+   | --- | --- |
+   | 官方 dlc（fp16，2.39 工具）| **21.9** |
+   | 我们 qairt f32 / fp16 |6.1 /6.1 |
+   | 我们 snpe-onnx-to-dlc f32（2.51 同款工具）|6.1 |
+   | NHWC I/O 布局、transformerNHWC trunk |各6.1 |
+   | **官方配方复刻**（`--float_bitwidth16` + `--optimization_pass_mode ir_optimizer_disable`，隐藏参数）|6.1 |
+   | **rope 旁路探针**（删66个 Gather，输出作废只测速）| **10.3** |
+   | act16（4种量化参数）|3.9（恒定，与编码无关）|
+
+   已排除：转换器工具（qairt vs snpe-onnx-to-dlc 同为6.1）、I/O 布局、trunk
+   布局、float_bitwidth、ir_optimizer 开关、5输出绑定（官方+5输出仍21.8）。
+   **两个真凶**：
+   1. **分解式 rope**：我们的导出用 swap-Gather 变体（上游 KataGo 写法，
+      `rope_swap`×66），Qualcomm 的 FuseRotaryEmbedding pass 只认 split-half
+      模式（`Split→X1*cos-X2*sin→Concat`），融合静默失败；官方 dlc 里
+      Gather=0、Split=33。旁路探针证明它占~40%时间（6.1→10.3）。
+   2. **投影层结构**：官方 qkv/ff = Conv2d×66（4D直算），我们 =
+      flatten+FullyConnected×253（+33 Reshape、-66 Conv）——旁路 rope 后
+      仍差2.1×，主要嫌疑。
+
+   **修复路线**（rope，数学等价可证）：interleaved rope 对 (2i,2i+1) 用角θ_i
+   ⟺ 先做固定的 even-odd 置换 x'=[evens,odds] 再做 split-half rope（split 对
+   (i,i+d/2) 同样用θ_i，Q/K 同置换则 QKᵀ 不变）——把置換折进 Q/K 投影权重行
+   （W·Pᵀ），导出 split-half 形态 → 过融合 pass → 单个 RotaryEmbedding op。
+   需要数值对拍（ORT 随机输入 allclose）后才能用。投影层 FC→Conv2d 是第二步。
+
+   fp16 生产配方（已验证）：`snpe-onnx-to-dlc --float_bitwidth16
+   --optimization_pass_mode ir_optimizer_disable --out_node <5个输出>`，
+   官方元数据对照全同（`optimization_pass_mode` 是隐藏参数，help 里没有）。
 1. **dlc 的 float32 I/O + int8 内部**（2026-11-29 凌晨实测，路线走通一半后卡住）：
    - 已验证可行的部分：`snpe-dlc-quant --dump_encoding_json` 导出编码 → 删8个
      I/O 张量编码 → `qairt-converter --quantization_overrides` →
