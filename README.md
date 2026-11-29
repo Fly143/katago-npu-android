@@ -1756,6 +1756,42 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    batch/复用/形状）全部受控排除，差距在现有工具看不见的 IR 层（张量步长标注/
    节点次序/子图划分）或官方 ONNX 本身。今天全程：6.1→9.8（+61%）。
 
+
+   **同结构 fp16 vs int8 受控对比 + int8±362 达标（2026-11-29 晚）**：
+
+   同一张图（b11_fqkv：NHWC trunk + 融合QKV + Conv置换rope + 官方recipe）、同引擎、
+   同 h2h11 协议：
+
+   | 变体 | nnEval/s | v/s |
+   | --- | --- | --- |
+   | **int8（88新鲜样本校准）** | **41.4 /41.4（两场复测）** |54-55 |
+   | fp16（同结构） |9.9 |12.3 |
+   | 官方 fp16 |21.8 |25.6 |
+   | folder3 int8（旧结构） |19.4 |24.0 |
+
+   **结论翻转：图不是慢在结构，是慢在 HTP 对我们图的 fp16 代码生成**——同一张图
+   int8 是 fp16 的4.2倍、官方 fp16 的1.9倍。int8 路径（HVX8bit 单元）健康。
+   旧结构→新结构也把 int8 从19.4提到41.4（融合QKV大GEMM + 无Gather）。
+
+   **int8±362 = 最初需求达标件**（`b11_fqkv_i8_362.dlc`，86MB）：
+   - 速度 **41.1 nnEval /51.5 v/s = 官方1.9倍** ✓（act16±362 只有3.9）
+   - komi 覆盖 [-363.4,+360.6] ✓，实测响应扫描通过、**2.84目台阶与理论逐位吻合**
+     （k7.5/8/9 输出逐位相同，k10.4/11/12 相同）
+   - **无塌缩**：spearman0.977、点位在中央区域（旧±362 是 row1 垃圾）
+   - 校准：cal_dump.sh 现场60手自对弈→88 dump（超40地板），`--global-fill 362`
+     +2条极值行，**纯 min-max 不用 enhanced**（README 老教训）
+   - 旧±362 塌缩根因 =27样本旧校准集（README 已记录的"27样本塌层"问题）
+   - 保留的妥协：komi 分辨率2.84目（极端场景无所谓，README 有论证）；空棋盘
+     top4 与 f32 不完全一致（spearman0.977 排序完好，KL1.5 是 logit 缩放假象）
+   - snpe-net-run 三个坑：输入序按各 dlc 声明（NHWC 版=mask,spatial,global）、
+     golden 空间要用 spatial_nhwc、只写第一个输出需 `--set_output_tensors="图名 OutputPolicy"`
+
+   **wFxp_actFP16（fp16激活+int8权重）路线证伪**：snpe-dlc-quant4种 flag 组合
+   全部产不出（float_fallback 直接禁用量化器，dlc_quantizer.py:590；参数编码保不住），
+   文档还注明运行时支持存疑——纯 int8 达标后此路线不再必要。
+
+   另：27样本校准的 int8（同结构）也会塌（row1垃圾），88样本正常——
+   校准样本地板40+ 的教训再次验证。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
