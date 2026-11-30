@@ -1868,6 +1868,34 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
    出货配置更新：int8±362 = **42.3 nnEval/s（官方1.94倍）**，komi±362，
    top1 64% / spearman 0.935。
+
+   **交付批次的两个坑（2026-11-30 上午，用户实测发现）**：
+
+   1. **存根第1字段（模型名）不能带点**。用文件名 `xxx.bin.gz` 当 name 会让任何引擎
+      在加载时报 `Model name must contain only alphanumeric characters, underscores,
+      and hyphens`（KataGo 校验模型名）。必须传模型 stem（不含扩展名）。
+      `make_snpe_stub.py` 已加校验直接拒绝带点名字。
+   2. **存根第4字段是 `numInputGlobalChannels`（19），不是棋盘尺寸**。
+      脚本参数历史名 `--spatial` 有误导性；19×19 时两值相同所以一直没暴露，
+      大棋盘（50）传 50 会让引擎认为需要 50 个全局特征 → 报
+      `SNPE input 'InputGlobal' has no data to run`。参数 help 已澄清。
+
+   **komi 填充范围必须匹配棋盘**（9×9 实测）：同一 kata9x9 int8，在 171 个真实
+   9 路局面上对比 f16：
+
+   | fill | komi 覆盖 | KL | spearman | top1 |
+   | --- | --- | --- | --- | --- |
+   |82（9×9 clamp）|±82 |**0.058** |**0.984** |**147/171 =86%** |
+   |170（13×13 clamp）|±170 |0.280 |0.969 |125/171 =73% |
+   |362（19×19 clamp）|±362 |2.601 |0.773 |82/171 =48% |
+
+   结论：komi clamp = 棋盘面积+1，填充值按目标棋盘选。9×9 权重用 fill82；
+   标准 19×19 权重沿用 fill362（需求要求 ±362，代价约 -4pp top1）。
+
+   **大棋盘（50×50）**：M2 的 50 路图在 HTP 上**单次推理正常**，但引擎多线程+
+   批处理跑自对弈会崩（`QnnDsp exits ..., undefined m_mutex handle`）；
+   加 `-override-config "numSearchThreads=1,nnMaxBatchSize=1"` 后稳定（可正常出 dump）。
+   另：50 路 NHWC 导出会在 `blocks.0/pre/mask` 广播失败，NCHW 路径正常。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX

@@ -26,6 +26,7 @@ Example (official g170 / b20c256 ->20b.dlc):
 
 import argparse
 import gzip
+import re
 
 
 def main() -> None:
@@ -34,7 +35,8 @@ def main() -> None:
     ap.add_argument("--version", type=int, default=40017,
                     help="modelVersion token (default40017 = BadukAI)")
     ap.add_argument("--in-channels", type=int, default=22)
-    ap.add_argument("--spatial", type=int, default=19)
+    ap.add_argument("--spatial", type=int, default=19,
+                    help="4th stub field = numInputGlobalChannels (19 for all KataGo V7 nets); NOT the board size")
     ap.add_argument("--value-channels", type=int, default=3)
     ap.add_argument("--score-channels", type=int, default=4)
     ap.add_argument("--policy-channels", type=int, default=1)
@@ -46,6 +48,15 @@ def main() -> None:
                          "only a single output unless SetOutputLayers gets these.")
     ap.add_argument("--out", required=True, help="output .bin.gz")
     args = ap.parse_args()
+
+    # The first stub field becomes the loaded model's name and KataGo validates
+    # it: only alphanumerics, underscores and hyphens. Dots (e.g. a ".bin.gz"
+    # filename passed by mistake) make the model fail to load with
+    # "Model name must contain only alphanumeric characters, underscores, and hyphens".
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.name):
+        raise SystemExit(
+            "model name may contain only alphanumerics, underscores and hyphens "
+            "(got %r) -- pass the model stem, not its filename" % args.name)
 
     fields = [
         args.name,
