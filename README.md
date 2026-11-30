@@ -2036,6 +2036,37 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
    KATAGO_SKIP_LITERT=1 环境开关（诊断用，跳过 LiteRT 全局初始化）；ANALYZE-START/
    ANALYZE-CB stderr 诊断行保留（默认日志级别下不干扰 App）。
+
+   **校准数据集改造：评级对局 + 空盘（2026-12-01 早）**：
+
+   针对"int8 空盘/序盘 value 头跑偏"（空盘胜率0.80 vs 官方0.33，根因=校准集
+   全是中盘局面，空盘输入的激活超出 min-max 区间），按用户方案改用
+   katagoarchive.org 评级对局：下载2026-10-30~11-27 共16天10547局
+   （每天约1-1.5MB tar.bz2，最新存在日=2026-11-27），DT 属性修复后跑
+   writetrainingdata（max-visits1，新引擎+setenforce0，trainingwrite 断言崩
+   但 dump 先落盘，按3批×40局收得2730个 raw=910样本）。
+
+   两个候选校准集（都 fill20，混合含40个空盘 dump）实测对比（fresh2 83 局：
+   value maxΔ / policy KL / spearman / top1；空盘 value 胜率）：
+
+   | 校准集 | 空盘胜率 | maxΔ | KL | spear | top1 |
+   | --- | --- | --- | --- | --- | --- |
+   | 旧±20（纯中盘88-500）|0.80 |0.482 |0.143 |0.942 |61/83 |
+   | A=评级910+空盘40 |**0.54** |0.497 |0.234 |0.955 |66/83 |
+   | B=评级350+空盘40 |0.72 |0.564 |**0.141** |**0.963** |**72/83** |
+
+   **采用 B**（选点87% top1、KL 与旧版持平、空盘0.80→0.72）；A 的空盘更准但
+   中盘 KL 退化明显。空盘 int8 仍到不了 f16 的0.315——value 头小 logit 的
+   精细差（±0.3）在粗步长下损失，属 int8 固有极限；f16 空盘=官方值。
+   评级对局确实自带空盘/序盘评估（dump0=空盘局面），分布对症。
+
+   b11/b28/b18 的 int8 已用 cal_b 重量化并入 folder3（走子正常，{Q16,D4} 后
+   b11/b28 共识 C3=对星位的3-3 接近）。kata9x9/M2 的 int8 仍是旧±20（需各自
+   棋盘的校准 dump，待做）。f16 全部不动（无需校准）。
+
+   备注：writetrainingdata 在测试机必须用 engine_new（App 内旧11/28 引擎在
+   重启后的设备上 DSP 起不来 err4000→RmsNorm 校验失败→崩溃）；setenforce0 仍
+   必需。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
