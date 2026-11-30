@@ -279,7 +279,17 @@ void globalInitialize() {
             getenv("ADSP_LIBRARY_PATH") != nullptr ? getenv("ADSP_LIBRARY_PATH") : "(unset)");
   }
 #ifdef USE_LITERT_BACKEND
-  NeuralNetLiteRT::globalInitialize();
+  // Diagnostic escape hatch: on some devices LiteRT's global init probes the QNN
+  // stack and, when that probe fails (observed on a Snapdragon8-Elite device as
+  // QnnBackend_DeviceCreate INVALID_CONFIG + skel err4000), it leaves QNN global
+  // state poisoned so the SNPE backend's later DSP init fails the same way --
+  // while snpe-net-run (no LiteRT) gets DSP fine in the same shell. Skip LiteRT
+  // entirely for models that will never use it (KATAGO_SKIP_LITERT=1).
+  if (getenv("KATAGO_SKIP_LITERT") == nullptr) {
+    NeuralNetLiteRT::globalInitialize();
+  } else {
+    fprintf(stderr, "HYBRID: KATAGO_SKIP_LITERT set, skipping LiteRT global init\n");
+  }
 #endif
   // LiteRT/QNN's init resets ADSP_LIBRARY_PATH to the platform default; put our
   // value back before the SNPE backend reads it.

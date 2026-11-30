@@ -2007,6 +2007,35 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    用户19:55 截图的乱选点在本机无法复现（同栈全部正确）→ 高度怀疑其手机上
    文件是旧拷贝（如 ±20 之前的 fill362 int8：value 头偏差2.15 会让搜索 value
    全乱、visits 均摊成13-31% 的平顶分布，正是截图形态）→ 需整套重新拷贝。
+
+   **"胜率/选点不对"根因与修复（2026-12-01 凌晨）**：
+
+   根因：BadukAI 的原版 libkatago.so 是作者魔改版，接受 `kata-analyze b25
+   ownership true`（颜色+上报间隔**连写**）；我们的引擎 = 上游 KataGo 源码，
+   parseAnalyzeCommand 只认分开的两个可选参数 → `b25` 落进 key/value 循环 →
+   parseFailed → **kata-analyze 永远返回空/错误，App 拿不到任何分析数据，
+   界面上显示的是回退占位值（"乱七八糟的选点、异常胜率"）**。PC 同源复现确认，
+   与 DSP/量化/后端无关（genmove 一直正常）。
+
+   修复：gtp.cpp parseAnalyzeCommand 开头新增连写 token 拆分：首字符 b/w 且
+   其余全是数字/点 → 玩家=颜色、interval=数字（厘秒），消费该 token。手机实测：
+   info 行41条、回调82次、空盘选点 C4/Q4/Q16 全星位、无解析错误。
+
+   测试方法论教训（已验证的坑）：
+   - analyze 是异发的，喂命令必须等 "GTP ready" 后再发（FIFO + 就绪轮询），
+     否则 sleep 在模型加载期（冷启可达5分钟）耗尽，analyze 刚启动就被下一条
+     命令掐死 → 表现为"零 info"（此前多次假阴性都是这个）。
+   - diagE 类脚本的 sleep 在 feeder 里不延后管道中已缓冲的命令。
+
+   **附带发现（待修）**：空盘 value 头对照（snpe-net-run 同输入）：
+   官方 winrate33%、我们 f16 **32%（一致 ✓）**、我们 int8(±20) **80%（✗）**。
+   即 f16 的 value 完全正常，**±20 int8 在空盘/序盘 OOD 输入上 value 头跑偏**
+   （校准集全是中盘局面，零棋盘输入的激活超出 min-max 区间）。mid-game 上
+   int8 仍可用（value maxΔ0.48）；修法 = 校准集补空盘/序盘局面。
+   此前手机截图里空盘67%一类数值 = 解析失败期的占位显示，不代表引擎输出。
+
+   KATAGO_SKIP_LITERT=1 环境开关（诊断用，跳过 LiteRT 全局初始化）；ANALYZE-START/
+   ANALYZE-CB stderr 诊断行保留（默认日志级别下不干扰 App）。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX

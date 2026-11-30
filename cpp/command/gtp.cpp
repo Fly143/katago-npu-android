@@ -832,11 +832,14 @@ struct GTPEngine {
     //kata-analyze, analyze (sabaki)
     else {
       callback = [args,pla,this](const Search* search) {
+        fprintf(stderr, "ANALYZE-CB: entered interval=%f\n", args.secondsPerReport);
         vector<AnalysisData> buf;
         bool duplicateForSymmetries = true;
         search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,duplicateForSymmetries);
         ReportedSearchValues rootVals;
         bool suc = search->getPrunedRootValues(rootVals);
+        fprintf(stderr, "ANALYZE-CB: buf=%d suc=%d visits=%d\n",
+                (int)buf.size(), suc?1:0, (int)rootVals.visits);
         if(!suc)
           return;
         filterZeroVisitMoves(args,buf);
@@ -1430,6 +1433,8 @@ struct GTPEngine {
       bot->setAlwaysIncludeOwnerMap(false);
 
     double searchFactor = 1e40; //go basically forever
+    fprintf(stderr, "ANALYZE-START: interval=%f showOwnership=%d\n",
+            args.secondsPerReport, args.showOwnership?1:0);
     bot->analyzeAsync(pla, searchFactor, args.secondsPerReport, args.secondsPerReport, callback);
   }
 
@@ -1767,6 +1772,27 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   bool gotAllowMovesWhite = false;
 
   parseFailed = false;
+
+  //BadukAI-style combined first token: "b25" / "w100" = color immediately
+  //followed by the report interval in centiseconds (upstream takes these as two
+  //optional separate args; this app's engine concatenated them, and its GUI only
+  //ever sends the combined form). Without this split the token falls through to
+  //the key/value loop, parseFailed fires, and kata-analyze returns no analysis
+  //at all -- which shows up in the GUI as bogus winrates and move choices.
+  if(pieces.size() > numArgsParsed && pieces[numArgsParsed].size() >= 2) {
+    const string& tok = pieces[numArgsParsed];
+    const char c0 = (char)tolower((unsigned char)tok[0]);
+    if((c0 == 'b' || c0 == 'w') &&
+       tok.find_first_not_of("0123456789.", 1) == string::npos) {
+      double interval = -1.0;
+      if(Global::tryStringToDouble(tok.substr(1), interval) &&
+         !isnan(interval) && interval >= 0 && interval < TimeControls::MAX_USER_INPUT_TIME) {
+        pla = c0 == 'b' ? P_BLACK : P_WHITE;
+        lzAnalyzeInterval = interval;
+        numArgsParsed += 1;
+      }
+    }
+  }
 
   //Format:
   //lz-analyze [optional player] [optional interval float] <keys and values>
