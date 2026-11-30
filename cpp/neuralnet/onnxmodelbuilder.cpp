@@ -385,6 +385,24 @@ struct Builder {
   // rope DECOMPOSED (no fusion): b11 uses learnable per-head rope tables and
   // Qualcomm's FuseRotaryEmbedding normaliser would slice head0's cache for
   // every head, which is numerically wrong for this model.
+  // Scale a projection's OUTPUT channels by a constant (multiplies the weights).
+  // Used to fold the attention 1/sqrt(headDim) factor into the Q projection so the
+  // separate scores*scale Mul disappears. Mathematically exact: the scale commutes
+  // with the linear projection and with RoPE, and q is consumed only by the QK^T
+  // matmul. The reference dlc has no such Mul (our op histogram carried 34 extra
+  // Eltwise_Binary), and on HTP that Mul is a full [heads,S,S] elementwise pass per
+  // attention block -- in fp16 it measured ~9x a whole int8 scores matmul.
+  MatMulLayerDesc scaleMatMulOutput(const MatMulLayerDesc& desc, float factor) {
+    MatMulLayerDesc out;
+    out.name = desc.name;
+    out.inChannels = desc.inChannels;
+    out.outChannels = desc.outChannels;
+    out.weights.resize(desc.weights.size());
+    for(size_t i = 0; i < desc.weights.size(); i++)
+      out.weights[i] = desc.weights[i] * factor;
+    return out;
+  }
+
   MatMulLayerDesc permuteRopeOutChannels(const MatMulLayerDesc& desc, int heads, int hd) {
     const int outC = desc.outChannels, inC = desc.inChannels;
     testAssert(hd >= 2 && outC == heads * hd);
@@ -877,9 +895,13 @@ struct Builder {
       fq.inChannels = inC;
       fq.outChannels = outQ + outK + outV;
       fq.weights.resize((size_t)inC * fq.outChannels);
+      // Fold the attention scale (1/sqrt(hd)) into the Q block of the fused
+      // weights so the separate scores*scale Mul is unnecessary (see
+      // scaleMatMulOutput). K/V blocks stay unscaled.
+      const float qScale = 1.0f / sqrtf((float)hd);
       for (int i = 0; i < inC; i++)
         for (int j = 0; j < outQ; j++)
-          fq.weights[(size_t)i * fq.outChannels + j] = q.weights[(size_t)i * outQ + j];
+          fq.weights[(size_t)i * fq.outChannels + j] = q.weights[(size_t)i * outQ + j] * qScale;
       for (int i = 0; i < inC; i++)
         for (int j = 0; j < outK; j++)
           fq.weights[(size_t)i * fq.outChannels + outQ + j] = k.weights[(size_t)i * outK + j];
@@ -916,11 +938,11 @@ struct Builder {
     // scores[N,heads,S,S] = qh[N,heads,S,hd] @ kh^T[N,heads,hd,S]
     string khT = transpose(kh, {0, 1, 3, 2}, att.name + "/khT");  // [N,heads,hd,S]
     string scores = addNode("MatMul", {qh, khT}, uniq(att.name + "/scores"), att.name + "/scores");
-    string scaleName = addScalarInitializer(uniq(att.name + "/scale"), 1.0f / sqrtf((float)hd));
-    string scoresScaled = addNode("Mul", {scores, scaleName}, uniq(att.name + "/scoresscaled"), att.name + "/scoresscaled");
-    string scoresMasked = scoresScaled;
+    // No scores*scale here: the 1/sqrt(hd) factor is folded into the Q projection
+    // weights (see scaleMatMulOutput / the fused-QKV block above).
+    string scoresMasked = scores;
     if(!maskBiasName.empty())
-      scoresMasked = addNode("Add", {scoresScaled, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");
+      scoresMasked = addNode("Add", {scores, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");
     string probs = uniq(att.name + "/probs");
     addNode("Softmax", {scoresMasked}, probs, att.name + "/softmax");
     { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "axis"); a->set_type(onnx::AttributeProto::INT); a->set_i(3); }
@@ -949,7 +971,10 @@ struct Builder {
     // RoPE-fed projections keep their native channel order (see NHWC path):
     // the swap-based rope implements the interleaved convention directly, so no
     // output-channel permutation is needed.
-    string q = projConv(xn, att.qProj);  // [N, nH*hd, H, W]
+    // Q is scaled by 1/sqrt(hd) here so the scores Mul disappears (exact: the
+    // scale commutes with the projection and with RoPE).
+    MatMulLayerDesc qScaled = scaleMatMulOutput(att.qProj, 1.0f / sqrtf((float)hd));
+    string q = projConv(xn, qScaled);  // [N, nH*hd, H, W]
     string k = projConv(xn, att.kProj);  // [N, nKV*hd, H, W]
     string v = projConv(xn, att.vProj);  // [N, nKV*vhd, H, W]
 
@@ -986,11 +1011,11 @@ struct Builder {
     // of the matmul is a materialised Transpose output like the reference's.
     string kS = transpose(khT, {0, 1, 3, 2}, att.name + "/kS");  // [N,heads,dim,S]
     string scores = addNode("MatMul", {qhT, kS}, uniq(att.name + "/scores"), att.name + "/scores");  // [N,heads,S,S]
-    string scaleName = addScalarInitializer(uniq(att.name + "/scale"), 1.0f / sqrtf((float)hd));
-    string scoresScaled = addNode("Mul", {scores, scaleName}, uniq(att.name + "/scoresscaled"), att.name + "/scoresscaled");
-    string scoresMasked = scoresScaled;
+    // No scores*scale: the 1/sqrt(hd) factor is folded into the Q projection
+    // weights (see scaleMatMulOutput and the NCHW qProj scaling above).
+    string scoresMasked = scores;
     if(!maskBiasName.empty())
-      scoresMasked = addNode("Add", {scoresScaled, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");
+      scoresMasked = addNode("Add", {scores, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");
     string probs = uniq(att.name + "/probs");
     addNode("Softmax", {scoresMasked}, probs, att.name + "/softmax");
     { onnx::NodeProto* n = lastNode(); onnx::AttributeProto* a = addAttr(n, "axis"); a->set_type(onnx::AttributeProto::INT); a->set_i(3); }
