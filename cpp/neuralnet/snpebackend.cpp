@@ -404,6 +404,15 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
         // Default: HTP first (the .dlc is HTP-oriented), then GPU, then CPU.
         order = {kRtDsp, kRtGpu, 0};
       }
+      // KATAGO_SNPE_CPU=1 restricts the runtime list to the CPU. The CPU path is
+      // slow but needs no DSP at all, which makes it possible to run the engine
+      // from a shell (su-spawned processes cannot reach the vendor FastRPC libs)
+      // and therefore to check engine-side bugs -- symmetry, output packing,
+      // feature layout -- without depending on the device's DSP stack.
+      if (getenv("KATAGO_SNPE_CPU") != nullptr) {
+        order = {0};
+        fprintf(stderr, "SNPE: KATAGO_SNPE_CPU set, runtime order = CPU only\n");
+      }
       if (skipOrder) {
         fprintf(stderr, "SNPE: runtime order left at SNPE default (no RuntimeList)\n");
         api->RuntimeListDelete(runtimeList);

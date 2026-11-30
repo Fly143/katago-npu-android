@@ -1977,6 +1977,36 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    （`-d InputSpatial N,19,19,22`）+ 引擎把 N 行装进同一 buffer、一次 Execute 后
    切片输出；KataGo 侧需要把 batch policy 从 CpuLocal 换成 FixedShape 并设定
    maxBatchSize。预期可达 AQ 同量级。
+
+   **选点正确性系统验证（2026-11-30 晚，用户报"选点乱"后）—— 当前交付栈全部正确**：
+
+   用单/多线程、GTP 复现用户局面，逐模型出子对照（局面 {黑Q16, 白D4} 黑先，8 线程 10s）：
+
+   | 模型 | 出子 | 评价 |
+   | --- | --- | --- |
+   | b11 f16 | D16（星位）| = 官方 top1 反对称后的点 ✓ |
+   | b11 int8 ±20 | D17（小目）| 正规开局 ✓ |
+   | b28 f16 | Q3（小目）| 正规 ✓ |
+   | b18 f16 | D17（小目）| 正规 ✓ |
+   | kata9x9 f16（19路）| F3（挂角）| 正规 ✓ |
+
+   单线程/8 线程同局面都出 D16（多线程推理无竞争问题）；官方 dlc 与我们的
+   f16/int8 在同一 dump 上 policy 一致（top3 ~30/30/24%）。空盘出 R4 不是 bug：
+   官方 dlc 自己在空盘 dump 上的 prior 就是平的（top6 全在0.083-0.088，星位仅0.04），
+   KataGo 空盘选点靠 value+搜索而非尖锐 prior，R4 就在官方 top5 内。
+
+   **dump 撞文件名的解释**：KATAGO_DUMP_INPUTS 的计数器是 per-ComputeHandle，
+   8 个 server 线程各自计数 → 写同名文件 → 多线程跑出的 dump 是"不同局面的
+   混合体"（看起来像凭多出的棋子），**仅诊断假象，不影响推理**（每线程独立
+   buffer）。单线程 dump 干净可用。**结论：多线程跑的 dump 不要直接拿去做校准**。
+
+   **存根实况更正**：`fix_stub_pol2.py` 的打印字符串写死 "policy=1"（误导），
+   实际传给工具的是 dlc 真实 OutputPolicy 维数=2 → **交付存根 = score6/policy2**，
+   上表即用此存根验证 = 正确。此前"policy=1 已修正"的说法作废。
+
+   用户19:55 截图的乱选点在本机无法复现（同栈全部正确）→ 高度怀疑其手机上
+   文件是旧拷贝（如 ±20 之前的 fill362 int8：value 头偏差2.15 会让搜索 value
+   全乱、visits 均摊成13-31% 的平顶分布，正是截图形态）→ 需整套重新拷贝。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
