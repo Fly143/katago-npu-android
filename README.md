@@ -1953,6 +1953,30 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
       先 cd 到该目录。
 
    APK 重新打包签名（引擎 8,090,112 字节），已放桌面 `BadukAI_1.24_KataGoNPU.apk`。
+
+   **量化精度问题的定量结论（2026-11-30 下午，83 个真实局面）**：
+
+   "分析数字不对"量化后确认是 **komi 填充过宽把 value/score 头撑坏**，不是权重错：
+
+   | b11 int8 的 fill | OutputValue（首局面） | maxΔ vs f16 |
+   | --- | --- | --- |
+   |362（原交付）| [2.34, -2.34, -8.24] | **2.15** |
+   |**100（已改为交付）** | [1.76, -1.84, -5.96] | **0.37** |
+   |20 | [2.07, -2.12, -6.98] | 0.88 |
+   |f16 基准 | [1.51, -1.47, -6.09] | — |
+
+   0.82 的 winlogit 偏差 ≈ 9 个百分点胜率，用户看到的"满盘 -11.0 分"就是这个
+   放大效应叠加上 score 通道数写错（存根 score 4→6、policy 1→2，已修）。
+   结论：**±362 komi 的 int8 必然以 value/score 精度为代价**；int8 用
+   fill100（覆盖 komi ±100，实际对局足够），需要更宽 komi 或最高精度时用 f16。
+
+   **速度慢的根因（已定位，未修）**：`getBatchPolicy` 返回 CpuLocal（批大小钉在
+   2），且 `getOutput` 对每一行单独 `ExecuteUserBuffers` —— 8 个搜索线程在 DSP 上
+   完全串行，吞吐 = 1/单次延迟 ≈ 42 nnEval/s（用户机 80 v/s，对应 24ms/次）。
+   参考实现的 320 v/s 只能是批量推理（3.1ms/visit）。修法：按 batch N 编译 dlc
+   （`-d InputSpatial N,19,19,22`）+ 引擎把 N 行装进同一 buffer、一次 Execute 后
+   切片输出；KataGo 侧需要把 batch policy 从 CpuLocal 换成 FixedShape 并设定
+   maxBatchSize。预期可达 AQ 同量级。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
