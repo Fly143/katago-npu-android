@@ -1896,6 +1896,38 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    批处理跑自对弈会崩（`QnnDsp exits ..., undefined m_mutex handle`）；
    加 `-override-config "numSearchThreads=1,nnMaxBatchSize=1"` 后稳定（可正常出 dump）。
    另：50 路 NHWC 导出会在 `blocks.0/pre/mask` 广播失败，NCHW 路径正常。
+
+   **交付批次定稿（2026-11-30 下午）—— 回滚 BadukAI 兼容路线，走自己的方案**：
+
+   用户决定不再兼容 BadukAI 原版引擎（其 dlc 必须 50 字节 XOR 混淆、且引擎硬编码
+   5 个输出层名含 `linear_pass2`），改为把我们自己的引擎打进 BadukAI APK。因此：
+   - dlc 全部恢复为**明文 ZIP**（XOR 已撤销），导出器里为兼容而加的
+     `linear_pass`→`linear_pass2` 改名已回滚（`git checkout`）。
+   - APK 只替换 `lib/arm64-v8a/libkatago.so`（我们 8.09MB 引擎），其余条目原样
+     复制（同样顺序/压缩方式），uber-apk-signer 签名（v1+v2+v3 验签通过）。
+
+   **folder3 交付清单**（5 模型 × f16/int8 + 存根，全部明文 dlc）：
+   b11c768-s12382M、b28c512nbt-s13255194368、b18c384nbt-s9996604416、
+   kata9x9-b18c384nbt（19 图支持 ≤19，校准 9路48+13路48，komi fill82）、
+   M2-b28c512nbt（50×50 大棋盘，校准 9/19/30/50 各24，komi fill362）。
+
+   **komi 填充必须按模型定标（新发现的硬约束）**：同一 b18c384nbt，int8 在 83 个
+   真实局面上对比其 f16：
+
+   | fill | KL | spearman | top1 |
+   | --- | --- | --- | --- |
+   |362 |3.383 |**0.435（崩）** |3/83 |
+   |100 |0.312 |0.908 |51/83 |
+   |**20** |**0.111** |**0.945** |**62/83** |
+   |无 |0.113 |0.947 |58/83 |
+
+   原因：b18 是 BatchNorm+Softplus 老架构，±362 的极值行把内部激活区间撑爆。
+   对比 b28（同 fill362）spearman 0.959 正常，b11 0.920 正常——**只有老架构受影响**。
+   故 b18 的 int8 改用 fill20（komi ±20，分辨率 0.157 目）；需要更宽 komi 时用其 f16
+   （零量化误差、无窗口限制）。
+
+   引擎内实测（我们引擎 + 明文 dlc）：b28/b18/kata9x9 的 int8 均正常加载走子；
+   kata9x9 int8 在 9 路与 13 路都正常（校准含两种棋盘）。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX

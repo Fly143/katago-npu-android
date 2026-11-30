@@ -71,6 +71,8 @@ def main():
     ap.add_argument("--out", required=True, help="output calibration directory")
     ap.add_argument("--spatial", type=int, default=19, help="board size (spatial side)")
     ap.add_argument("--channels", type=int, default=22, help="spatial input channels")
+    ap.add_argument("--global-channels", type=int, default=19,
+                    help="global feature count (19 for every KataGo V7 net); NOT the board size")
     ap.add_argument("--order", default="spatial,global,mask",
                     help="input order the .dlc declares (qairt-dlc-info 'Input Name' table)")
     ap.add_argument("--holdout", type=int, default=0,
@@ -92,7 +94,7 @@ def main():
 
     sizes = shapes_of(samples)
     expect = {"spatial": args.channels * args.spatial * args.spatial,
-              "global": args.spatial, "mask": args.spatial * args.spatial}
+              "global": args.global_channels, "mask": args.spatial * args.spatial}
     for stem, want in expect.items():
         if sizes[stem] != want:
             raise SystemExit("%s has %d floats, expected %d for %dx%d/%dch -- pass "
@@ -150,16 +152,16 @@ def main():
         f.write("\n".join(lines) + "\n")
 
     # --- TFLite rep-dataset: stacked .npy, spatial as NHWC (the tflite is NHWC)
-    side, ch = args.spatial, args.channels
+    side, ch, gch = args.spatial, args.channels, args.global_channels
     spatial, glob_, mask = [], [], []
     for i in cal_idx:
         spatial.append(samples[i]["spatial"].reshape(ch, side, side).transpose(1, 2, 0))
-        glob_.append(samples[i]["global"].reshape(1, 1, side))
+        glob_.append(samples[i]["global"].reshape(1, 1, gch))
         mask.append(samples[i]["mask"].reshape(side, side, 1))
     for stem, info in extra.items():   # keep the global-fill rows in both formats
         base = info["sample"]
         spatial.append(samples[base]["spatial"].reshape(ch, side, side).transpose(1, 2, 0))
-        glob_.append(np.fromfile(info["global"], dtype=np.float32).reshape(1, 1, side))
+        glob_.append(np.fromfile(info["global"], dtype=np.float32).reshape(1, 1, gch))
         mask.append(samples[base]["mask"].reshape(side, side, 1))
     np.save(os.path.join(args.out, "inputspatial.npy"), np.stack(spatial).astype(np.float32))
     np.save(os.path.join(args.out, "inputglobal.npy"), np.stack(glob_).astype(np.float32))
