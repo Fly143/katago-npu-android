@@ -259,11 +259,26 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
 
   // Read the .dlc into an in-memory buffer. DlContainer_OpenBuffer opens the
   // container directly from this buffer (the reference engine does the same).
+  //
+  // If we previously persisted the built container with its HTP cache next to
+  // the dlc (see the DlContainer_Save call below), load THAT instead: it carries
+  // the compiled DSP context, so Build reuses it instead of recompiling (which
+  // costs a minute or two on a large net).
+  std::string containerPath = dlcPath;
+  {
+    const std::string cached = dlcPath + ".cache";
+    struct stat st;
+    if (::stat(cached.c_str(), &st) == 0 && st.st_size > 0) {
+      containerPath = cached;
+      fprintf(stderr, "SNPE: using cached container %s (%lld bytes)\n",
+              cached.c_str(), (long long)st.st_size);
+    }
+  }
   auto* buffer = new std::vector<unsigned char>();
-  FILE* f = fopen(dlcPath.c_str(), "rb");
+  FILE* f = fopen(containerPath.c_str(), "rb");
   if (f == nullptr) {
     delete buffer;
-    throw std::runtime_error("Neural net: cannot open .dlc for buffer read: " + dlcPath);
+    throw std::runtime_error("Neural net: cannot open .dlc for buffer read: " + containerPath);
   }
   fseek(f, 0, SEEK_END);
   long fileSize = ftell(f);
@@ -271,20 +286,20 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
   if (fileSize <= 0) {
     fclose(f);
     delete buffer;
-    throw std::runtime_error("Neural net: .dlc file is empty: " + dlcPath);
+    throw std::runtime_error("Neural net: .dlc file is empty: " + containerPath);
   }
   buffer->resize(static_cast<size_t>(fileSize));
   size_t got = fread(buffer->data(), 1, buffer->size(), f);
   fclose(f);
   if (got != buffer->size()) {
     delete buffer;
-    throw std::runtime_error("Neural net: short read on .dlc: " + dlcPath);
+    throw std::runtime_error("Neural net: short read on .dlc: " + containerPath);
   }
 
   // Plain ZIP archives only (see requirePlainDlc): hand the bytes straight to
   // Snpe_DlContainer_OpenBuffer, no temporary file and no decryption.
   fprintf(stderr, "SNPE: buffer read %zu bytes\n", buffer->size());
-  requirePlainDlc(*buffer, dlcPath);
+  requirePlainDlc(*buffer, containerPath);
 
   // Pre-load QNN/SNPE HTP libraries so the DSP backend's PrepareLib
   // (libQnnHtpPrepare.so) is available. The SNPE library's tryLoadPrepareLib
@@ -531,17 +546,27 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
       fprintf(stderr, "SNPE: ErrorCodeGetLastErrorString after ValidateCache -> [%s]\n", errStr1 ? errStr1 : "(null)");
     }
   }
-  // Reference engine 0x14d09c-0x14d0a4: w1 = (ValidateCache!=0)?1:0.
-  // If ValidateCache fails, enable init cache mode (rebuild cache); if it
-  // succeeds, disable it (use existing cache).
+  // HTP cache persistence: the graph is compiled for the DSP during Build, which
+  // costs 1-2 minutes on a large net. The reference app pays that once and then
+  // reloads in seconds, because the built context lives in a cache record next to
+  // the model. We used to set InitCacheMode(false) unconditionally (ValidateCache
+  // returns 0 here even when no cache exists, so we could not trust it) and never
+  // persisted anything -> every launch paid the full compile.
   //
-  // On this device, ValidateCache returns 0 (no error) but the DLC has no
-  // usable cache record. We force SetInitCacheMode(false) to skip cache
-  // initialization entirely and go straight to online prepare, which gives
-  // the RuntimeList a chance to select the backend.
+  // Now the decision is based on whether the cache FILE exists on disk:
+  //   no cache file -> InitCacheMode(true) so SNPE records the compiled context,
+  //                    then DlContainerSave persists it below
+  //   cache present -> InitCacheMode(false) so the recorded context is reused
+  const std::string cachePath = dlcPath + ".cache";
+  bool haveCacheFile = false;
+  {
+    struct stat st;
+    haveCacheFile = (::stat(cachePath.c_str(), &st) == 0 && st.st_size > 0);
+  }
   if (api->SNPEBuilderSetInitCacheMode != nullptr) {
-    bool initOk = api->SNPEBuilderSetInitCacheMode(builder, false);
-    fprintf(stderr, "SNPE: SetInitCacheMode(false) -> %s\n", initOk ? "FAIL" : "OK");
+    bool initOk = api->SNPEBuilderSetInitCacheMode(builder, !haveCacheFile);
+    fprintf(stderr, "SNPE: SetInitCacheMode(%s) -> %s\n",
+            haveCacheFile ? "false" : "true", initOk ? "FAIL" : "OK");
     if (api->ErrorCodeGetLastErrorCode != nullptr) {
       unsigned int ec2 = api->ErrorCodeGetLastErrorCode();
       fprintf(stderr, "SNPE: ErrorCode after SetInitCacheMode -> %u (0x%x)\n", ec2, ec2);
@@ -595,11 +620,9 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
     delete buffer;
     throw std::runtime_error("Neural net: SNPE model build failed (" + lastSnpeError() + ")");
   }
-  // Reference engine: DlContainer_Save after Build when ValidateCache failed
-  // (first load, no cache yet). Persists the built model + cache so the next
-  // load can reuse it (ValidateCache will then succeed).
-  if (!cacheValOk && api->DlContainerSave != nullptr) {
-    std::string cachePath = dlcPath + ".cache";
+  // Persist the built model + recorded HTP context so the next launch can reuse
+  // it (see the InitCacheMode decision above). Only when we just built it.
+  if (!haveCacheFile && api->DlContainerSave != nullptr) {
     bool saveOk = api->DlContainerSave(container, cachePath.c_str());
     fprintf(stderr, "SNPE: DlContainer_Save -> %s (%s)\n", saveOk ? "FAIL" : "OK", cachePath.c_str());
   }

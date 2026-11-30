@@ -1928,6 +1928,31 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
    引擎内实测（我们引擎 + 明文 dlc）：b28/b18/kata9x9 的 int8 均正常加载走子；
    kata9x9 int8 在 9 路与 13 路都正常（校准含两种棋盘）。
+
+   **两个关键修复（2026-11-30 下午，用户实测反馈后）**：
+
+   1. **"计算不太对"= 存根通道数写错**。对比官方 dlc：`OutputValue 1,1,1,3`、
+      `OutputScoreValue 1,1,1,6`、`OutputPolicy 1,19,19,2`。我们所有存根一直写着
+      `value=3 score=4 policy=1` —— **score 按 4 通道解码 6 通道数据、policy 按 1
+      解码 2**，症状就是满盘 `-11.0` 的分数。已按各自 dlc 的真实输出维度重新生成
+      全部 5 套存根（`value=3 score=6 policy=2 own=1`）。
+      踩坑：`qairt-dlc-info` 在**中文路径**上直接崩溃（返回 0xC0000005、输出为空），
+      必须先复制到 ASCII 路径再读。
+
+   2. **初始化 1-2 分钟 = 我们没落盘 HTP 缓存**。原版 App 首次编译后把编译结果存进
+      模型旁的缓存记录，之后十几秒；我们因为 `ValidateCache` 在本机恒返回 0
+      （明明没有缓存），干脆 `SetInitCacheMode(false)` 关掉缓存，于是每次都全量编译。
+      改为按**缓存文件是否存在**决策：
+      - 无 `<dlc>.cache` → `SetInitCacheMode(true)` 让 SNPE 记录编译产物，Build 后
+        `DlContainer_Save` 落盘（实测 ~347MB，b11c768）；
+      - 有缓存 → 直接**加载该缓存文件作为容器**（`SetInitCacheMode(false)`）。
+      实测 b11c768 f16：冷启动 **19s → 热启动 7s**。
+      另一坑：App 是 `chdir` 到模型目录再用**相对路径**传两个 `-config`；我们的配置
+      解析器对"多个 -config + 绝对路径"会报
+      `Absolute paths in the included files are not supported yet`，命令行复现时必须
+      先 cd 到该目录。
+
+   APK 重新打包签名（引擎 8,090,112 字节），已放桌面 `BadukAI_1.24_KataGoNPU.apk`。
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
