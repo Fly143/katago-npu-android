@@ -2104,18 +2104,19 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
      batch policy 从 CpuLocal 改为跟随 numSearchThreads（用户设置8→每批8行）；
    - 预期 f16 batch8 ≈ 200-300 nnEval/s（当前32.9，官方21.8）。
 
-   **batch>1 探索记录（2026-12-01）——本设备运行时受阻，计划暂缓**：
+   **batch>1 探索最终判决（2026-12-01 中午，SNPE2.51 + Hexagon v73）—— 死路，放弃**：
 
-   | 尝试 | 转换 | 运行（SNPE2.51 + Hexagon v73, snpe-net-run --use_dsp）|
+   | 配置 | 转换 | 运行实测 |
    | --- | --- | --- |
-   | batch1 NCHW f16 | ✓ | ✓ ~24-30ms/行 = DSP 即瓶颈，引擎开销仅几 ms |
-   | batch2 / batch4 NCHW | ✓ | ✗ 挂死（>150s 超时，卡 DSP 执行）|
-   | batch8 NCHW | ✓ | ✗ 96s（编译完成后）invoke 失败 SIGABRT（error0x80000414 method3）|
-   | batch2/4/8 NHWC | ✗ mask 广播失败（[b,..] vs [1,..]，内部形状烧死 batch1；符号 batch 重导出仍出 NCHW 输入，`-transformer-nhwc` 语义与预期相反）|
+   | batch1 NCHW | ✓ | ✓ ~24-30ms/行；DSP 即瓶颈，引擎开销仅几 ms |
+   | batch2 NCHW | ✓ | ⚠️ 能跑通（600s 长超时下 exit0），但**首次编译 ~20 分钟**（150s 内的"挂死"全是编译超时假象），storage 复用无效，热跑100行仍1247s——**执行速度无增益甚至更差** |
+   | batch4 / batch8 NCHW | ✓ | ✗ DSP invoke 失败（error0x80000414 method3；b4 卡死、b8 编译96s后 SIGABRT）= batch≥4 显存/规模硬天花板 |
+   | NHWC batch>1 | ✗ | mask 广播失败（内部形状烧死 batch1；`-transformer-nhwc` 语义与预期相反，符号 batch 重导出仍为 NCHW 输入）|
 
-   - 诊断教训：`adb push dir target`（target 已存在）会嵌套一层导致 input_list 找不到——曾伪装成"batch 全灭"的假象；`date +%s%N` 在 toybox 上不可靠，计时必须用 shell `time`。
-   - 结论：**f16 batch1 已 = 官方 1.5×（32.9 vs21.8），满足"速度不低于原版"的原始需求**；batch>1 提速在本运行时走不通。
-   - 后续备选（按性价比）：① 接受现状，收工；② QNN 后端直连（QNN HTP 原生 batch API，即挂起的"QNN 后端链路测试"，工作量以天计）；③ 多流 batch1 重叠执行（HTP 可能内部串行化，收益不确定）。
+   方法论教训（已入会话记录）：`adb push dir target`（target 已存在）会嵌套一层 → input_list 找不到，曾伪装成"batch 全灭"；`date +%s%N` 在 toybox 不可靠，计时用 shell `time`；DSP 首编译分钟级，短超时会把"慢编译"误判为"挂死"。
+
+   **结论：f16 batch1 即为本路线速度上限 = 官方 1.5×（32.9 vs 21.8 nnEval/s），满足原始需求"不低于原版"**。batch 提速需换栈：
+   ① 接受现状（推荐，需求已达标）；② QNN 后端直连（QNN HTP 原生 batch API = 挂起的"QNN 后端链路测试"，以天计）；③ 多流 batch1 重叠（HTP 可能内部串行，收益不确定）。
 
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
