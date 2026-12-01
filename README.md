@@ -2067,6 +2067,43 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    备注：writetrainingdata 在测试机必须用 engine_new（App 内旧11/28 引擎在
    重启后的设备上 DSP 起不来 err4000→RmsNorm 校验失败→崩溃）；setenforce0 仍
    必需。
+   **2026-12-01 定稿：放弃 int8，f16 为唯一正式交付，folder3 清空重建**：
+
+   决策与理由（用户拍板）：
+   - int8 实测仅比 f16 快 **29%**（42.3 vs 32.9 nnEval/s），却带一串校准地雷：
+     ±362 komi 校准会毁 value 头（被迫缩到 ±20）、空盘/序盘 OOD（旧校准空盘
+     胜率 80%、评级对局校准后仍 72%，官方 33%）、校准集分布敏感（样本变宽
+     KL 0.141→0.234）。
+   - 原版同为 fp16（官方 dlc 输出全部 `Float_16`），fp16 **无需校准、无 OOD、
+     komi 天然无窗口**——显然原版作者算过这笔账。
+   - f16 完整满足最初需求三项：**komi ±无限 ✓、速度 1.5× 官方（32.9 vs 21.8）✓、
+     精度=官方（空盘 31.5% vs 33%）✓**。
+
+   近期引擎修复（均已入桌面/手机 APK，2026-12-01 09:09 版）：
+   - **stale 输出守卫**：约2% 的 SNPE Execute 成功但输出缓冲未写入（全零码→
+     value 全解码为张量最小值 -8.44、lead -126），污染搜索的胜率/目差显示
+     （用户截图空盘 97% 胜率的根因）。守卫检测 value 张量全零码即重 Execute：
+     实测垃圾 4-6→0（retries=5），analyze 胜率 0.97→0.40、scoreLead +16.5→-0.32。
+     判定为引擎侧而非权重的证据：同 dlc 同输入 snpe-net-run 永远正确。
+   - `kata-analyze b25`（颜色+间隔连写）解析兼容——BadukAI 原版引擎是魔改版，
+     上游源码不认此语法导致 analyze 永远返回空，App 显示回退占位乱值。
+   - HTP 缓存持久化：冷启 19s→热启 7s。
+
+   int8 实验存档（不再维护，供日后参考）：
+   - 评级对局校准管线：katagoarchive.org 最新存在日 2026-11-27，取16天10547局，
+     DT 修复→writetrainingdata（max-visits1，新引擎+setenforce0，trainingwrite
+     断言崩但 dump 先落盘，3批×40局=910样本）+空盘40；
+   - B 方案（评级350+空盘40，fill20）最好：fresh2 top1 72/83、KL 0.141、
+     spear 0.963，但空盘 value 仍 0.72（int8 粗步长固有极限）；
+   - f16 不需要任何校准，永远与官方一致。
+
+   **下一步：f16 批量推理提速**（komi 已无限制，唯一目标是速度）：
+   - dlc 按 batch8 重转：`-d InputSpatial 8,19,19,22 -d InputGlobal 8,19,1,1
+     -d InputMask 8,1,19,19`；
+   - 引擎 getOutput 从"逐行 Execute"改为"一次 Execute 装载 N 行、输出切片"，
+     batch policy 从 CpuLocal 改为跟随 numSearchThreads（用户设置8→每批8行）；
+   - 预期 f16 batch8 ≈ 200-300 nnEval/s（当前32.9，官方21.8）。
+
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
