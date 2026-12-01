@@ -1388,6 +1388,34 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
     }
+    // Stale-output guard: occasionally Execute returns success but leaves the
+    // user-output buffers untouched -- every value channel then decodes to the
+    // tensor minimum (e.g. (-8.44,-8.44,-8.44), lead -126), which poisoned ~2%
+    // of evals and made the search's winrate/lead displays wander off (observed
+    // as ~95% winrates on an empty board). The unwritten signature is all-zero
+    // codes, so detect it on the value tensor (count==3) and re-Execute.
+    for (int staleAttempt = 0; staleAttempt < 3; staleAttempt++) {
+      bool stale = false;
+      for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+        const LayerInfo& li = computeHandle->outputLayers[i];
+        if (li.count != 3 || li.elementSize > 2 || computeHandle->ioOutQ[i].empty())
+          continue;
+        bool allZero = true;
+        for (uint8_t b : computeHandle->ioOutQ[i]) {
+          if (b != 0) { allZero = false; break; }
+        }
+        if (allZero) { stale = true; break; }
+      }
+      if (!stale)
+        break;
+      fprintf(stderr, "SNPE: stale value output detected, re-Execute #%d\n", staleAttempt + 1);
+      const int rc2 =
+          api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
+      if (rc2 != 0) {
+        throw std::runtime_error("Neural net: SNPE inference execution failed on stale retry (" +
+                                 lastSnpeError() + ")");
+      }
+    }
     tExecEnd = snpeClk::now();
 
     // Dequantize int8 outputs / convert fp16 outputs into the float vectors

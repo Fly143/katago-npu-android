@@ -832,14 +832,12 @@ struct GTPEngine {
     //kata-analyze, analyze (sabaki)
     else {
       callback = [args,pla,this](const Search* search) {
-        fprintf(stderr, "ANALYZE-CB: entered interval=%f\n", args.secondsPerReport);
+
         vector<AnalysisData> buf;
         bool duplicateForSymmetries = true;
         search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,duplicateForSymmetries);
         ReportedSearchValues rootVals;
         bool suc = search->getPrunedRootValues(rootVals);
-        fprintf(stderr, "ANALYZE-CB: buf=%d suc=%d visits=%d\n",
-                (int)buf.size(), suc?1:0, (int)rootVals.visits);
         if(!suc)
           return;
         filterZeroVisitMoves(args,buf);
@@ -1433,8 +1431,6 @@ struct GTPEngine {
       bot->setAlwaysIncludeOwnerMap(false);
 
     double searchFactor = 1e40; //go basically forever
-    fprintf(stderr, "ANALYZE-START: interval=%f showOwnership=%d\n",
-            args.secondsPerReport, args.showOwnership?1:0);
     bot->analyzeAsync(pla, searchFactor, args.secondsPerReport, args.secondsPerReport, callback);
   }
 
