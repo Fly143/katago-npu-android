@@ -2104,6 +2104,19 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
      batch policy 从 CpuLocal 改为跟随 numSearchThreads（用户设置8→每批8行）；
    - 预期 f16 batch8 ≈ 200-300 nnEval/s（当前32.9，官方21.8）。
 
+   **batch>1 探索记录（2026-12-01）——本设备运行时受阻，计划暂缓**：
+
+   | 尝试 | 转换 | 运行（SNPE2.51 + Hexagon v73, snpe-net-run --use_dsp）|
+   | --- | --- | --- |
+   | batch1 NCHW f16 | ✓ | ✓ ~24-30ms/行 = DSP 即瓶颈，引擎开销仅几 ms |
+   | batch2 / batch4 NCHW | ✓ | ✗ 挂死（>150s 超时，卡 DSP 执行）|
+   | batch8 NCHW | ✓ | ✗ 96s（编译完成后）invoke 失败 SIGABRT（error0x80000414 method3）|
+   | batch2/4/8 NHWC | ✗ mask 广播失败（[b,..] vs [1,..]，内部形状烧死 batch1；符号 batch 重导出仍出 NCHW 输入，`-transformer-nhwc` 语义与预期相反）|
+
+   - 诊断教训：`adb push dir target`（target 已存在）会嵌套一层导致 input_list 找不到——曾伪装成"batch 全灭"的假象；`date +%s%N` 在 toybox 上不可靠，计时必须用 shell `time`。
+   - 结论：**f16 batch1 已 = 官方 1.5×（32.9 vs21.8），满足"速度不低于原版"的原始需求**；batch>1 提速在本运行时走不通。
+   - 后续备选（按性价比）：① 接受现状，收工；② QNN 后端直连（QNN HTP 原生 batch API，即挂起的"QNN 后端链路测试"，工作量以天计）；③ 多流 batch1 重叠执行（HTP 可能内部串行化，收益不确定）。
+
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
