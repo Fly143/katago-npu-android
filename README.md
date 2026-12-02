@@ -2130,6 +2130,17 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - **batch 经 SystemDlc 在 QNN 运行时下复测：与 SNPE 完全同构的天花板** —— b1✓(200行/40.8s) b2✓(188s/10行,编译主导) b4✗(600s超时) → **batch≥4 的墙在 HTP 层，两个封装都翻不过**；`.serialized` 原生 context binary 路线继续验证中。
    - 计划：QNN 直连 20b（b20c256x2）在测试机 benchmark，对比 BadukAI 内置 20b 原版（原版引擎+原版权重）速度；随后 TF3-b11 同样对比。
 
+   **引擎级速度基准（2026-12-02，小米13 Pro/SM8550 测试机，kata-analyze 10 秒，bench.sh 方法）**：
+
+   | 我们的引擎跑 | v/s | nnEval/s |
+   | --- | --- | --- |
+   | **b11 f16 dlc**（SNPE/HTP，`b11_cur_f16` 锚+dlc 配对、HTP cache 热载） | **34.6**（末次报告 visits 合计 381/11s） | **30.4**（gtp 日志 `processed rows`=334） |
+   | **b20 tflite**（自量化：fp32 头 + int8 权重 dynamic_range，22.6MB；LiteRT + QnnTFLiteDelegate/HTP） | **1366**（合计 15030/11s） | **1382**（关 NN 缓存，visit=真实评估） |
+
+   - 方法：`engine_new` + 156 字节锚 `.bin.gz` 与 `.dlc`/`.tflite` 兄弟文件配对（bench.sh 同款环境），v/s=末次 info 报告 visits 求和÷时长，nn/s=gtp 日志 `processed N rows`（tflite 后端无该打印时用关缓存的 v/s 代替）。
+   - 交叉验证：b11 历史值 32.9 nnEval/s ≈ 今日 30.4；b20 tflite/QNN 历史 1098 ≈ 今日 1382；此前 snpe-net-run 裸跑 ~100 evals/s 为异常值（输出落盘污染），引擎级口径可信。
+   - 量化产物：`onnx2tf -oiqt` 动态范围版即"fp32 头 + int8 权重"（另有 float32/float16 版）；校准数据 = dumpfresh2 真实局面83盘按通道 mean/std；全 int8（激活也量化）被 onnx2tf conv 通道 bug 挡住，且无需求。
+
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
