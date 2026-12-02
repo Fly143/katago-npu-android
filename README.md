@@ -2141,6 +2141,18 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - 交叉验证：b11 历史值 32.9 nnEval/s ≈ 今日 30.4；b20 tflite/QNN 历史 1098 ≈ 今日 1382；此前 snpe-net-run 裸跑 ~100 evals/s 为异常值（输出落盘污染），引擎级口径可信。
    - 量化产物：`onnx2tf -oiqt` 动态范围版即"fp32 头 + int8 权重"（另有 float32/float16 版）；校准数据 = dumpfresh2 真实局面83盘按通道 mean/std；全 int8（激活也量化）被 onnx2tf conv 通道 bug 挡住，且无需求。
 
+   **量化管线复现（分发后可直接跑通）**——仓库 `scripts/`：
+
+   1. **校准数据**：`python scripts/make_calibration.py --dumps <dump目录> --out <calib目录>`（输入为 `spatial_*.raw / global_*.raw / mask_*.raw` 的真实局面 dump，输出 sp/gl/mk 的 npy 与按通道 mean/std）
+   2. **批量转换**：`powershell -File scripts/quantize.ps1 -Mode dlc|tflite -InDir <权重目录> -OutDir <输出目录> [-CalibDir <calib目录>] [-Board19]`
+      - `dlc` → `<名字>_f16.dlc`（fp16，`snpe-onnx-to-dlc --float_bitwidth16`）
+      - `tflite` → `<名字>_int8.tflite`（fp32 头 + int8 权重，`onnx2tf -oiqt` 动态范围量化）
+      - 依赖：QAIRT SDK2.51（`-QnnSdk`）、两个 python 环境（`-PySnpe` 装 onnx/protobuf、`-PyTf` 装 onnx2tf+tensorflow）、本仓库编译出的 `katago.exe`（dumponnx 导出器）
+   3. **配对存根**（App 分发用）：`make_snpe_stub.py`（dlc 锚，纯元数据）/ `make_stub.py <真实bin.gz> <输出>`（tflite 锚，真头+ginputw）
+   - 脚本内部先拷贝到 ASCII 临时路径再喂 katago.exe（导出器不认非 ASCII 路径）；路径全部由参数传入，调用方中文路径无碍。
+
+   **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，现同时替换 `libkatago.so` 与 `libtensorflowlite.so`（内置带 C API 的 LiteRT 运行时，tflite 分支不再依赖会被清掉的外部文件））。
+
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
