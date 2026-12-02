@@ -2118,6 +2118,18 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    **结论：f16 batch1 即为本路线速度上限 = 官方 1.5×（32.9 vs 21.8 nnEval/s），满足原始需求"不低于原版"**。batch 提速需换栈：
    ① 接受现状（推荐，需求已达标）；② QNN 后端直连（QNN HTP 原生 batch API = 挂起的"QNN 后端链路测试"，以天计）；③ 多流 batch1 重叠（HTP 可能内部串行，收益不确定）。
 
+   **数据更正（2026-12-02）**：K90PM 上"原版320"是软件界面控盘计算的显示值，**不准确**；benchmark 实测原版 = **65 v/s**。我方同机80（nnEval/s 口径需对齐后再比较）。
+
+   **QNN 直连试验（2026-12-02 上午）**：
+
+   - **关卡1 正确性：PASSED** —— qnn-onnx-converter → 手动模型库 → qnn CPU 后端，空盘 value 与 ONNX Runtime **逐位一致** `[-0.298,0.453,-5.064]`、policy top5 与 f16 参考全同。
+   - 关键坑（已实证）：
+     - `qnn-net-run`（旧）与 `qairt-net-run`（新）接口不兼容：QairtHtp 导出 `QairtInterface_getInterface`，旧 runner 找 `QnnInterface_getProviders` → "Function is unavailable"；新 runner 只收 `--input_dlc` / `--input_context_binary`，**不收 model .so**。
+     - **qnn-onnx-converter 强制 NHWC 输入**（cpp 内 `dims={1,19,19,22}` 无视 NCHW `-d`）——喂 NCHW 数据 = 尺寸相同、静默错位、输出全乱；必须喂 NHWC 原始 dump。
+     - 模型库 Windows 路径三连坑：缺 ClangCL 工具集（生成器硬编码 `-T ClangCL`，已打补丁去掉）；转换产物 line14 硬写 `__attribute__((visibility))`（MSVC 不认，替换 `__declspec(dllexport)`）；llvm-objcopy 无 COFF 输出 → 用 SDK 自带 `object-generator.exe`。
+   - **batch 经 SystemDlc 在 QNN 运行时下复测：与 SNPE 完全同构的天花板** —— b1✓(200行/40.8s) b2✓(188s/10行,编译主导) b4✗(600s超时) → **batch≥4 的墙在 HTP 层，两个封装都翻不过**；`.serialized` 原生 context binary 路线继续验证中。
+   - 计划：QNN 直连 20b（b20c256x2）在测试机 benchmark，对比 BadukAI 内置 20b 原版（原版引擎+原版权重）速度；随后 TF3-b11 同样对比。
+
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
    "看不见差异"的途径）③接受9.8（int8 percentile25.3 v/s 已≥官方24.5）。   下一步选项：①拿到 QAIRT2.39 重转验证（决定性）②向 BadukAI/社区要转换配方或 ONNX
