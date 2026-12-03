@@ -44,7 +44,9 @@ $env:QNN_SDK_ROOT = $QnnSdk
 $env:PYTHONIOENCODING = "utf-8"
 $env:TF_CPP_MIN_LOG_LEVEL = "3"
 $conv = "$QnnSdk\bin\x86_64-windows-msvc\snpe-onnx-to-dlc"
-$tmp = Join-Path $env:TEMP "kquant"
+# ASCII work dir on a data drive: the katago exporter cannot write under the
+# user Temp path on some machines (permission), and inputs must be ASCII anyway.
+$tmp = "D:\DS\_tmp\kquant"
 New-Item -ItemType Directory -Force -Path $tmp, $OutDir | Out-Null
 $out5 = @("--out_node","OutputPolicyPass","--out_node","OutputPolicy","--out_node","OutputValue",
           "--out_node","OutputScoreValue","--out_node","OutputOwnership")

@@ -484,6 +484,20 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     keys.push_back("htp_use_fold_relu");
     vals.push_back(optBuf[4].c_str());
   }
+  // 默认启用 HTP 上下文缓存：QNN delegate 首次要全量编译 HTP 图（分钟级，
+  // 用户看到的就是"卡在初始化"），之后 RESTORE 模式秒开。缓存落在模型目录的
+  // 上一级（App 的 files 目录，模型重新导入不会清掉它）；KATAGO_QNN_CACHE
+  // 显式设置时仍以其为准。
+  if (getenv("KATAGO_QNN_CACHE") == nullptr) {
+    const std::string modelDir = dirOf(graphPath);
+    const std::string cacheDir = dirOf(modelDir);
+    if (!cacheDir.empty() && cacheDir != modelDir) {
+      optBuf[3] = cacheDir;
+      keys.push_back("cache_dir");
+      vals.push_back(optBuf[3].c_str());
+      fprintf(stderr, "LiteRT: delegate cache_dir=%s\n", cacheDir.c_str());
+    }
+  }
   // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
   // 测量；默认仍是 QnnTFLiteDelegate。
