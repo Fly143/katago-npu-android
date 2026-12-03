@@ -485,12 +485,15 @@ QNN/SNPE 初始化之前跑。注意 **Android 不允许从 App 私有数据目�
 合计 80.072  249174    85372
 ```
 
-**自研量化 b20 全 int8 实测（K90 Pro Max / HTP v81 / App 内）**：
+**自研量化 b20 全 int8 实测（K90 Pro Max / 骁龙 8 Elite Gen 5 / HTP v81 / App 内）**：
 用本仓库管线转出的 `b20c256x2` 全 int8（22.7MB，int8 权重+激活、float32 IO）在 App 里
 10 秒分析约 **25000 visits → ≈2500 v/s**（空盘，单 NN 线程，QNN delegate 缓存已生效）。
-对照：同一份权重在测试机（SM8550 / v73）上用早先的 dynamic-range 版（fp32 激活）只有
-1366 v/s，而 dynamic-range 版在 K90 上数值错误——**全 int8 是唯一在 v81 上既正确又快的形态**。
 首启会编译一次 HTP 图（`cache_dir` 默认开，落在模型目录上一级），之后 RESTORE 秒开。
+
+> 注意：上面 SM8550 那组数（2018/3112 v/s）来自**另一台设备**（小米 13 Pro / 骁龙 8 Gen 2 /
+> v73）配 App 内置 20b；本组 2500 v/s 是 K90 Pro Max + 自研 int8，**两台机器、两代 HTP、
+> 两种模型格式，不能直接横比**。可比的是同一台 K90 上：早先的 dynamic-range 版（fp32 激活）
+> 数值错误无法用，全 int8 版既正确又达到 ~2500 v/s——**在 v81 上全 int8 是唯一可行形态**。
 
 **怎么读这些数**：
 
