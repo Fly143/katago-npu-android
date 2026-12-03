@@ -2171,7 +2171,15 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - `program/setup.cpp`：编译了 Eigen 后端时，若配置显式给了 `numNNServerThreadsPerModel` 则必须优先采用（此前走 Eigen 分支按搜索线程数=8 建 8 个 NN 线程，每个线程各建一套 LiteRT+QNN delegate 并重复编译 HTP 图，表现为启动慢/推理抢占）。
    - `neuralnet/litertbackend.cpp`：QNN delegate 默认开 `cache_dir`（缓存落模型目录上一级，App 的 files 目录不会被模型导入清掉）；首次启动编译一次，之后 RESTORE 秒开。
 
-   **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
+      **int8 dlc（SNPE 量化）实验记录（2026-12-04，未定稿）**：
+   - 正确流程：`snpe-onnx-to-dlc` 出 **float32** dlc（fp16 dlc 喂量化器会 0xC0000005 崩溃）→ `snpe-dlc-quant --input_dlc <f32.dlc> --input_list <calib.txt> --output_dlc <i8.dlc>`。
+   - `calib.txt` 每行 = 一个样本的三份 raw，**顺序必须与 dlc 的输入张量序一致**（用 `snpe-dlc-info` 的 tensor 表确认；本模型是 **mask → spatial → global**，写成 spatial 开头会报 `populateInputTensorFromFiles failed`）。
+   - 结果：b11 340MB(f32) → **86MB(int8)**，选点排序正确，但**价值头退化严重**（胜率 33% → 89%~92%，scoreMean 也从 -0.9 变 +8~+10）。数据来自同机 fp16/int8 CLI 对照（测试机 SM8550，同一 62 盘校准集）。
+   - 已排除：校准方法（min-max/mse 都退化）、对称量化（`--act_quantizer_schema=symmetric` 在 HTP 上 QNN_GRAPH_ERROR_INVALID_TENSOR 崩溃）、引擎反量化公式（unsigned stepFor0 = -min/step 与 dlc 编码一致，fp16 同路径正常）。
+   - 结论：**校准集太小/太单一**（62 盘基本都在开局附近）导致价值头激活范围估计失准。下一步需要 >500 盘、覆盖开中残局与各种胜负差距的真实局面 dump 再重量化；在此之前 dlc 交付用 **fp16**（已验证），新机型（如 K90 / v81）用 **tflite int8**（已验证，b20 实测 ≈2500 v/s）。
+   - 参考样本：用户提供的 `Weight-Internet-28B-11165`（zip 内 = 主干-only int8 dlc + 902KB 侧车，版本 20015，原作者用 `snpe-tensorflow-to-dlc` + `qairt-quantizer act_bitwidth=8`）——那是主干+头部拆分的另一套引擎设计，我们的 dlc 路径要求完整网络5输出，无法直接加载（实测 `SNPE stub parse failed`）。
+
+**打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
 
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
