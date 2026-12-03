@@ -36,11 +36,37 @@ def describe(it):
     return desc
 
 
-def expected_order(desc):
-    """Return old->new position mapping for the canonical KataGo order.
+def name_index(name):
+    """Position of a graph-output tensor in the original export's output list.
 
-    canonical: scalar(1), hxw(19x19), 3-vector, 4-vector, hxw(19x19)
+    onnx2tf/TOCO keep the saved-model output index in the tensor name:
+      PartitionedCall:3  -> 3
+      Identity_2         -> 2   (Identity itself -> 0)
+    The int8 converter may shuffle the *order* of subgraph outputs while
+    keeping these names, so sorting by the embedded index restores the
+    canonical order without guessing from shapes.
     """
+    import re
+    m = re.search(r":(\d+)$", name)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"_(\d+)$", name)
+    if m:
+        return int(m.group(1))
+    if name.endswith("Identity"):
+        return 0
+    return None
+
+
+def expected_order(desc):
+    """Return new order (old positions) for the canonical KataGo order.
+
+    Prefer the index embedded in tensor names; fall back to the shape
+    heuristic (scalar, 19x19, three, four, 19x19).
+    """
+    idx = [name_index(n) for n, _, _ in desc]
+    if all(i is not None for i in idx) and len(set(idx)) == len(idx):
+        return sorted(range(len(desc)), key=lambda p: idx[p])
     by_kind = {"scalar": [], "hw": [], "three": [], "four": []}
     for i, (name, shp, elems) in enumerate(desc):
         if elems == 1:
@@ -56,7 +82,6 @@ def expected_order(desc):
     if not (len(by_kind["scalar"]) == 1 and len(by_kind["hw"]) >= 1
             and len(by_kind["three"]) == 1 and len(by_kind["four"]) == 1):
         return None
-    # hw[0] = policy (comes before ownership in canonical order)
     return [by_kind["scalar"][0], by_kind["hw"][0],
             by_kind["three"][0], by_kind["four"][0], by_kind["hw"][1]]
 
