@@ -38,6 +38,16 @@ OUTPUT_ORDER = [
     "OutputOwnership",
 ]
 
+# snpe-onnx-to-dlc fuses the Add-bias into the convolution that feeds it, so the
+# layer the dlc actually exposes is named after the CONV, not the bias node our
+# ONNX walk finds. Without this mapping SNPE rejects the build with
+# "Output Op [model.value_head.bias_valuehead] doesn't exist" and the engine
+# falls back to Eigen (then crashes for want of an Eigen model).
+FUSED_LAYER_NAMES = {
+    "model.value_head.bias_valuehead": "model.value_head.linear_valuehead",
+    "model.value_head.bias_miscvaluehead": "model.value_head.linear_miscvaluehead",
+}
+
 
 def producer_of(graph, tensor_name, depth=0):
     """Node that produces tensor_name; Identity chains are followed."""
@@ -91,7 +101,7 @@ def main() -> None:
         node = producer_of(g, out_name)
         if node is None:
             raise SystemExit("no producer for %s" % out_name)
-        layers.append(node.name or node.output[0])
+        layers.append(FUSED_LAYER_NAMES.get(node.name or node.output[0], node.name or node.output[0]))
         shp = shape_of(g, out_name)
         if not shp:
             raise SystemExit("no shape for %s" % out_name)
