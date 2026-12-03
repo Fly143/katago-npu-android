@@ -504,7 +504,11 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   const bool useNnApi = getenv("KATAGO_EXEC") != nullptr && strcmp(getenv("KATAGO_EXEC"), "nnapi") == 0;
   // KATAGO_NO_DELEGATE=1: 不挂任何 delegate，纯 TFLite CPU。用来区分
   // "模型本身坏了" 和 "delegate + 图分区有问题" —— 两者报的错很像。
-  const bool noDelegate = getenv("KATAGO_NO_DELEGATE") != nullptr;
+  // 另外支持模型目录放一个 no_delegate.marker 文件来按模型切换（App 里没法
+  // 注入环境变量，这样不用重打包就能做 CPU 对照实验）。
+  const bool noDelegate = getenv("KATAGO_NO_DELEGATE") != nullptr ||
+                          fileExists(dirOf(graphPath) + "/no_delegate.marker") ||
+                          fileExists(dirOf(dirOf(graphPath)) + "/no_delegate.marker");
   if (noDelegate) {
     ctx->tfDelegate = nullptr;
     fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + 纯 CPU（KATAGO_NO_DELEGATE=1）\n");

@@ -193,8 +193,14 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
     int numNNServerThreadsPerModel =
       cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel",1,1024) : 1;
 #else
-    cfg.markAllKeysUsedWithPrefix("numNNServerThreadsPerModel");
+    // Eigen is compiled in, but this build also carries the NPU backends (hybrid
+    // LiteRT/SNPE). For those, several NN server threads mean several SDK contexts
+    // and delegates on the same HTP, which recompiles the graph per thread and
+    // contends for the DSP. If the user spelled out numNNServerThreadsPerModel,
+    // honor it; only fall back to the Eigen thread heuristic otherwise.
+    cfg.markAllKeysUsedWithPrefix("numEigenThreadsPerModel");
     int numNNServerThreadsPerModel =
+      cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel",1,1024) :
       cfg.contains("numEigenThreadsPerModel") ? cfg.getInt("numEigenThreadsPerModel",1,1024) :
       computeDefaultEigenBackendThreads(expectedConcurrentEvals,logger);
 #endif

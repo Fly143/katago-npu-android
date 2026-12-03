@@ -2143,15 +2143,25 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 
    **量化管线复现（分发后可直接跑通）**——仓库 `scripts/`：
 
-   1. **校准数据**：`python scripts/make_calibration.py --dumps <dump目录> --out <calib目录>`（输入为 `spatial_*.raw / global_*.raw / mask_*.raw` 的真实局面 dump，输出 sp/gl/mk 的 npy 与按通道 mean/std）
-   2. **批量转换**：`powershell -File scripts/quantize.ps1 -Mode dlc|tflite -InDir <权重目录> -OutDir <输出目录> [-CalibDir <calib目录>] [-Board19]`
+   1. **校准数据**：`python scripts/make_calibration.py --dumps <dump目录> --out <calib目录>`
+      （输入为 `spatial_*.raw / global_*.raw / mask_*.raw` 的真实局面 dump，输出 sp/gl/mk 的 npy 与按通道 mean/std）
+   2. **批量转换**：`powershell -File scripts/quantize.ps1 -Mode dlc|tflite -InDir <权重目录> -OutDir <输出目录> [-CalibDir <calib目录>] [-Board 19]`
       - `dlc` → `<名字>_f16.dlc`（fp16，`snpe-onnx-to-dlc --float_bitwidth16`）
-      - `tflite` → `<名字>_int8.tflite`（fp32 头 + int8 权重，`onnx2tf -oiqt` 动态范围量化）
-      - 依赖：QAIRT SDK2.51（`-QnnSdk`）、两个 python 环境（`-PySnpe` 装 onnx/protobuf、`-PyTf` 装 onnx2tf+tensorflow）、本仓库编译出的 `katago.exe`（dumponnx 导出器）
-   3. **配对存根**（App 分发用）：`make_snpe_stub.py`（dlc 锚，纯元数据）/ `make_stub.py <真实bin.gz> <输出>`（tflite 锚，真头+ginputw）
+      - `tflite` → `<名字>_i8.tflite` + `<名字>_i8.bin.gz` 存根（**全 int8**：int8 权重+int8 激活，float32 输入输出）
+      - 依赖：QAIRT SDK2.51（`-QnnSdk`）、两个 python 环境（`-PySnpe` 装 onnx/onnxruntime/protobuf、`-PyTf` 装 onnx2tf+tensorflow 2.16+）、本仓库编译出的 `katago.exe`（dumponnx 导出器）
+   3. tflite 模式内部四步（全部踩过坑，照做即可）：
+      a. `flatten_global_input.py`：把 ONNX 的 `InputGlobal` 从 `[batch,19,1,1]` 改成 `[batch,19]`，全局投影由 Conv1x1 改成 MatMul。否则量化器的内部模型会把 NCHW 的 `[N,19,1,1]` 当 NHWC 读成 C=1，直接 `conv.cc: input_channel % filter_input_channel != 0 (1 != 0)` 失败。
+      b. `quantize_tflite_int8.py --cind-raw`：用 onnx2tf `-oiqt` 做全 int8。校准数组必须**已经是 NHWC 布局**（onnx2tf 把数组原样喂给 NHWC 模型，传 NCHW 会在 conv prepare 报 `19 % ...` 失败），且**归一化必须是单位映射（mean 0 / std 1）**——网络吃原始特征（棋子 ±1、mask 0/1），按 mean/std 归一化会把 mask（std≈1e-6）放大到 1e6，量化图里的 DIV 会被量化成 0 而 invoke 失败/输出 NaN。
+      c. `reorder_tflite_outputs.py`：int8 转换会重排图输出（`PartitionedCall:*` 顺序不稳定），而引擎按位置解读，必须把输出顺序恢复成规范序 `[policyPass, policy, value, scoreValue, ownership]`（float/fp16 转换一般已是规范序，脚本用形状自动识别，`--order` 可手工指定）。
+      d. `make_snpe_stub.py`：tflite 分支的 `.bin.gz` 必须用**纯元数据存根（约 86 字节）**。用 `make_stub.py`（带 ginputw + 头部权重的拆分存根）会让引擎判定为“主干+头部拆分”格式、用存根里的头部权重重算头部，与全头 tflite 冲突 → 选点全错。
    - 脚本内部先拷贝到 ASCII 临时路径再喂 katago.exe（导出器不认非 ASCII 路径）；路径全部由参数传入，调用方中文路径无碍。
+   - 已验证产物：b20c256x2 全 int8 = 22.7MB，PC 端与 ORT 浮点基准对拍 policy top5 一致（量化误差 ~0.3 logit），K90 Pro Max 上 App 内选点 Q16/D16 星位、胜率 ~40%，无 NaN。
 
-   **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，现同时替换 `libkatago.so` 与 `libtensorflowlite.so`（内置带 C API 的 LiteRT 运行时，tflite 分支不再依赖会被清掉的外部文件））。
+   **引擎侧两个配套修复**（同批，缺一不可）：
+   - `program/setup.cpp`：编译了 Eigen 后端时，若配置显式给了 `numNNServerThreadsPerModel` 则必须优先采用（此前走 Eigen 分支按搜索线程数=8 建 8 个 NN 线程，每个线程各建一套 LiteRT+QNN delegate 并重复编译 HTP 图，表现为启动慢/推理抢占）。
+   - `neuralnet/litertbackend.cpp`：QNN delegate 默认开 `cache_dir`（缓存落模型目录上一级，App 的 files 目录不会被模型导入清掉）；首次启动编译一次，之后 RESTORE 秒开。
+
+   **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
 
    剩余选项：①QNN 后端链路测试（qnn-onnx-converter→context binary→qnn-net-run，
    验证是否 SNPE 前端特有）②向 BadukAI(aki65) 索取 ONNX/导出配方（唯一能看见
