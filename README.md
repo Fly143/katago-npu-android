@@ -2172,12 +2172,12 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - `neuralnet/litertbackend.cpp`：QNN delegate 默认开 `cache_dir`（缓存落模型目录上一级，App 的 files 目录不会被模型导入清掉）；首次启动编译一次，之后 RESTORE 秒开。
 
       **int8 dlc（SNPE 量化）实验记录（2026-12-04，未定稿）**：
-   - 正确流程：`snpe-onnx-to-dlc` 出 **float32** dlc（fp16 dlc 喂量化器会 0xC0000005 崩溃）→ `snpe-dlc-quant --input_dlc <f32.dlc> --input_list <calib.txt> --output_dlc <i8.dlc>`。
-   - `calib.txt` 每行 = 一个样本的三份 raw，**顺序必须与 dlc 的输入张量序一致**（用 `snpe-dlc-info` 的 tensor 表确认；本模型是 **mask → spatial → global**，写成 spatial 开头会报 `populateInputTensorFromFiles failed`）。
-   - 结果：b11 340MB(f32) → **86MB(int8)**，选点排序正确，但**价值头退化严重**（胜率 33% → 89%~92%，scoreMean 也从 -0.9 变 +8~+10）。数据来自同机 fp16/int8 CLI 对照（测试机 SM8550，同一 62 盘校准集）。
-   - 已排除：校准方法（min-max/mse 都退化）、对称量化（`--act_quantizer_schema=symmetric` 在 HTP 上 QNN_GRAPH_ERROR_INVALID_TENSOR 崩溃）、引擎反量化公式（unsigned stepFor0 = -min/step 与 dlc 编码一致，fp16 同路径正常）。
-   - 结论：**校准集太小/太单一**（62 盘基本都在开局附近）导致价值头激活范围估计失准。下一步需要 >500 盘、覆盖开中残局与各种胜负差距的真实局面 dump 再重量化；在此之前 dlc 交付用 **fp16**（已验证），新机型（如 K90 / v81）用 **tflite int8**（已验证，b20 实测 ≈2500 v/s）。
-   - 参考样本：用户提供的 `Weight-Internet-28B-11165`（zip 内 = 主干-only int8 dlc + 902KB 侧车，版本 20015，原作者用 `snpe-tensorflow-to-dlc` + `qairt-quantizer act_bitwidth=8`）——那是主干+头部拆分的另一套引擎设计，我们的 dlc 路径要求完整网络5输出，无法直接加载（实测 `SNPE stub parse failed`）。
+   - **🎯 校准布局 bug（当天定位）**：`KATAGO_DUMP_INPUTS` dump 出的 spatial 是 **NCHW**，而 SNPE dlc 输入声明为 **NHWC**（1,19,19,22）。把 dump 直接喂量化器 = 校准器看到转置特征 → 激活范围全错 → 价值头崩溃（胜率 33%→89%+、output 范围变成 ±600）。**校准集必须先把 spatial 转成 NHWC**（raw 文件转置或 npy `transpose(0,2,3,1)`）。修复后 PC 验证：int8 与 float32 的 OutputValue 差 <0.1、policy maxdiff≈1.2、胜率 0.725 vs 0.744。tflite 线此前已转置所以无此问题。
+   - 正确流程：`snpe-onnx-to-dlc` 出 **float32** dlc（fp16 dlc 喂量化器会 0xC0000005 崩溃）→ `snpe-dlc-quant 或 qairt-quantizer --input_dlc <f32.dlc> --input_list <calib_nhwc.txt> --output_dlc <i8.dlc>`。
+   - `calib.txt` 每行 = 一个样本的三份 raw，**顺序必须与 dlc 的输入张量序一致**（`snpe-dlc-info` 的 tensor 表：本模型 **mask → spatial → global**；顺序错会报 `populateInputTensorFromFiles failed`）。
+   - **设备侧 HTP 执行仍挂起**：GPU/CPU runtime 数值正常（PC 验证 ✓），但 v73/v81 的 HTP 上在线执行 int8 dlc 时 NN 评估**挂起**（5 分钟无任何输出、不报错）；离线 `snpe-dlc-graph-prepare` 缓存方案在 v73 对 b11 有效（113 v/s）但 b18 缓存校验失败、K90（sm8850）缓存被拒。SNPE2.51 对这批 int8 dlc 的 HTP 在线支持存疑 → 需换 QAIRT 版本或改纯 QNN context binary 路线。**在此之前 dlc 交付用 fp16**（已验证），新机型用 **tflite int8**（已验证，b20 ≈2500 v/s）。
+   - 参考样本：用户提供的 `Weight-Internet-28B-11165`（zip 内 = 主干-only int8 dlc + 902KB 侧车，版本 20015，原作者用 `snpe-tensorflow-to-dlc` + `qairt-quantizer act_bitwidth=8`）——主干+头部拆分的另一套引擎设计，我们的 dlc 路径要求完整网络5输出，无法直接加载（`SNPE stub parse failed`）。
+   - **komi 支持**：tflite int8 输入为 float32 → komi 不受量化限制（受引擎 ±(面积+1) 限幅与模型训练分布约束）；int8 dlc 的 `InputGlobal` 量化范围是校准集决定的（实测 [0,0.5]，引擎 komi 特征 = komi/15）→ **komi ≤ 7.5 才在范围内**，更大的 komi 会被截断。
 
 **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
 
