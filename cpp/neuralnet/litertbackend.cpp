@@ -964,6 +964,14 @@ void* makeThreadInterp(ComputeContext* ctx, void* model) {
   const auto key = std::make_pair(ctx, model);
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
+  // 创建期必须串行：所有 NN 线程会在启动时同时进来，而每个 delegate 都要
+  // 编译/恢复同一份 HTP 图缓存（cache_dir 指向同一目录）。并发创建会让冷缓存
+  // 的编译互相踩，部分线程拿到失败的 delegate 就整体回退 CPU（实测原版 trunk
+  // 模型从 1600 掉到个位数 evals/s）。创建是一次性的，串行不影响推理期并行。
+  static std::mutex createMutex;
+  std::lock_guard<std::mutex> createLock(createMutex);
+  it = cache.find(key);
+  if (it != cache.end()) return it->second;
   auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
   void* opts = api->OptionsCreate();
   std::vector<const char*> kp, vp;
