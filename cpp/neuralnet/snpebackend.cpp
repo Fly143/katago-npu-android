@@ -1454,6 +1454,46 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         }
       }
     }
+    // 一次性诊断输出：int8 dlc 在 HTP 上数值不对，而 PC 的 CPU runtime 正常，
+    // 差别只能从「设备实际返回的原始码值」看出来。前几个 NN 线程的第一次 eval
+    // 会把每个输出层前 8 个原始字节、本引擎的转换结果、以及 min/step/stepFor0/
+    // 符号约定打进 stderr（App 把引擎 stderr 收进日志）。
+    {
+      static std::atomic<int> dumped{0};
+      if (dumped.fetch_add(1) < 8) {
+        // 同时写 stderr 和文件：App 的日志界面不一定保存我们的 fprintf。作用域
+        // 存储下 app 不能写 /storage/emulated/0 根目录，所以按优先级试：应用私有
+        // 目录（引擎以 app uid 运行，一定可写，adb root 可读）→ /data/local/tmp
+        // （测试机 su 场景）→ 公共目录（有 MANAGE_EXTERNAL_STORAGE 时能成）。
+        FILE* df = fopen("/data/data/net.kir.baduk_ai/files/app/kt_snpe_dump.txt", "a");
+        if (df == nullptr) df = fopen("/data/local/tmp/kt_snpe_dump.txt", "a");
+        if (df == nullptr) df = fopen("/storage/emulated/0/kt_snpe_dump.txt", "a");
+        for (size_t ii = 0; ii < computeHandle->outputLayers.size(); ii++) {
+          const LayerInfo& li = computeHandle->outputLayers[ii];
+          if (li.elementSize != 1) continue;
+          for (int pass = 0; pass < 2; pass++) {
+            FILE* out = (pass == 0) ? stderr : df;
+            if (out == nullptr) continue;
+            fprintf(out, "SNPE-DUMP layer=%s count=%d min=%.6f step=%.6f stepFor0=%ld "
+                    "signed=%d rawbytes=",
+                    li.name.c_str(), (int)li.count, (double)li.min, (double)li.step,
+                    (long)li.stepFor0, li.tfSigned ? 1 : 0);
+            const size_t n = li.count < 8 ? li.count : 8;
+            for (size_t k = 0; k < n; k++)
+              fprintf(out, "%d%s", (int)computeHandle->ioOutQ[ii][k], k + 1 < n ? "," : "");
+            fprintf(out, " converted=");
+            for (size_t k = 0; k < n; k++) {
+              const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[ii][k]
+                                           : (int)computeHandle->ioOutQ[ii][k];
+              fprintf(out, "%.4f%s", (double)((code - li.stepFor0) * li.step),
+                      k + 1 < n ? "," : "");
+            }
+            fprintf(out, "\n");
+          }
+        }
+        if (df != nullptr) fclose(df);
+      }
+    }
     tPostEnd = snpeClk::now();
 
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --

@@ -94,12 +94,6 @@ struct ComputeContext {
   void* tfDelegate = nullptr; // TfLiteDelegate*
   void* tfLib = nullptr;      // dlopen 原生 libtensorflowlite.so 的句柄
 
-  // 为了给每个 NN 线程再造一个解释器，需要把这些创建参数留在 context 上。
-  std::vector<std::string> delKeys;
-  std::vector<std::string> delVals;
-  int tfThreads = 4;
-  int execKind = 0;  // 0=noDelegate 1=napi 2=qnn delegate
-
   // 可选的免掩码快图（<base>_maskless.tflite）。满盘时主图里 43 个掩码乘法全是
   // 恒等变换（mask 全 1），跳过它们 invoke 0.95 -> 0.81ms；小棋盘仍走主图，
   // 数值逐位一致。文件不存在就保持单图行为。
@@ -150,14 +144,6 @@ struct BufferSlot {
 
 struct ComputeHandle {
   ComputeContext* context = nullptr;
-
-  // 本线程自己的 TFLite interpreter（原版引擎每个 NN 线程一份）。
-  // 之前所有线程共用 context->tfInterp，张量内存也是共享的，所以 getOutput 必须
-  // 用一把全局锁把「写输入→invoke→读输出」串起来，NPU 推断和 CPU 头部因此完全
-  // 串行（实测拆分模型卡在 1600 evals/s，而原版同一模型 2800）。改成每线程一个
-  // 解释器后张量互不相干，锁可以整个去掉，NPU 与头部自然流水线重叠。
-  void* interp = nullptr;      // TfLiteInterpreter*
-  void* interpFast = nullptr;  // TfLiteInterpreter*（可选的无 mask 快图）
 
   int nnXLen = 0;
   int nnYLen = 0;

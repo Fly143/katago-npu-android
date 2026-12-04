@@ -203,6 +203,22 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
       cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel",1,1024) :
       cfg.contains("numEigenThreadsPerModel") ? cfg.getInt("numEigenThreadsPerModel",1,1024) :
       computeDefaultEigenBackendThreads(expectedConcurrentEvals,logger);
+
+    // App 的 gtp.cfg 把 numNNServerThreadsPerModel 定死为 1，所有评估因此完全串行
+    // （吞吐 = 1/单次延迟），NPU 推断与 CPU 头部无法跨线程重叠。在公共目录放一个
+    // 整数文件即可覆盖（引擎以 app uid 运行，能读 /storage/emulated/0），用于做
+    // 1/2/4 线程 A/B，不必重打包。
+    {
+      FILE* tf = fopen("/storage/emulated/0/kt_nn_threads", "r");
+      if (tf != nullptr) {
+        int v = 0;
+        if (fscanf(tf, "%d", &v) == 1 && v >= 1 && v <= 32) {
+          numNNServerThreadsPerModel = v;
+          logger.write("numNNServerThreadsPerModel overridden by /storage/emulated/0/kt_nn_threads = " + Global::intToString(v));
+        }
+        fclose(tf);
+      }
+    }
 #endif
 
     vector<int> gpuIdxByServerThread;
