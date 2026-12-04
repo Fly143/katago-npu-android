@@ -2181,6 +2181,11 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - **tflite int8 校准集配方（2026-12-04 定稿）**：**83 个开局局面 + 313 个中盘局面**（`--min-move 10 --max-move 120`）的混合集是当前最优。全用开局（原 83 盘）→ 价值头范围偏窄但开局准、选点略偏；全用中盘/残局 → 激活范围被拉宽，空盘价值偏移（胜率 40%→62%）。混合后 PC 实测：VALUE [2.027,2.385,-4.293] vs float32 [2.024,2.444,-4.389]，胜率 **0.411 vs 0.396**，选点前二一致（D16/Q16）。生成器：`scripts/make_calib_gtp.py --min-move/--max-move`。
    - **设备验证（2026-12-04）**：混合校准版 b20（`_i8mx`）在 K90 上实测**胜率/选点正确**，与 PC 参考一致。tflite int8 主线（b10/b15/b20/b40/b60 全部混合校准）交付完成，`newfolder\\3\\` 为最终产物。
 - **今天回退掉的性能实验**：给每个 NN 线程建独立 TFLite interpreter + QNN delegate 会让 delegate 创建失败（QNN 是进程级单例），失败的线程静默回退 CPU，int8 图上 CPU DIV 内核直接断言崩溃（`data[i] != zero_point`），原版 trunk 模型也从 1600 掉到个位数 evals/s。litert 后端已恢复「共享 interpreter + runMutex」（e41bdfd0）。App 的 `gtp.cfg` 里 `numNNServerThreadsPerModel = 1`，本来也没有并行度可用。
+- **🎯 拆分模式的正确导出方法（2026-12-05 设备验证通过）**：截断点必须取**带 mask 的**完整图里 trunk/norm **之前**的张量，即 `b20_g2.onnx` 里的 `rconv20/281`（产出 `trunk/norm/scale` 的那个 Add）。
+  - ❌ **不能用 `--require-exact-nnlen`（maskless 图）**：maskless 导出的 trunk 激活值本身就与完整模型不等价（实测 max=3.3 vs 正确的 26.6），加上 norm 后喂头算出的 value 是 [-10, 20, -10] 这种垃圾。设备表现：winrate 0.9999、scoreMean 353。
+  - ✅ 正确链路：`export_trunk_onnx.py --onnx b20_g2.onnx --trunk-output rconv20/281` → `quantize_tflite_int8.py`（InputGlobal 已是 rank2，flatten 会跳过）→ int8 tflite + `make_stub.py` 存根。PC 验证 value/policy/pass 与完整模型**逐位一致**；设备实测选点 D16/Q4/D4/Q16、胜率 38.9%、目差 -0.9，全部正确。
+  - 截断点的定位方法：在 ONNX 里找 p1/g1/v1 三个头的共同输入（`trunk/tip/mask/285`），再往上找它的 producer 链直到 `trunk/norm/scale` 的输入（即 norm 之前那一层）。
+  - 引擎侧无需改动：`computeNNHead` 自己做 NHWC→CHW 转置 + trunk/norm(BN)+ReLU + 头部计算，实测与完整模型一致（存根权重、norm 参数 scale=1/beta 与 ONNX 初值逐位吻合）。
 - **拆分方案（储备优化）**：`scripts/export_trunk_onnx.py` 把 ONNX 截断到 trunk 输出（p1/g1/v1 共用张量，如 `trunk/tip/mask/285`），int8 量化后与带头部权重的 `.bin.gz` 存根配对；引擎 split 路径（`litertbackend hasHead` / `computeNNHead`，`KATAGO_HEAD_DUMP` 可导出 trunk 特征调试）在 NPU 跑 trunk、C++ float32 算头——原版结构，价值头完全不经过量化。
 
 **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
