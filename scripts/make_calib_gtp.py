@@ -55,6 +55,8 @@ def main() -> None:
     ap.add_argument("--every", type=int, default=12)
     ap.add_argument("--max-positions", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--min-move", type=int, default=10)
+    ap.add_argument("--max-move", type=int, default=120)
     args = ap.parse_args()
 
     files = []
@@ -83,7 +85,7 @@ def main() -> None:
         for idx, (color, co) in enumerate(moves):
             gtp_co = to_gtp(co)
             lines.append("play %s %s" % ("B" if color == "B" else "W", gtp_co))
-            if idx >= 8 and idx % args.every == 0:
+            if args.min_move <= idx <= args.max_move and idx % args.every == 0:
                 lines.append("kata-raw-nn 0")
                 positions += 1
                 if positions >= args.max_positions:
