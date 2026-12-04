@@ -957,6 +957,40 @@ void freeComputeContext(ComputeContext* computeContext) {
   delete computeContext;
 }
 
+// 每个 NN server 线程一份 interpreter + delegate（原版引擎的架构）。
+// 用 (context, model) 作键缓存：同一个线程对主图和快图各建一份。
+void* makeThreadInterp(ComputeContext* ctx, void* model) {
+  static thread_local std::map<std::pair<ComputeContext*, void*>, void*> cache;
+  const auto key = std::make_pair(ctx, model);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
+  void* opts = api->OptionsCreate();
+  std::vector<const char*> kp, vp;
+  for (size_t i = 0; i < ctx->delKeys.size(); i++) {
+    kp.push_back(ctx->delKeys[i].c_str());
+    vp.push_back(ctx->delVals[i].c_str());
+  }
+  if (ctx->execKind == 2) {
+    void* del = api->PluginCreateDelegate(kp.data(), vp.data(), kp.size());
+    if (del != nullptr) api->OptionsAddDelegate(opts, del);
+  } else if (ctx->execKind == 1 && api->OptionsSetUseNNAPI != nullptr) {
+    api->OptionsSetUseNNAPI(opts, true);
+  }
+  api->OptionsSetNumThreads(opts, ctx->tfThreads);
+  if (getenv("KATAGO_NO_XNNPACK") != nullptr && api->OptionsSetUseXNNPACK != nullptr) {
+    api->OptionsSetUseXNNPACK(opts, false);
+  }
+  void* interp = api->InterpCreate(model, opts);
+  if (interp == nullptr) return nullptr;
+  if (api->AllocateTensors(interp) != 0) {
+    if (api->InterpDelete != nullptr) api->InterpDelete(interp);
+    return nullptr;
+  }
+  cache[key] = interp;
+  return interp;
+}
+
 ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* loadedModel, Logger* logger,
                                    int maxBatchSize, bool requireExactNNLen, bool inputsUseNHWC,
                                    int gpuIdxForThisThread, int serverThreadIdx) {
@@ -972,6 +1006,15 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 
   auto h = std::make_unique<ComputeHandle>();
   h->context = context;
+  // 本线程自己的解释器（主图 + 可选快图），与原版引擎一致：每线程一份，
+  // 张量内存互不相干，getOutput 不再需要全局串行锁。
+  h->interp = makeThreadInterp(context, context->tfModel);
+  if (h->interp == nullptr) {
+    throw std::runtime_error("LiteRT: per-thread interpreter creation failed");
+  }
+  if (context->tfModelFast != nullptr) {
+    h->interpFast = makeThreadInterp(context, context->tfModelFast);
+  }
   // ModelDesc does not carry the board size; it is a per-call parameter of
   // createComputeContext, so the context is where it lives.
   h->nnXLen = context->nnXLen;
@@ -1004,7 +1047,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   // 输入张量：个数与视图都从 interpreter 取（同一个 .tflite，顺序稳定）。
   {
     auto* tfApi = reinterpret_cast<TfApi*>(context->tfApi);
-    const int numInputs = (int)tfApi->GetInCount(context->tfInterp);
+    const int numInputs = (int)tfApi->GetInCount(h->interp);
     for (int i = 0; i < numInputs; i++) {
       BufferSlot slot;
       createSlot(context, i, true, slot);
@@ -1110,7 +1153,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 
   {
     auto* tfApi = reinterpret_cast<TfApi*>(context->tfApi);
-    const int numOutputs = (int)tfApi->GetOutCount(context->tfInterp);
+    const int numOutputs = (int)tfApi->GetOutCount(h->interp);
     for (int i = 0; i < numOutputs; i++) {
       BufferSlot slot;
       createSlot(context, i, false, slot);
@@ -1119,29 +1162,29 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 
     // 快图槽位。两张图同源转换，I/O 张量名应当逐个一致——对不上就禁用快图，
     // 宁可慢也不能把输入写错张量。getOutput 里靠 O(1) swap 在两组之间切换。
-    if (context->tfInterpFast != nullptr) {
-      const int nIn = (int)tfApi->GetInCount(context->tfInterp);
-      bool namesOk = (int)tfApi->GetInCount(context->tfInterpFast) == nIn &&
-                     (int)tfApi->GetOutCount(context->tfInterpFast) == numOutputs;
+    if (h->interpFast != nullptr) {
+      const int nIn = (int)tfApi->GetInCount(h->interp);
+      bool namesOk = (int)tfApi->GetInCount(h->interpFast) == nIn &&
+                     (int)tfApi->GetOutCount(h->interpFast) == numOutputs;
       for (int i = 0; namesOk && i < nIn; i++) {
-        const char* a = tfApi->TensorName(tfApi->GetIn(context->tfInterp, i));
-        const char* b = tfApi->TensorName(tfApi->GetIn(context->tfInterpFast, i));
+        const char* a = tfApi->TensorName(tfApi->GetIn(h->interp, i));
+        const char* b = tfApi->TensorName(tfApi->GetIn(h->interpFast, i));
         if (a == nullptr || b == nullptr || strcmp(a, b) != 0) namesOk = false;
       }
       for (int i = 0; namesOk && i < numOutputs; i++) {
-        const char* a = tfApi->TensorName(tfApi->GetOut(context->tfInterp, i));
-        const char* b = tfApi->TensorName(tfApi->GetOut(context->tfInterpFast, i));
+        const char* a = tfApi->TensorName(tfApi->GetOut(h->interp, i));
+        const char* b = tfApi->TensorName(tfApi->GetOut(h->interpFast, i));
         if (a == nullptr || b == nullptr || strcmp(a, b) != 0) namesOk = false;
       }
       if (namesOk) {
         for (int i = 0; i < nIn; i++) {
           BufferSlot s;
-          createSlot(context, i, true, s, context->tfInterpFast);
+          createSlot(context, i, true, s, h->interpFast);
           h->inputsFast.push_back(s);
         }
         for (int i = 0; i < numOutputs; i++) {
           BufferSlot s;
-          createSlot(context, i, false, s, context->tfInterpFast);
+          createSlot(context, i, false, s, h->interpFast);
           h->outputsFast.push_back(s);
         }
         h->hasFastModel = true;
@@ -1234,10 +1277,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   //
   // 不能收得比「写输入」更窄：输入缓冲区是解释器的张量内存，写到一半被别的
   // 线程 Invoke 掉，QNN 会拿到撕裂的输入。
-  static std::mutex runMutex;
   // defer_lock：校验阶段不碰解释器，不用锁；真正的加锁在行循环里，
   // 覆盖「写输入 → invoke → 读输出」，读完立刻放开让头在锁外跑。
-  std::unique_lock<std::mutex> runLock(runMutex, std::defer_lock);
 
   // 分段计时：一次推理的耗时要拆开看，否则只知道"慢"不知道慢在哪。
   // 锁现在只覆盖到读输出，头/策略组装在锁外，多个线程会并发累加，所以必须原子。
@@ -1268,7 +1309,6 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   for (int row = 0; row < numBatchEltsFilled; row++) {
     // 本行的「写输入 → invoke → 读输出」全程持锁：三步都碰共享的解释器张量
     // 内存。读完就放开，让头/策略组装与别的线程的 NPU 推理重叠。
-    runLock.lock();
     // tMark 在循环外设的，会把等锁时间算进 input。拿到锁之后重新起表，
     // 否则 input 读出来是 6ms（全是在锁上排队），分阶段数字没法用。
     tMark = clk::now();
@@ -1323,7 +1363,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       }
     }
     void* activeInterp =
-        h->fastActive ? h->context->tfInterpFast : h->context->tfInterp;
+        h->fastActive ? h->interpFast : h->interp;
 
     // A tensor the accelerator owns has no host mapping; those are the dangling inputs an
     // export can leave behind, already bound by the runtime. Writing would throw.
@@ -1476,7 +1516,6 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
     // 输出已经拷进 h->outputTensors（每个 NN 线程自己的），解释器那份不再需要。
     // 从这里到本行结束只碰 per-thread 状态，放开锁让别的线程进 NPU。
-    runLock.unlock();
 
     // One-shot structural dump of the raw graph outputs. A converted graph does not
     // advertise which channel is the policy and which is the value; printing per-channel
