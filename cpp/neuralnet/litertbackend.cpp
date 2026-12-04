@@ -1470,6 +1470,35 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       std::fill(h->outputTensors[i].begin(), h->outputTensors[i].end(), 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
     }
+    // 一次性把「delegate 准备之后」的输出张量元信息 + 原始字节 + 本引擎转换结果
+    // 落盘。同一个模型在 PC 解释器上算得对、在设备上算得偏时，差别只可能在
+    // delegate 把 IO 张量改成了什么类型 / 量化参数上，光看日志里的 float 值查不出来。
+    {
+      static std::atomic<int> dumped{0};
+      if (dumped.fetch_add(1) < 4) {
+        FILE* df = fopen("/data/data/net.kir.baduk_ai/files/app/kt_litert_dump.txt", "a");
+        if (df == nullptr) df = fopen("/data/local/tmp/kt_litert_dump.txt", "a");
+        if (df != nullptr) {
+          for (size_t i = 0; i < h->outputs.size(); i++) {
+            const BufferSlot& sl = h->outputs[i];
+            fprintf(df, "LITERT-DUMP out%zu name=%s elemType=%d bytes=%zu scale=%.8f zp=%d "
+                        "quant=%d rawbytes=",
+                    i, sl.name.empty() ? "?" : sl.name.c_str(), (int)sl.elementType,
+                    sl.size, (double)sl.scale, (int)sl.zeroPoint,
+                    sl.perTensorQuantized ? 1 : 0);
+            const size_t nraw = sl.size < 16 ? sl.size : 16;
+            for (size_t k = 0; k < nraw; k++)
+              fprintf(df, "%d%s", (int)((const uint8_t*)sl.host)[k], k + 1 < nraw ? "," : "");
+            fprintf(df, " converted=");
+            const size_t nconv = h->outputTensors[i].size() < 8 ? h->outputTensors[i].size() : 8;
+            for (size_t k = 0; k < nconv; k++)
+              fprintf(df, "%.5f%s", (double)h->outputTensors[i][k], k + 1 < nconv ? "," : "");
+            fprintf(df, "\n");
+          }
+          fclose(df);
+        }
+      }
+    }
     accRead.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count(),
                       std::memory_order_relaxed);
     tMark = clk::now();
