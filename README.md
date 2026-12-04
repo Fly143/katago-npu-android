@@ -2178,6 +2178,8 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
    - **设备侧 HTP 执行仍挂起**：GPU/CPU runtime 数值正常（PC 验证 ✓），但 v73/v81 的 HTP 上在线执行 int8 dlc 时 NN 评估**挂起**（5 分钟无任何输出、不报错）；离线 `snpe-dlc-graph-prepare` 缓存方案在 v73 对 b11 有效（113 v/s）但 b18 缓存校验失败、K90（sm8850）缓存被拒。SNPE2.51 对这批 int8 dlc 的 HTP 在线支持存疑 → 需换 QAIRT 版本或改纯 QNN context binary 路线。**在此之前 dlc 交付用 fp16**（已验证），新机型用 **tflite int8**（已验证，b20 ≈2500 v/s）。
    - 参考样本：用户提供的 `Weight-Internet-28B-11165`（zip 内 = 主干-only int8 dlc + 902KB 侧车，版本 20015，原作者用 `snpe-tensorflow-to-dlc` + `qairt-quantizer act_bitwidth=8`）——主干+头部拆分的另一套引擎设计，我们的 dlc 路径要求完整网络5输出，无法直接加载（`SNPE stub parse failed`）。
    - **komi 支持**：tflite int8 输入为 float32 → komi 不受量化限制（受引擎 ±(面积+1) 限幅与模型训练分布约束）；int8 dlc 的 `InputGlobal` 量化范围是校准集决定的（实测 [0,0.5]，引擎 komi 特征 = komi/15）→ **komi ≤ 7.5 才在范围内**，更大的 komi 会被截断。
+   - **tflite int8 校准集配方（2026-12-04 定稿）**：**83 个开局局面 + 313 个中盘局面**（`--min-move 10 --max-move 120`）的混合集是当前最优。全用开局（原 83 盘）→ 价值头范围偏窄但开局准、选点略偏；全用中盘/残局 → 激活范围被拉宽，空盘价值偏移（胜率 40%→62%）。混合后 PC 实测：VALUE [2.027,2.385,-4.293] vs float32 [2.024,2.444,-4.389]，胜率 **0.411 vs 0.396**，选点前二一致（D16/Q16）。生成器：`scripts/make_calib_gtp.py --min-move/--max-move`。
+   - **拆分方案（储备优化）**：`scripts/export_trunk_onnx.py` 把 ONNX 截断到 trunk 输出（p1/g1/v1 共用张量，如 `trunk/tip/mask/285`），int8 量化后与带头部权重的 `.bin.gz` 存根配对；引擎 split 路径（`litertbackend hasHead` / `computeNNHead`，`KATAGO_HEAD_DUMP` 可导出 trunk 特征调试）在 NPU 跑 trunk、C++ float32 算头——原版结构，价值头完全不经过量化。
 
 **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
 
