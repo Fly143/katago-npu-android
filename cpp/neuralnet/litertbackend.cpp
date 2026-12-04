@@ -143,14 +143,18 @@ const char* elementTypeName(TfElementType t) {
 
 // Logs the model's signature tensors with their real shapes. Gated by
 
-float quantize(float x, float scale, int64_t zeroPoint) {
+float quantize(float x, float scale, int64_t zeroPoint, bool unsignedTensor) {
   if (scale <= 0.0f) return x;  // unquantized tensor
   // 用 float 而不是 long double：ARM64 上 long double 是 128 位四精度，
   // 每次除法慢一个量级。这里每次推理要转 7942+361+19 个元素，
   // 实测 0.39ms/次 —— 换成 float 后降到 0.04ms 左右。
   float q = x / scale + (float)zeroPoint;
-  if (q > 127.0f) return 127.0f;
-  if (q < -128.0f) return -128.0f;
+  // uint8 张量的合法码值是 0..255，int8 是 -128..127。原来一律按 int8 夹，
+  // 大于 127 的值被砍成 127 —— delegate 把 IO 改成 uint8 后就是系统性错值。
+  const float lo = unsignedTensor ? 0.0f : -128.0f;
+  const float hi = unsignedTensor ? 255.0f : 127.0f;
+  if (q > hi) return hi;
+  if (q < lo) return lo;
   return q;
 }
 
@@ -167,10 +171,19 @@ void writeFloats(BufferSlot& slot, const float* src, size_t n) {
   }
   if (slot.elementType == kElemInt8 || slot.elementType == kElemUInt8) {
     if (n > slot.size) throw std::runtime_error("LiteRT: input buffer too small");
-    int8_t* d = (int8_t*)slot.host;
-    for (size_t i = 0; i < n; i++) {
-      const float q = quantize(src[i], slot.scale, slot.zeroPoint);
-      d[i] = (int8_t)(q < 0.0f ? q - 0.5f : q + 0.5f);
+    const bool isUnsigned = slot.elementType == kElemUInt8;
+    if (isUnsigned) {
+      uint8_t* d = (uint8_t*)slot.host;
+      for (size_t i = 0; i < n; i++) {
+        const float q = quantize(src[i], slot.scale, slot.zeroPoint, true);
+        d[i] = (uint8_t)(q + 0.5f);
+      }
+    } else {
+      int8_t* d = (int8_t*)slot.host;
+      for (size_t i = 0; i < n; i++) {
+        const float q = quantize(src[i], slot.scale, slot.zeroPoint, false);
+        d[i] = (int8_t)(q < 0.0f ? q - 0.5f : q + 0.5f);
+      }
     }
     return;
   }
@@ -185,12 +198,19 @@ void readFloats(const BufferSlot& slot, float* dst, size_t n) {
     return;
   }
   if (slot.elementType == kElemInt8 || slot.elementType == kElemUInt8) {
-    const int8_t* s = (const int8_t*)slot.host;
-    for (size_t i = 0; i < n; i++) {
-      if (!slot.perTensorQuantized) {
-        dst[i] = (float)s[i];
-      } else {
-        dst[i] = ((float)s[i] - (float)slot.zeroPoint) * slot.scale;
+    // 有符号与无符号必须分开读：把 uint8 当 int8 读，码值 >127 会变成负数，
+    // 得到的特征图偶发整块错（手测表现为胜率瞬跳一下又恢复）。
+    if (slot.elementType == kElemUInt8) {
+      const uint8_t* s = (const uint8_t*)slot.host;
+      for (size_t i = 0; i < n; i++) {
+        if (!slot.perTensorQuantized) dst[i] = (float)s[i];
+        else dst[i] = ((float)s[i] - (float)slot.zeroPoint) * slot.scale;
+      }
+    } else {
+      const int8_t* s = (const int8_t*)slot.host;
+      for (size_t i = 0; i < n; i++) {
+        if (!slot.perTensorQuantized) dst[i] = (float)s[i];
+        else dst[i] = ((float)s[i] - (float)slot.zeroPoint) * slot.scale;
       }
     }
     return;
