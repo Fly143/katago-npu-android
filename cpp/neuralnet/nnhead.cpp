@@ -750,16 +750,32 @@ void bnRelu(
   const float* mask,
   float epsilon
 ) {
-  std::vector<float> scale(C), bias(C);
+  // 每 eval 调 3 次；原来每次都 new 两个 vector（malloc + 清零），实测占头部
+  // 时间的可观测一截。改常驻缓冲，只重算系数，不分配。
+  static thread_local std::vector<float> scale, bias;
+  if (scale.size() != (size_t)C) { scale.resize((size_t)C); bias.resize((size_t)C); }
   for (int c = 0; c < C; c++) {
     scale[c] = 1.0f / std::sqrt(var[c] + epsilon);
     bias[c] = beta[c] - scale[c] * mean[c];
   }
   const size_t plane = (size_t)nnX * nnY;
+  // mask 只有 0/1 两种值，先算全 1 的结果再按 mask 清零的标量分支换成 NEON 乘法。
   for (int c = 0; c < C; c++) {
     float* p = v->data() + (size_t)c * plane;
     const float s = scale[c], b = bias[c];
-    for (size_t i = 0; i < plane; i++) {
+    size_t i = 0;
+    const float32x4_t vs = vdupq_n_f32(s);
+    const float32x4_t vb = vdupq_n_f32(b);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 4 <= plane; i += 4) {
+      float32x4_t x = vld1q_f32(p + i);
+      x = vmlaq_f32(vb, x, vs);
+      x = vmaxq_f32(x, zero);
+      float32x4_t m = vld1q_f32(mask + i);
+      x = vmulq_f32(x, m);
+      vst1q_f32(p + i, x);
+    }
+    for (; i < plane; i++) {
       float x = p[i] * s + b;
       p[i] = (mask[i] == 1.0f) ? actFn(x) : 0.0f;
     }
@@ -890,10 +906,10 @@ void computeNNHead(
   }
   bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon);
   {
-    std::vector<float> pol;
+    // 每 eval 都 new vector 的开销不小（4 个 361 元素 + 小向量），改常驻 scratch。
+    static thread_local std::vector<float> pol, passLogit;
     conv1x1(p1.data(), w.cP1, nnX, nnY, w.p2Conv, 1, &pol);
     for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
-    std::vector<float> passLogit;
     matmulVec(gp, w.cP1 * 3, w.gpoolToPass, 1, &passLogit);
     policy[area] = passLogit[0];
   }
@@ -907,12 +923,12 @@ void computeNNHead(
   for (int i = 0; i < w.cV2; i++) v2[(size_t)i] = actFn(v2[(size_t)i]);
 
   {
-    std::vector<float> val;
+    static thread_local std::vector<float> val;
     matmulVec(v2, w.cV2, w.v3Mul, w.numValue, &val);
     for (int i = 0; i < w.numValue && i < 3; i++) value[i] = val[(size_t)i] + w.v3Bias[(size_t)i];
   }
   {
-    std::vector<float> sv;
+    static thread_local std::vector<float> sv;
     matmulVec(v2, w.cV2, w.sv3Mul, w.numScore, &sv);
     // ABI 里 SCORE 有 6 个 float；模型只有 4 个通道时后 2 个填 0
     for (int i = 0; i < 6; i++) {
@@ -920,7 +936,7 @@ void computeNNHead(
     }
   }
   {
-    std::vector<float> own;
+    static thread_local std::vector<float> own;
     conv1x1(v1.data(), w.cV1, nnX, nnY, w.vOwnershipConv, 1, &own);
     for (int i = 0; i < area; i++) ownership[i] = own[(size_t)i];
   }
