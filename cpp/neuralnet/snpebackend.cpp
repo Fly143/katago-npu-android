@@ -839,15 +839,24 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
             li.step = api->TfNGetQuantizedStepSize(encoding);
           // TF-N zero point: min is the real value at the LOWEST code and
           // real = (code - stepFor0) * step, so stepFor0 = codeLo - min/step.
-          // Which code space SNPE uses is not stated in the headers, but
-          // Snpe_UserBufferEncodingTfN_Create takes uint64_t stepFor0 and
-          // SNPE's classic activations are uint8 -- both point at UNSIGNED
-          // codes (0..255, stepFor0 = -min/step). The signed reading
-          // (-128..127, stepFor0 = -128 - min/step) produced garbage outputs:
-          // search reuse blew up to97 visits/eval and moves landed off the
-          // board. KATAGO_SNPE_TF_SIGNED=1 keeps the signed variant for A/B.
+          //
+          // Which code space a given runtime returns is not stated in the
+          // headers. The CPU runtime hands back unsigned bytes (0..255) while
+          // the HTP/DSP path returns signed int8 (-128..127); reading a signed
+          // buffer as unsigned turns every negative value into 128+n and the
+          // dequantized outputs come out large and wrong -- exactly the symptom
+          // seen on-device (speed fine, moves/winrate garbage) while the same
+          // dlc is correct under the PC CPU runtime. Pick the code space from
+          // the runtime that will actually serve inference, with env overrides
+          // (KATAGO_SNPE_TF_SIGNED / KATAGO_SNPE_TF_UNSIGNED) for A/B runs.
+          const bool forceUnsigned = getenv("KATAGO_SNPE_TF_UNSIGNED") != nullptr;
+          const bool forceSigned = getenv("KATAGO_SNPE_TF_SIGNED") != nullptr;
+          bool dspServing = false;
+          if (api->UtilIsRuntimeAvailable != nullptr && getenv("KATAGO_SNPE_CPU") == nullptr) {
+            dspServing = api->UtilIsRuntimeAvailable(kRtDsp);
+          }
           if (li.elementSize == 1 && li.step > 0.0f) {
-            li.tfSigned = getenv("KATAGO_SNPE_TF_SIGNED") != nullptr;
+            li.tfSigned = forceSigned || (!forceUnsigned && dspServing);
             if (li.tfSigned) {
               li.codeLo = -128;
               li.codeHi = 127;
