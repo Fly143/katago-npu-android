@@ -521,13 +521,16 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
   // 测量；默认仍是 QnnTFLiteDelegate。
-  // 默认对齐原版引擎：反汇编里它用 tflite::StatefulNnApiDelegate
-  // （TFLite 内置的 NNAPI delegate），从不创建 QnnTFLiteDelegate。
-  // 我们之前默认 QNN delegate，而 QNN delegate 有自己的全局 context 和
-  // cache_dir，多线程各建一份会互相冲突 —— 这正是「每线程独立解释器」那版
-  // 变慢的根源。默认走 NNAPI；KATAGO_EXEC=qnn 可强制回 QNN 做 A/B。
+  // 默认 QNN delegate（KATAGO_EXEC=nnapi 可切 NNAPI 做 A/B）。
+  //
+  // 原版引擎用 StatefulNnApiDelegate，但 NNAPI 对我们这些 int8 图只接管大部分
+  // 节点，且 NNAPI 不支持 DIV，没被接走的 int8 DIV 会落到 TFLite CPU 内核，
+  // 该内核在 int8 下直接报 "data[i] != zero_point was not true" 并终止推理
+  // （实测整网 int8 模型在 K90 上崩溃）。QNN delegate 能把 173/174 个节点全部
+  // 接走，所以 int8 图必须走 QNN。多线程各建一份 delegate 的冲突由
+  // makeThreadInterp 里的创建锁解决。
   const char* execEnv = getenv("KATAGO_EXEC");
-  const bool wantNnApi = (execEnv == nullptr) || (strcmp(execEnv, "qnn") != 0);
+  const bool wantNnApi = (execEnv != nullptr) && (strcmp(execEnv, "nnapi") == 0);
   const bool nnApiAvailable = api->OptionsSetUseNNAPI != nullptr;
   const bool useNnApi = wantNnApi && nnApiAvailable;
   if (wantNnApi && !nnApiAvailable) {

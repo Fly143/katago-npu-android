@@ -25,6 +25,10 @@ def main() -> None:
     args = ap.parse_args()
 
     m = onnx.load(args.onnx)
+    try:
+        m = onnx.shape_inference.infer_shapes(m)
+    except Exception:
+        pass
     g = m.graph
     names = {t.name for t in g.initializer}
     names |= {i.name for i in g.input}
