@@ -521,7 +521,18 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
   // 测量；默认仍是 QnnTFLiteDelegate。
-  const bool useNnApi = getenv("KATAGO_EXEC") != nullptr && strcmp(getenv("KATAGO_EXEC"), "nnapi") == 0;
+  // 默认对齐原版引擎：反汇编里它用 tflite::StatefulNnApiDelegate
+  // （TFLite 内置的 NNAPI delegate），从不创建 QnnTFLiteDelegate。
+  // 我们之前默认 QNN delegate，而 QNN delegate 有自己的全局 context 和
+  // cache_dir，多线程各建一份会互相冲突 —— 这正是「每线程独立解释器」那版
+  // 变慢的根源。默认走 NNAPI；KATAGO_EXEC=qnn 可强制回 QNN 做 A/B。
+  const char* execEnv = getenv("KATAGO_EXEC");
+  const bool wantNnApi = (execEnv == nullptr) || (strcmp(execEnv, "qnn") != 0);
+  const bool nnApiAvailable = api->OptionsSetUseNNAPI != nullptr;
+  const bool useNnApi = wantNnApi && nnApiAvailable;
+  if (wantNnApi && !nnApiAvailable) {
+    fprintf(stderr, "LiteRT: 当前 libtensorflowlite.so 没有 TfLiteInterpreterOptionsSetUseNNAPI，回退 QNN delegate\n");
+  }
   // KATAGO_NO_DELEGATE=1: 不挂任何 delegate，纯 TFLite CPU。用来区分
   // "模型本身坏了" 和 "delegate + 图分区有问题" —— 两者报的错很像。
   // 另外支持模型目录放一个 no_delegate.marker 文件来按模型切换（App 里没法
