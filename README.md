@@ -2209,6 +2209,52 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
     `kt_nn_threads`（读模型目录上一级，因为 App 每次启动重写 gtp.cfg，而 FUSE 会改写
     `/storage/emulated/0` 下文件的属主）、`kt_skip_alloc`、`kt_htp_perf`、`kt_htp_hmx`、
     `kt_exec`(qnn|nnapi|cpu)。
+- **nbt 系模型（b18/b28/kata9x9/M2，version 14）的 sidecar 与拆分（2026-12-05）**：
+  这一族的官方权重文件与标准 KataGo 格式有四处不同，`loadNNHeadWeights` 和
+  `make_stub.py` 都已适配（commit `4573978e` / `c72fa9a0` / `7b3dee47` / `d292c2b0`）：
+  1. **没有 `ginputw` 块** —— 主干内部自己做全局投影，CPU 头也用不到它
+     （拆分导出时 `gEmbedInputIdx=-1`，`computeGlobalEmbedding` 根本不会被调用）。
+     解析器按**字节**扫 `ginputw` / `trunk/norm` / `model.norm_trunkfinal`，取先出现的那个；
+     注意 `c.line()` 已经越过了换行，所以搜索**不能带前导 `\n`**（`7b3dee47` 修的就是这个，
+     否则每个 nbt sidecar 都报"标记缺失"，拆分静默失效）。
+  2. **`trunk/norm` / `trunk/actv` 叫 `model.norm_trunkfinal` / `model.act_trunkfinal`**，
+     而且位于主干块**之后**（离 dims 可能有 100MB+），不能用 32 行窗口扫。
+  3. **所有头部层名不同**（架构完全一致，只是名字换了）。`mapLayerName()` 里有 18 条别名：
+     `model.policy_head.conv1p`→`p1/intermediate_conv/w`、`conv1g`→`g1/w`、`biasg`→`g1/norm`、
+     `linear_g`→`matmulg2w`、`bias2`→`p1/norm`、`conv2p`→`p2/w`、`linear_pass`→`matmulpass`、
+     `model.value_head.conv1`→`v1/w`、`bias1`→`v1/norm`、`linear2`→`v2/w`、`bias2`→`v2/b`、
+     `linear_valuehead`→`v3/w`、`bias_valuehead`→`v3/b`、`linear_miscvaluehead`→`sv3/w`、
+     `bias_miscvaluehead`→`sv3/b`、`conv_ownership`→`vownership/w`。
+     权重形状逐一对过：`linear_g` [144,48]=cP1×3、`linear2` [144,128]=cV1×3，与标准的
+     `matmulg2w`/`v2/w` 完全一致。注意 `conv2p`/`linear_pass` 是 **2 通道**（base+optimism），
+     CPU 头只取 base 通道。
+  4. **激活是 MISH 不是 ReLU**（sidecar 里有 `ACTIVATION_MISH` 标记行）。`bnRelu` 与 value 头
+     的 `v2` 激活都会按 `NNHeadWeights::useMish` 切到 `mishScalar(x)=x*tanh(softplus(x))`。
+     **这是"选点/胜率全错"的根因**：修之前空盘首着给边线，完整模型给角落。
+  - 侧车产物：`make_stub.py official.bin.gz out.bin.gz`（无 ginputw 时自动省略该块）。
+  - 拆分 `.dlc` 产物：`export_trunk_onnx.py --trunk-output <norm前的张量>` →
+    `snpe-onnx-to-dlc`（NCHW 声明，SNPE 会转成 NHWC，实测 `1,19,19,C`）→
+    `snpe-dlc-quant --input_list <NHWC校准>` → 存根与 `.dlc` 同名配对（`_dsplit` 后缀）。
+  - 引擎侧：`snpebackend.cpp` 识别完整模型存根（第 5 行 `trunk`）→
+    `createComputeHandle` 里 `loadNNHeadWeights` → `getOutput` 里唯一输出且元素数 =
+    `area*cTrunk` 就走 `computeNNHead`（`computeNNHead` 内部会把 NHWC 转 CHW）。
+  - **CLI 验证方法**（测试机，不走 App）：
+    ```
+    # 1) 必须把 APK 的 native lib 目录放进 LD_LIBRARY_PATH，否则 DlContainer_OpenBuffer FAIL
+    APKLIB=$(ls -d /data/app/*/net.kir.baduk_ai*/lib/arm64)
+    # 2) DSP 端 skel 版本要和宿主 SNPE 匹配：系统 /vendor/lib/rfsa/adsp 里的是旧版，
+    #    要把 QNN SDK 的 hexagon-v73/unsigned/libSnpeHtpV73Skel.so 放进 ADSP_LIBRARY_PATH
+    LD_LIBRARY_PATH="$PWD:$APKLIB:/vendor/lib64:/system/vendor/lib64" \
+    ADSP_LIBRARY_PATH="$PWD:$APKLIB:/vendor/lib64" \
+    KATAGO_NO_DELEGATE=1 ./katago gtp -model xxx.bin.gz -config gtp.cfg
+    # 期望日志：
+    #   SNPE: full-model sidecar (split mode): name=... ver=10008 ...
+    #   SNPE: split model detected, head weights loaded: cTrunk=384 cP1=48 ...
+    #   SNPE: split model, head computed on CPU (cTrunk=384)
+    ```
+  - 中间量对拍：`KATAGO_HEAD_DBG=<file>` 会落盘 T/P1/G1/GP/V1/VP/POL（每块 = 8字节tag +
+    int64 元素数 + float32 数据），用来定位是哪一层算错。
+
 - **拆分方案（储备优化）**：`scripts/export_trunk_onnx.py` 把 ONNX 截断到 trunk 输出（p1/g1/v1 共用张量，如 `trunk/tip/mask/285`），int8 量化后与带头部权重的 `.bin.gz` 存根配对；引擎 split 路径（`litertbackend hasHead` / `computeNNHead`，`KATAGO_HEAD_DUMP` 可导出 trunk 特征调试）在 NPU 跑 trunk、C++ float32 算头——原版结构，价值头完全不经过量化。
 
 **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
