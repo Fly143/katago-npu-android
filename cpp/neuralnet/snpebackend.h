@@ -1,3 +1,4 @@
+#include "nnhead.h"
 #ifndef NEURALNET_SNPEBACKEND_H_
 #define NEURALNET_SNPEBACKEND_H_
 
@@ -170,8 +171,13 @@ struct ComputeHandle {
   // Per-layer SNPE metadata captured at context creation from
   // GetInputOutputBufferAttributes. Each entry holds the user buffer SNPE
   // requires, its element count, and the TF-N quantization parameters.
-  std::vector<LayerInfo> layers;
-  std::vector<LayerInfo> outputLayers;   // same metadata for the graph outputs
+    std::vector<LayerInfo> layers;
+    std::vector<LayerInfo> outputLayers;   // same metadata for the graph outputs
+
+  // 拆分模式：.dlc 只有主干（一个输出），头部权重在同名 .bin.gz（完整 KataGo
+  // 模型文件）里，由 CPU 侧 computeNNHead 算。与 litertbackend 的 hasHead 对应。
+  bool hasHead = false;
+  kago::NNHeadWeights headWeights;
 
   // Raw input/output buffers, held across calls to avoid per-inference allocs.
   std::vector<float> spatial;

@@ -691,8 +691,39 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
   std::string uncompressed;
   std::string sha256Buf;
   FileUtils::uncompressAndLoadFileIntoString(file, expectedSha256, uncompressed, &sha256Buf);
-  std::istringstream stubIn(uncompressed);
   ModelDesc& desc = model->desc;
+  // 拆分导出用的存根是**完整 KataGo 模型文件**（第 5 行是 "trunk"，后面跟主干块 +
+  // ginputw + trunk/norm + 头部权重），不是 9 字段元数据存根。此时 .dlc 只有主干，
+  // 头部权重要靠 loadNNHeadWeights 在建 handle 时读出来。先探一下第 5 行。
+  bool fullModelSidecar = false;
+  {
+    std::istringstream probe(uncompressed);
+    std::string l1, l2, l3, l4, l5;
+    if (std::getline(probe, l1) && std::getline(probe, l2) && std::getline(probe, l3) &&
+        std::getline(probe, l4) && std::getline(probe, l5)) {
+      if (l5 == "trunk") fullModelSidecar = true;
+    }
+  }
+  if (fullModelSidecar) {
+    std::istringstream hdr(uncompressed);
+    std::string l1, l2, l3, l4;
+    std::getline(hdr, l1);
+    std::getline(hdr, l2);
+    std::getline(hdr, l3);
+    std::getline(hdr, l4);
+    desc.name = l1;
+    desc.modelVersion = atoi(l2.c_str());
+    desc.numInputChannels = atoi(l3.c_str());
+    desc.numInputGlobalChannels = atoi(l4.c_str());
+    // 拆分模式不走 packRaw，通道数只用于日志/校验。
+    desc.numValueChannels = 3;
+    desc.numScoreValueChannels = 6;
+    desc.numPolicyChannels = 1;
+    desc.numOwnershipChannels = 1;
+    fprintf(stderr, "SNPE: full-model sidecar (split mode): name=%s ver=%s inCh=%s globCh=%s\n",
+            desc.name.c_str(), l2.c_str(), l3.c_str(), l4.c_str());
+  } else {
+  std::istringstream stubIn(uncompressed);
   stubIn >> desc.name >> desc.modelVersion >> desc.numInputChannels
          >> desc.numInputGlobalChannels >> desc.numValueChannels
          >> desc.numScoreValueChannels >> desc.numPolicyChannels
@@ -718,6 +749,7 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
               outLayersTok.c_str());
     }
   }
+  }   // end of !fullModelSidecar
   if (desc.modelVersion > NNModelVersion::latestModelVersionImplemented)
     throw std::runtime_error("Neural net: model version " + std::to_string(desc.modelVersion)
       + " exceeds supported maximum " + std::to_string(NNModelVersion::latestModelVersionImplemented));
@@ -955,6 +987,22 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   // Transfer the captured input/output layer metadata from the context.
   handle->layers = context->inputLayers;
   handle->outputLayers = context->outputLayers;
+  // 拆分模式：存根是完整 KataGo 模型文件时（.dlc 只有主干），头部权重从它里面读，
+  // getOutput 再用 computeNNHead 在 CPU 侧算 5 个头。普通 9 字段存根解析会失败，
+  // hasHead 保持 false，走原来的整图路径。
+  {
+    std::string headErr;
+    if (kago::loadNNHeadWeights(loadedModel->descriptorPath, &handle->headWeights,
+                                &headErr)) {
+      handle->hasHead = true;
+      fprintf(stderr,
+              "SNPE: split model detected, head weights loaded: cTrunk=%d cP1=%d cV1=%d "
+              "cV2=%d numValue=%d numScore=%d\n",
+              handle->headWeights.cTrunk, handle->headWeights.cP1,
+              handle->headWeights.cV1, handle->headWeights.cV2,
+              handle->headWeights.numValue, handle->headWeights.numScore);
+    }
+  }
   return handle.release();
 }
 
@@ -1495,6 +1543,45 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
     }
     tPostEnd = snpeClk::now();
+
+    // 拆分模式：图只有一个输出、元素数 = area*cTrunk → 它是主干特征图，
+    // 5 个头在 CPU 侧算（与 litertbackend 的 split 分支同一套 computeNNHead）。
+    {
+      bool headComputed = false;
+      if (computeHandle->hasHead && computeHandle->outputTensors.size() == 1) {
+        const int areaS = computeHandle->nnXLen * computeHandle->nnYLen;
+        const size_t want = (size_t)areaS * (size_t)computeHandle->headWeights.cTrunk;
+        if (areaS > 0 && computeHandle->outputTensors[0].size() == want) {
+          std::vector<float> mask((size_t)areaS, 1.0f);
+          if (computeHandle->maskBuf.size() == (size_t)areaS)
+            mask = computeHandle->maskBuf;
+          float maskSum = 0.0f;
+          for (size_t i = 0; i < mask.size(); i++) maskSum += mask[i];
+          if (!(maskSum > 0.0f)) maskSum = (float)areaS;
+          computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
+          kago::computeNNHead(computeHandle->headWeights, computeHandle->nnXLen,
+                              computeHandle->nnYLen,
+                              computeHandle->outputTensors[0].data(), mask.data(), maskSum,
+                              computeHandle->raw.data() + kPolicyOffset,
+                              computeHandle->raw.data() + kValueOffset,
+                              computeHandle->raw.data() + kScoreOffset,
+                              computeHandle->raw.data() + kOwnershipOffset);
+          // 这个导出没有独立的 optimistic 头，镜像 policy 即可
+          for (int i = 0; i < areaS + 1; i++)
+            computeHandle->raw[kOptimisticPolicyOffset + i] =
+                computeHandle->raw[kPolicyOffset + i];
+          headComputed = true;
+          static int logged = 0;
+          if (logged++ < 1)
+            fprintf(stderr, "SNPE: split model, head computed on CPU (cTrunk=%d)\n",
+                    computeHandle->headWeights.cTrunk);
+        }
+      }
+      if (headComputed) {
+        // 头已经写进 raw，跳过下面按元素数识别输出的整图打包。
+        return;
+      }
+    }
 
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --
     // converters disagree on order, and reading positionally can pick the
