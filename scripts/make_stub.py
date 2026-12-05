@@ -81,14 +81,29 @@ def make_stub(src_path, dst_path):
     if g_lines[0] != "ginputw":
         raise ValueError("ginputw parse mismatch: %r" % g_lines[0])
     ic, oc = int(g_lines[1]), int(g_lines[2])
-    if raw[g_pos:g_pos + 5] != b"@BIN@":
-        raise ValueError("expected @BIN@ at offset %d, got %r"
-                         % (g_pos, raw[g_pos:g_pos + 8]))
-    floats_bytes = ic * oc * 4
-    g_end = g_pos + 5 + floats_bytes
-    if raw[g_end:g_end + 1] != b"\n":
-        raise ValueError("expected '\\n' after ginputw floats at %d" % g_end)
-    g_end += 1
+    if raw[g_pos:g_pos + 5] == b"@BIN@":
+        # version >= 10: "@BIN@" + ic*oc little-endian float32 + "\n"
+        floats_bytes = ic * oc * 4
+        g_end = g_pos + 5 + floats_bytes
+        if raw[g_end:g_end + 1] != b"\n":
+            raise ValueError("expected '\\n' after ginputw floats at %d" % g_end)
+        g_end += 1
+    else:
+        # version 8 (b10/b15 ...): the weights are plain space-separated text
+        # floats, no @BIN@ marker, wrapped across lines (128 values/line = oc).
+        want = ic * oc
+        vals = []
+        pos2 = g_pos
+        while len(vals) < want:
+            nl = raw.find(b"\n", pos2)
+            if nl < 0:
+                raise ValueError("unterminated ginputw text block at %d" % pos2)
+            vals.extend(raw[pos2:nl].split())
+            pos2 = nl + 1
+        if len(vals) != want:
+            raise ValueError("ginputw text block has %d values, expected %d"
+                             % (len(vals), want))
+        g_end = pos2
     # sanity: the block must be followed by another layer name line
     nxt, _ = read_lines(raw, g_end, 1)
     if not nxt[0] or not nxt[0][0].isalpha():
