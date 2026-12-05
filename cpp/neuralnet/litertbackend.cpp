@@ -301,6 +301,25 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 于是原生 libtensorflowlite.so 一直找不到、静默回退到 libLiteRt.so，
   // 表现为各种 delegate application failure / interpreter 创建失败 / segfault。
   auto openLib = [](const char* name, const std::string& dir, int flags) -> void* {
+    // App 传进来的 LD_LIBRARY_PATH 是 `:/vendor/lib64:/system/vendor/lib64:...`，
+    // 把 vendor 分区排在 /system/lib64 前面。libLiteRt.so 依赖 libEGL.so /
+    // libGLESv3.so，它们的 DT_NEEDED libc++.so 因此先命中 vendor 的旧版
+    // （1.05MB，没有 std::__1::__hash_memory），而 Android 17 的 /system/lib64
+    // libEGL.so 恰恰需要这个符号 —— dlopen 直接失败，报出来的却是「最后一个
+    // 候选路径 not found」，把真正原因盖住了。
+    //
+    // 这里在进程里先用**绝对路径**把系统 libc++.so 载入：一旦它进到已加载表，
+    // 后续 libEGL 的 DT_NEEDED 按 SONAME 命中它，就不会再去 vendor 找。
+    // 引擎自己是 -static-libstdc++ 链接的 PIE，符号查表里可执行文件排在前面，
+    // 所以预载不会顶掉引擎内部用的那份。
+    static bool preloaded = false;
+    if (!preloaded) {
+      preloaded = true;
+      void* syscxx = dlopen("/system/lib64/libc++.so", RTLD_NOW | RTLD_GLOBAL);
+      fprintf(stderr, "LiteRT: 预载 /system/lib64/libc++.so -> %s (%s)\n",
+              syscxx != nullptr ? "OK" : "FAIL",
+              syscxx != nullptr ? "" : (dlerror() ? dlerror() : ""));
+    }
     void* h = dlopen(name, flags);
     if (h != nullptr) return h;
     std::vector<std::string> cands;
@@ -316,14 +335,26 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
         pos = colon + 1;
       }
     }
-    for (const std::string& c : cands) {
+    // 逐个候选打印各自的 dlerror()：dlerror() 只保留最后一次调用的错误，
+    // 只在循环外打一条会把「第一个（正确）路径到底为什么失败」丢掉——
+    // 实测就是这种情形：App 的 native lib 目录里明明有 libLiteRt.so，
+    // dlopen 打开、分配 soinfo、链接到 libGLESv3 之后整体回滚，
+    // 而外层只报出最后一个候选（/system/vendor/lib/libLiteRt.so not found）。
+    std::string lastErr;
+    for (size_t i = 0; i < cands.size(); i++) {
+      const std::string& c = cands[i];
       h = dlopen(c.c_str(), flags);
       if (h != nullptr) {
         fprintf(stderr, "LiteRT: 已加载 %s\n", c.c_str());
         return h;
       }
+      const char* e = dlerror();
+      fprintf(stderr, "LiteRT:   dlopen[%zu/%zu] %s -> %s\n", i + 1, cands.size(),
+              c.c_str(), e ? e : "(null)");
+      if (e) lastErr = e;
     }
-    fprintf(stderr, "LiteRT: dlopen %s 失败（试了 %zu 个路径）: %s\n", name, cands.size(), dlerror());
+    fprintf(stderr, "LiteRT: dlopen %s 失败（试了 %zu 个路径）: %s\n", name, cands.size(),
+            lastErr.empty() ? "(no error)" : lastErr.c_str());
     return nullptr;
   };
   // 优先用原生的 libtensorflowlite.so（BadukAI / 阿Q 就是这么做的）。

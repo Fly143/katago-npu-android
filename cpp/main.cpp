@@ -1,3 +1,5 @@
+#include <dlfcn.h>
+#include <cstdio>
 #include "main.h"
 
 #include "core/os.h"
@@ -204,6 +206,25 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
   return 0;
 }
 
+
+// App 传进来的 LD_LIBRARY_PATH 是 `:/vendor/lib64:/system/vendor/lib64:/vendor/lib:/system/vendor/lib`，
+// vendor 分区排在 /system/lib64 前面。进程里任何一次解析 "libc++.so"（SNPE/QNN 初始化就会触发）
+// 都会先命中 /vendor/lib64/libc++.so —— 那是旧版，没有 Android 17 的
+// /system/lib64/libEGL.so 需要的 std::__1::__hash_memory。等 libLiteRt.so 要加载时，
+// libEGL 的 DT_NEEDED libc++.so 已经绑死到 vendor 那份，dlopen 直接失败
+// （报错只显示最后一个候选路径，把真正原因盖住）。
+//
+// 所以必须在**任何**库加载之前用绝对路径把系统 libc++.so 钉进已加载表：
+// 构造函数早于 main，也早于 backend 探测里对 SNPE 的 dlopen。
+#ifdef __ANDROID__
+__attribute__((constructor)) static void pinSystemLibcxx() {
+  void* h = dlopen("/system/lib64/libc++.so", RTLD_NOW | RTLD_GLOBAL);
+  if (h == nullptr) {
+    fprintf(stderr, "LiteRT: 预载 /system/lib64/libc++.so 失败: %s\n",
+            dlerror() ? dlerror() : "");
+  }
+}
+#endif
 
 int main(int argc, const char* const* argv) {
   vector<string> args = MainArgs::getCommandLineArgsUTF8(argc,argv);
