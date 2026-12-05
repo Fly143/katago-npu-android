@@ -2186,6 +2186,29 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
   - ✅ 正确链路：`export_trunk_onnx.py --onnx b20_g2.onnx --trunk-output rconv20/281` → `quantize_tflite_int8.py`（InputGlobal 已是 rank2，flatten 会跳过）→ int8 tflite + `make_stub.py` 存根。PC 验证 value/policy/pass 与完整模型**逐位一致**；设备实测选点 D16/Q4/D4/Q16、胜率 38.9%、目差 -0.9，全部正确。
   - 截断点的定位方法：在 ONNX 里找 p1/g1/v1 三个头的共同输入（`trunk/tip/mask/285`），再往上找它的 producer 链直到 `trunk/norm/scale` 的输入（即 norm 之前那一层）。
   - 引擎侧无需改动：`computeNNHead` 自己做 NHWC→CHW 转置 + trunk/norm(BN)+ReLU + 头部计算，实测与完整模型一致（存根权重、norm 参数 scale=1/beta 与 ONNX 初值逐位吻合）。
+- **速度优化的完整 A/B 结果（2026-12-05，K90 / SM8850 / 拆分 b20 / 4 NN 线程）**：
+  计时写在 `files/app/kt_timing.txt`（App 的日志界面只收 logger 输出，stderr 不落盘，
+  分阶段耗时在设备上原本拿不到）。**先说口径**：App 界面上的大数字是**搜索访问数**（含
+  NN 缓存复用），`kt_timing` 里的 `rate` 是**真实 NN 评估数**——两者不是一回事，
+  之前"实测 2500 vs 锁上限 1538"的矛盾就是这么来的。
+  | 配置 | NN eval/s | invoke 墙钟 | 备注 |
+  |---|---|---|---|
+  | 基线：perf=2 + 共享解释器+锁 | **1490** | 0.64ms | 持锁 0.65ms → 上限 1538，吻合 |
+  | 每线程独立解释器（去锁）| 1369 | 2.34ms | DSP 自己串行，队列从 mutex 移进 DSP，无净收益 |
+  | 每线程 + `htp_use_conv_hmx=1` | 1447 | 2.17ms | HMX 约 +6% |
+  | `htp_performance_mode=1` / `3` | ~1143 | 2.7~2.9ms | 都比默认 2 差 |
+  | NNAPI（原版的 delegate 路径）| 很慢 | — | trunk 图带 3 个 Div，NNAPI 不支持 |
+  - **`AllocateTensors` 每次都调，但耗时 0.00ms** —— 跳过它毫无意义（原假设证伪）。
+  - **头部不是瓶颈**：head 0.41~0.58ms，4 线程并行后容量 >6000/s。
+  - **原版的图确实更瘦**：同一引擎下原版权重 invoke 0.46ms / head 0.41ms，
+    我们的 trunk 0.64 / 0.58ms —— 原版把 `sqrt(sum(mask))`、`1/sum(mask)` 当**图输入**
+    （引擎算好喂进去），图里没有 Div/ReduceSum/Sqrt；我们的 trunk 有 3 Div + 4 ReduceSum。
+  - **同引擎同模型 1184/s vs 原版引擎 2800/s**：2.4× 差距在执行路径（多解释器流水线 /
+    调度），不在模型。要追平需把图对齐原版（mask 标量化成输入）后重测。
+  - 调参旋钮（App 不给环境变量，全部走 `files/app/` 下的文件，改完重启 App）：
+    `kt_nn_threads`（读模型目录上一级，因为 App 每次启动重写 gtp.cfg，而 FUSE 会改写
+    `/storage/emulated/0` 下文件的属主）、`kt_skip_alloc`、`kt_htp_perf`、`kt_htp_hmx`、
+    `kt_exec`(qnn|nnapi|cpu)。
 - **拆分方案（储备优化）**：`scripts/export_trunk_onnx.py` 把 ONNX 截断到 trunk 输出（p1/g1/v1 共用张量，如 `trunk/tip/mask/285`），int8 量化后与带头部权重的 `.bin.gz` 存根配对；引擎 split 路径（`litertbackend hasHead` / `computeNNHead`，`KATAGO_HEAD_DUMP` 可导出 trunk 特征调试）在 NPU 跑 trunk、C++ float32 算头——原版结构，价值头完全不经过量化。
 
 **打包产物**：APK 见 GitHub Release 与 `newfolder\katago-npu-android\`（repack 见 `scripts/repack_apk.py`，同时替换 `libkatago.so` 与 `libkatago_without_snpe.so` 两个槽位；`libtensorflowlite.so` 保留原版——`libimgToSgf.so`/`libleelaz.so` 对它带版本节点依赖，C-API 运行时改为部署在 App 的 `files/app/libtensorflowlite.so`，litertbackend 的回退搜索会找到它）。
