@@ -305,6 +305,9 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     nm = nm.substr(b, q - b + 1);
     // nbt 层名 -> 标准层名（见 mapLayerName）
     nm = mapLayerName(nm);
+    // ACTIVATION_MISH 是标记行（无参数），下面的分派会把它当普通标记跳过；
+    // 这里先记下来，bnRelu 据此用 MISH 而不是 ReLU。
+    if (nm == "ACTIVATION_MISH") out->useMish = true;
     const size_t afterName = c.p;
 
     // 参数行
@@ -798,13 +801,21 @@ __attribute__((noinline)) void conv1x1(
 
 // BN + ReLU：out = mask ? max(in*scale + bias, 0) : 0
 // 文件里的 std 槽位存的是方差；has_scale 为 0 时 scale 视作 1。
+// MISH(x) = x * tanh(softplus(x))，softplus 用稳定的写法。
+// nbt 模型（b18/b28）的主干末端与各头的激活都是它，不是 ReLU。
+static inline float mishScalar(float x) {
+  const float sp = (x > 0.0f ? x : 0.0f) + std::log1p(std::exp(-std::fabs(x)));
+  return x * std::tanh(sp);
+}
+
 void bnRelu(
   std::vector<float>* v, int C, int nnX, int nnY,
   const std::vector<float>& mean,
   const std::vector<float>& var,
   const std::vector<float>& beta,
   const float* mask,
-  float epsilon
+  float epsilon,
+  bool mish = false
 ) {
   // 每 eval 调 3 次；原来每次都 new 两个 vector（malloc + 清零），实测占头部
   // 时间的可观测一截。改常驻缓冲，只重算系数，不分配。
@@ -823,6 +834,25 @@ void bnRelu(
     const float32x4_t vs = vdupq_n_f32(s);
     const float32x4_t vb = vdupq_n_f32(b);
     const float32x4_t zero = vdupq_n_f32(0.0f);
+    if (mish) {
+      // 先保证正确：MISH 逐元素走标量（NEON 版 exp/tanh 后面再做）。
+      for (; i + 4 <= plane; i += 4) {
+        float32x4_t x = vld1q_f32(p + i);
+        x = vmlaq_f32(vb, x, vs);
+        float t[4];
+        vst1q_f32(t, x);
+        for (int k = 0; k < 4; k++) t[k] = mishScalar(t[k]);
+        x = vld1q_f32(t);
+        float32x4_t m = vld1q_f32(mask + i);
+        x = vmulq_f32(x, m);
+        vst1q_f32(p + i, x);
+      }
+      for (; i < plane; i++) {
+        float x = p[i] * s + b;
+        p[i] = (mask[i] == 1.0f) ? mishScalar(x) : 0.0f;
+      }
+      continue;
+    }
     for (; i + 4 <= plane; i += 4) {
       float32x4_t x = vld1q_f32(p + i);
       x = vmlaq_f32(vb, x, vs);
@@ -941,14 +971,14 @@ void computeNNHead(
     t = trunkBuf.data();
   }
   if (w.hasTrunkNorm && w.trunkMean.size() == (size_t)C) {
-    bnRelu(&trunkBuf, C, nnX, nnY, w.trunkMean, w.trunkStd, w.trunkBeta, mask, w.epsilon);
+    bnRelu(&trunkBuf, C, nnX, nnY, w.trunkMean, w.trunkStd, w.trunkBeta, mask, w.epsilon, w.useMish);
     t = trunkBuf.data();
   }
 
   // ---- policy head ----
   conv1x1(t, C, nnX, nnY, w.p1Conv, w.cP1, &p1);
   conv1x1(t, C, nnX, nnY, w.g1Conv, w.cP1, &g1);
-  bnRelu(&g1, w.cP1, nnX, nnY, w.g1Mean, w.g1Std, w.g1Beta, mask, w.epsilon);
+  bnRelu(&g1, w.cP1, nnX, nnY, w.g1Mean, w.g1Std, w.g1Beta, mask, w.epsilon, w.useMish);
   poolRowsGPool(g1, w.cP1, nnX, nnY, mask, maskSum, &gp);
   matmulVec(gp, w.cP1 * 3, w.gpoolToBias, w.cP1, &g1Bias);
   // p1 += g1Bias（在空间维上广播）
@@ -960,7 +990,7 @@ void computeNNHead(
       for (size_t i = 0; i < plane; i++) p[i] += b;
     }
   }
-  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon);
+  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish);
   {
     // 每 eval 都 new vector 的开销不小（4 个 361 元素 + 小向量），改常驻 scratch。
     static thread_local std::vector<float> pol, passLogit;
@@ -972,11 +1002,13 @@ void computeNNHead(
 
   // ---- value head ----
   conv1x1(t, C, nnX, nnY, w.v1Conv, w.cV1, &v1);
-  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon);
+  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish);
   poolRowsValueHead(v1, w.cV1, nnX, nnY, maskSum, &vp);
   matmulVec(vp, w.cV1 * 3, w.v2Mul, w.cV2, &v2);
   for (int i = 0; i < w.cV2; i++) v2[(size_t)i] += w.v2Bias[(size_t)i];
-  for (int i = 0; i < w.cV2; i++) v2[(size_t)i] = actFn(v2[(size_t)i]);
+  // v2 之后的激活：标准模型是 ReLU，nbt（b18/b28）是 MISH（value_head.act2）。
+  for (int i = 0; i < w.cV2; i++)
+    v2[(size_t)i] = w.useMish ? mishScalar(v2[(size_t)i]) : actFn(v2[(size_t)i]);
 
   {
     static thread_local std::vector<float> val;

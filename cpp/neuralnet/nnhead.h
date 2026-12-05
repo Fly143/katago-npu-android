@@ -28,6 +28,9 @@ struct NNHeadWeights {
   // .tflite 的输出是最后一个卷积的 bias-add，还没过这一步；头必须吃它的输出。
   // 这两层就在 .bin.gz 里紧跟在 ginputw 之后。
   bool hasTrunkNorm = false;
+  // nbt（b18/b28）的头部/主干激活是 MISH 而不是 ReLU；sidecar 里的
+  // ACTIVATION_MISH 标记会置起它，bnRelu 据此切换。
+  bool useMish = false;
   std::vector<float> trunkMean, trunkStd, trunkBeta;
 
   // policy head
