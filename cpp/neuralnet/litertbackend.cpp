@@ -486,14 +486,35 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     fprintf(stderr, "LiteRT: delegate skel dir = %s\n", skelDir.c_str());
   }
   std::vector<const char*> keys = {"backend_type", "htp_performance_mode", "log_level"};
+  // HTP 性能档位用文件覆盖（App 不给注入环境变量）：htp_perf=<0..4>。
+  // 实测 4 线程下 DSP ~0.6ms/次（≈1667/s 天花板），换档位是少数还能动的旋钮。
+  std::string perfOverride;
+  {
+    FILE* tf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_htp_perf", "r");
+    if (tf != nullptr) {
+      char buf[16] = {0};
+      if (fgets(buf, sizeof(buf), tf) != nullptr) perfOverride = buf;
+      fclose(tf);
+      while (!perfOverride.empty() &&
+             (perfOverride.back() == '\n' || perfOverride.back() == '\r' ||
+              perfOverride.back() == ' '))
+        perfOverride.pop_back();
+      if (!perfOverride.empty())
+        fprintf(stderr, "LiteRT: htp_performance_mode overridden -> %s\n",
+                perfOverride.c_str());
+    }
+  }
   // KATAGO_QNN_LOG 提高 QNN delegate 日志级别，用来查哪些算子被丢回 CPU
   // （HTP 不支持的算子每次都要 NPU↔CPU 全图同步，是 invoke 变慢的头号嫌疑）。
   const char* qlog = getenv("KATAGO_QNN_LOG");
   // KATAGO_QNN_BACKEND 覆盖后端（htp/cpu/gpu）。用来验证 HTP 是否真的在执行：
   // 若 QNN-CPU 的 invoke 与 HTP 同量级，说明时间根本不在 NPU 上。
   const char* qbe = getenv("KATAGO_QNN_BACKEND");
-  std::vector<const char*> vals = {qbe != nullptr ? qbe : "htp",
-                                   perf != nullptr ? perf : "2",
+  static std::string perfBuf;
+  if (!perfOverride.empty()) perfBuf = perfOverride;
+  const char* perfUse = !perfOverride.empty() ? perfBuf.c_str()
+                                              : (perf != nullptr ? perf : "2");
+  std::vector<const char*> vals = {qbe != nullptr ? qbe : "htp", perfUse,
                                    qlog != nullptr ? qlog : "0"};
   // KATAGO_QNN_PROF 打开 QNN 逐算子 profiling，值就是 profiling 级别：
   // 1=BASIC（只有 create/reset/free，没有逐算子数据），2=DETAILED（逐算子耗时），
@@ -521,6 +542,29 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
       {"KATAGO_HTP_FOLD_RELU", "htp_use_fold_relu", 4},
   };
   bool foldReluSeen = false;
+  // HMX = 骁龙 NPU 里专门跑矩阵乘/卷积的硬件单元。默认不传这个键，等于让 QNN
+  // 自己决定走不走 HMX；注释里一直怀疑「不走 HMX 等于用通用单元」。用文件开关
+  // 做 A/B：kt_htp_hmx = 0/1。
+  std::string hmxOverride;
+  {
+    FILE* tf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_htp_hmx", "r");
+    if (tf != nullptr) {
+      char buf[16] = {0};
+      if (fgets(buf, sizeof(buf), tf) != nullptr) hmxOverride = buf;
+      fclose(tf);
+      while (!hmxOverride.empty() && (hmxOverride.back() == '\n' ||
+                                      hmxOverride.back() == '\r' ||
+                                      hmxOverride.back() == ' '))
+        hmxOverride.pop_back();
+    }
+  }
+  if (!hmxOverride.empty()) {
+    static std::string hmxBuf = hmxOverride;
+    optBuf[0] = hmxBuf;
+    keys.push_back("htp_use_conv_hmx");
+    vals.push_back(optBuf[0].c_str());
+    fprintf(stderr, "LiteRT: delegate htp_use_conv_hmx=%s\n", optBuf[0].c_str());
+  }
   for (const auto& e : extra) {
     if (const char* v = getenv(e.env)) {
       optBuf[e.slot] = v;
@@ -552,18 +596,37 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   // 原版引擎走的是 TFLite 内置的 StatefulNnApiDelegate（NnApi/Hexagon 路径），
   // 从不使用 QnnTFLiteDelegate。KATAGO_EXEC=nnapi 切到同一路径，用于和原版对齐
   // 测量；默认仍是 QnnTFLiteDelegate。
-  const bool useNnApi = getenv("KATAGO_EXEC") != nullptr && strcmp(getenv("KATAGO_EXEC"), "nnapi") == 0;
+  std::string execOverride;
+  {
+    FILE* tf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_exec", "r");
+    if (tf != nullptr) {
+      char buf[16] = {0};
+      if (fgets(buf, sizeof(buf), tf) != nullptr) execOverride = buf;
+      fclose(tf);
+      while (!execOverride.empty() &&
+             (execOverride.back() == '\n' || execOverride.back() == '\r' ||
+              execOverride.back() == ' '))
+        execOverride.pop_back();
+    }
+  }
+  const char* execEnv = !execOverride.empty() ? execOverride.c_str() : getenv("KATAGO_EXEC");
+  if (!execOverride.empty())
+    fprintf(stderr, "LiteRT: exec layer overridden -> %s\n", execOverride.c_str());
+  const bool useNnApi = execEnv != nullptr && strcmp(execEnv, "nnapi") == 0;
+  const bool forceNoDelegate = execEnv != nullptr && strcmp(execEnv, "cpu") == 0;
   // KATAGO_NO_DELEGATE=1: 不挂任何 delegate，纯 TFLite CPU。用来区分
   // "模型本身坏了" 和 "delegate + 图分区有问题" —— 两者报的错很像。
   // 另外支持模型目录放一个 no_delegate.marker 文件来按模型切换（App 里没法
   // 注入环境变量，这样不用重打包就能做 CPU 对照实验）。
-  const bool noDelegate = getenv("KATAGO_NO_DELEGATE") != nullptr ||
+  const bool noDelegate = forceNoDelegate || getenv("KATAGO_NO_DELEGATE") != nullptr ||
                           fileExists(dirOf(graphPath) + "/no_delegate.marker") ||
                           fileExists(dirOf(dirOf(graphPath)) + "/no_delegate.marker");
   if (noDelegate) {
+    ctx->execKind = 0;
     ctx->tfDelegate = nullptr;
     fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + 纯 CPU（KATAGO_NO_DELEGATE=1）\n");
   } else if (useNnApi) {
+    ctx->execKind = 1;
     if (api->OptionsSetUseNNAPI == nullptr) {
       fprintf(stderr, "LiteRT: 当前 libtensorflowlite.so 没有 TfLiteInterpreterOptionsSetUseNNAPI\n");
       return false;
@@ -571,6 +634,19 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     ctx->tfDelegate = nullptr;
     fprintf(stderr, "LiteRT: 执行层 = TFLite interpreter + StatefulNnApiDelegate（KATAGO_EXEC=nnapi）\n");
   } else {
+    ctx->execKind = 2;
+    for (size_t i = 0; i < keys.size(); i++) {
+      ctx->delKeys.push_back(keys[i] != nullptr ? keys[i] : "");
+      ctx->delVals.push_back(vals[i] != nullptr ? vals[i] : "");
+    }
+    // cache_dir 的公共前缀：每线程再加 /qnn_t<N>，避免多线程同时编译/恢复同一份
+    // HTP 缓存（上次每线程解释器方案就是这么挂的：抢不到的线程静默回退 CPU）。
+    for (size_t i = 0; i < ctx->delKeys.size(); i++) {
+      if (ctx->delKeys[i] == "cache_dir") {
+        ctx->qnnCacheBase = ctx->delVals[i];
+        break;
+      }
+    }
     ctx->tfDelegate = api->PluginCreateDelegate(keys.data(), vals.data(), keys.size());
     if (ctx->tfDelegate == nullptr) {
       fprintf(stderr, "LiteRT: QnnTFLiteDelegate 创建失败\n");
@@ -598,6 +674,7 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
     if (v > 0) tfThreads = v;
   }
   api->OptionsSetNumThreads(opts, tfThreads);
+  ctx->tfThreads = tfThreads;
   // KATAGO_NO_XNNPACK=1：关掉内置 XNNPack。默认开着，它会抢走 conv/fc。
   if (getenv("KATAGO_NO_XNNPACK") != nullptr && api->OptionsSetUseXNNPACK != nullptr) {
     api->OptionsSetUseXNNPACK(opts, false);
@@ -988,6 +1065,59 @@ void freeComputeContext(ComputeContext* computeContext) {
   delete computeContext;
 }
 
+// 每线程建一份 delegate + 解释器。创建期必须串行：多线程同时对同一 cache_dir
+// 做 HTP 图编译/恢复会互相踩（上次方案的失败点），而且每线程给独立的
+// <cache>/qnn_t<N> 目录，缓存文件也不再共享。
+static std::mutex g_threadInterpCreateMutex;
+static std::atomic<int> g_threadInterpSeq{0};
+
+static void* makeThreadInterp(ComputeContext* ctx, void* model, int threadSlot) {
+  auto* api = reinterpret_cast<TfApi*>(ctx->tfApi);
+  if (api == nullptr || model == nullptr) return nullptr;
+  void* opts = api->OptionsCreate();
+  if (opts == nullptr) return nullptr;
+
+  std::vector<const char*> kp, vp;
+  std::vector<std::string> owned;   // keep the per-thread cache_dir string alive
+  for (size_t i = 0; i < ctx->delKeys.size(); i++) {
+    if (ctx->delKeys[i] == "cache_dir" && !ctx->qnnCacheBase.empty()) {
+      owned.push_back(ctx->qnnCacheBase + "/qnn_t" + std::to_string(threadSlot));
+      kp.push_back(ctx->delKeys[i].c_str());
+      vp.push_back(owned.back().c_str());
+    } else {
+      kp.push_back(ctx->delKeys[i].c_str());
+      vp.push_back(ctx->delVals[i].c_str());
+    }
+  }
+  void* delegate = nullptr;
+  if (ctx->execKind == 2) {
+    delegate = api->PluginCreateDelegate(kp.data(), vp.data(), kp.size());
+    if (delegate == nullptr) {
+      fprintf(stderr, "LiteRT: thread %d QNN delegate 创建失败\n", threadSlot);
+      return nullptr;
+    }
+    api->OptionsAddDelegate(opts, delegate);
+  } else if (ctx->execKind == 1 && api->OptionsSetUseNNAPI != nullptr) {
+    api->OptionsSetUseNNAPI(opts, true);
+  }
+  api->OptionsSetNumThreads(opts, ctx->tfThreads);
+  if (getenv("KATAGO_NO_XNNPACK") != nullptr && api->OptionsSetUseXNNPACK != nullptr) {
+    api->OptionsSetUseXNNPACK(opts, false);
+  }
+  void* interp = api->InterpCreate(model, opts);
+  if (interp == nullptr) {
+    fprintf(stderr, "LiteRT: thread %d interpreter 创建失败\n", threadSlot);
+    return nullptr;
+  }
+  if (api->AllocateTensors(interp) != 0) {
+    fprintf(stderr, "LiteRT: thread %d AllocateTensors 失败\n", threadSlot);
+    return nullptr;
+  }
+  fprintf(stderr, "LiteRT: thread %d per-thread interpreter ready (cache=%s)\n",
+          threadSlot, owned.empty() ? "(shared)" : owned.back().c_str());
+  return interp;
+}
+
 ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* loadedModel, Logger* logger,
                                    int maxBatchSize, bool requireExactNNLen, bool inputsUseNHWC,
                                    int gpuIdxForThisThread, int serverThreadIdx) {
@@ -1003,6 +1133,23 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
 
   auto h = std::make_unique<ComputeHandle>();
   h->context = context;
+
+  // 每线程一份解释器 + delegate。创建串行化；任一步失败就退回共享解释器
+  // （ownInterp=false，getOutput 会继续用全局锁），不静默降级成 CPU 图。
+  {
+    const int slot = g_threadInterpSeq.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_threadInterpCreateMutex);
+    h->interp = makeThreadInterp(context, context->tfModel, slot);
+    if (h->interp != nullptr) {
+      if (context->tfModelFast != nullptr) {
+        h->interpFast = makeThreadInterp(context, context->tfModelFast, slot);
+      }
+      h->ownInterp = true;
+      context->perThread = true;
+    } else {
+      fprintf(stderr, "LiteRT: thread %d 回退到共享解释器（将使用全局锁）\n", slot);
+    }
+  }
   // ModelDesc does not carry the board size; it is a per-call parameter of
   // createComputeContext, so the context is where it lives.
   h->nnXLen = context->nnXLen;
@@ -1038,7 +1185,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     const int numInputs = (int)tfApi->GetInCount(context->tfInterp);
     for (int i = 0; i < numInputs; i++) {
       BufferSlot slot;
-      createSlot(context, i, true, slot);
+      createSlot(context, i, true, slot, h->interp);
       h->inputs.push_back(slot);
     }
   }
@@ -1144,7 +1291,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     const int numOutputs = (int)tfApi->GetOutCount(context->tfInterp);
     for (int i = 0; i < numOutputs; i++) {
       BufferSlot slot;
-      createSlot(context, i, false, slot);
+      createSlot(context, i, false, slot, h->interp);
       h->outputs.push_back(slot);
     }
 
@@ -1167,12 +1314,12 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
       if (namesOk) {
         for (int i = 0; i < nIn; i++) {
           BufferSlot s;
-          createSlot(context, i, true, s, context->tfInterpFast);
+          createSlot(context, i, true, s, h->interpFast);
           h->inputsFast.push_back(s);
         }
         for (int i = 0; i < numOutputs; i++) {
           BufferSlot s;
-          createSlot(context, i, false, s, context->tfInterpFast);
+          createSlot(context, i, false, s, h->interpFast);
           h->outputsFast.push_back(s);
         }
         h->hasFastModel = true;
@@ -1274,7 +1421,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   // 锁现在只覆盖到读输出，头/策略组装在锁外，多个线程会并发累加，所以必须原子。
   // 每 64 次打一行汇总，避免日志淹没真正的搜索输出。
   using clk = std::chrono::steady_clock;
-  static std::atomic<long long> accInput{0}, accInvoke{0}, accRead{0}, accHead{0};
+  static std::atomic<long long> accInput{0}, accInvoke{0}, accRead{0}, accHead{0}, accAlloc{0};
   // invoke 的墙钟时间里有多少是本线程真在算、多少是在等 NPU 返回。
   // CLOCK_THREAD_CPUTIME_ID 只累计本线程 CPU 时间；两者之差就是等待。
   static std::atomic<long long> accInvokeCpu{0};
@@ -1299,7 +1446,9 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   for (int row = 0; row < numBatchEltsFilled; row++) {
     // 本行的「写输入 → invoke → 读输出」全程持锁：三步都碰共享的解释器张量
     // 内存。读完就放开，让头/策略组装与别的线程的 NPU 推理重叠。
-    runLock.lock();
+    // 每线程有自己的解释器时张量内存互不相干，锁整个跳过；退回共享解释器的
+    // 线程才需要串行（它们之间会互相踩张量）。
+    if (!h->ownInterp) runLock.lock();
     // tMark 在循环外设的，会把等锁时间算进 input。拿到锁之后重新起表，
     // 否则 input 读出来是 6ms（全是在锁上排队），分阶段数字没法用。
     tMark = clk::now();
@@ -1353,8 +1502,10 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
         h->fastActive = allValid;
       }
     }
-    void* activeInterp =
-        h->fastActive ? h->context->tfInterpFast : h->context->tfInterp;
+    void* activeInterp = h->ownInterp
+                             ? (h->fastActive ? h->interpFast : h->interp)
+                             : (h->fastActive ? h->context->tfInterpFast
+                                              : h->context->tfInterp);
 
     // A tensor the accelerator owns has no host mapping; those are the dangling inputs an
     // export can leave behind, already bound by the runtime. Writing would throw.
@@ -1467,20 +1618,40 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
     // delegate 随后报 "Input tensor N lacks data"。KATAGO_NO_ALLOC_PER_INVOKE=1 关掉。
     {
       auto* api = reinterpret_cast<TfApi*>(h->context->tfApi);
-      struct timespec c0, c1;
+      // 每次评估都 AllocateTensors 会让 QNN delegate 重新把张量缓冲区绑到 NPU
+      // 上下文——这部分很可能就是 invoke 里 cpu 时间的大头。用一个文件开关做 A/B
+      // （App 不给我们注入环境变量，KT_SKIP_ALLOC=0/1 放在模型目录上一级）。
+      bool skipAlloc = getenv("KATAGO_NO_ALLOC_PER_INVOKE") != nullptr;
+      {
+        static int cached = -1;
+        if (cached < 0) {
+          cached = 0;
+          FILE* tf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_skip_alloc", "r");
+          if (tf != nullptr) {
+            int v = 0;
+            if (fscanf(tf, "%d", &v) == 1) cached = (v != 0);
+            fclose(tf);
+          }
+        }
+        if (cached) skipAlloc = true;
+      }
+      struct timespec c0, c1, c2;
       clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
-      const bool skipAlloc = getenv("KATAGO_NO_ALLOC_PER_INVOKE") != nullptr;
       if (!skipAlloc && api->AllocateTensors != nullptr &&
           api->AllocateTensors(activeInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterAllocateTensors 失败");
       }
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
       if (api->Invoke(activeInterp) != 0) {
         throw std::runtime_error("TFLite: TfLiteInterpreterInvoke 失败");
       }
-      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
-      const long long cpuUs =
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c2);
+      const long long allocUs =
           (long long)(c1.tv_sec - c0.tv_sec) * 1000000LL + (c1.tv_nsec - c0.tv_nsec) / 1000;
-      accInvokeCpu.fetch_add(cpuUs, std::memory_order_relaxed);
+      const long long invokeUs =
+          (long long)(c2.tv_sec - c1.tv_sec) * 1000000LL + (c2.tv_nsec - c1.tv_nsec) / 1000;
+      accAlloc.fetch_add(allocUs, std::memory_order_relaxed);
+      accInvokeCpu.fetch_add(invokeUs, std::memory_order_relaxed);
     }
     const auto tStage3 = clk::now();
     accInvoke.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(tStage3 - tMark).count(),
@@ -1536,7 +1707,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
     // 输出已经拷进 h->outputTensors（每个 NN 线程自己的），解释器那份不再需要。
     // 从这里到本行结束只碰 per-thread 状态，放开锁让别的线程进 NPU。
-    runLock.unlock();
+    if (!h->ownInterp) runLock.unlock();
 
     // One-shot structural dump of the raw graph outputs. A converted graph does not
     // advertise which channel is the policy and which is the value; printing per-channel
@@ -1626,10 +1797,34 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       // invoke_cpu 是 invoke 墙钟里本线程真在算的部分，差值 = 等 NPU。
       // invoke_cpu << invoke  -> 卡在 NPU（图本身慢）
       // invoke_cpu ≈ invoke  -> 卡在 CPU（我们或 QNN 的 CPU 侧代码）
+      const long long na = accAlloc.exchange(0, std::memory_order_relaxed);
+      const double tIn = ni / k, tInv = nv / k, tAlloc = na / k, tCpu = nc / k,
+                   tRead = nr / k, tHead = nh / k;
+      // 客观吞吐：从引擎启动到此刻的总调用数 / 墙钟秒数。分阶段均值与实测 v/s
+      // 对不上时（比如持锁 0.65ms 却跑出 2500/s），靠这个数判断到底谁错了。
+      static const auto t0 = clk::now();
+      static std::atomic<long long> totalCalls{0};
+      const long long tc = totalCalls.fetch_add(64, std::memory_order_relaxed) + 64;
+      const double secs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count() / 1000.0;
+      const double rate = secs > 0.5 ? (double)tc / secs : 0.0;
       fprintf(stderr,
-              "LiteRT-TIME per call (avg of 64): input=%.2fms invoke=%.2fms (cpu %.2fms) read=%.2fms head=%.2fms total=%.2fms\n",
-              ni / k, nv / k, nc / k, nr / k, nh / k,
-              (ni + nv + nr + nh) / k);
+              "LiteRT-TIME rate=%.0f/s calls=%lld | per call: input=%.2fms invoke=%.2fms (alloc %.2fms cpu %.2fms) read=%.2fms head=%.2fms total=%.2fms\n",
+              rate, tc, tIn, tInv, tAlloc, tCpu, tRead, tHead, tIn + tInv + tRead + tHead);
+      // App 的日志界面只收 logger 输出、不落 stderr，而引擎 stderr 又不进 gtp_logs，
+      // 所以分阶段耗时在设备上根本拿不到。这里把它追加写到模型目录上一级
+      // （App 私有 files/app/，和 kt_nn_threads 同目录，引擎一定能写）。
+      {
+        // 只保留最新一份（64 次评估一行，追加会每秒写几十行把文件撑爆）。
+        FILE* tfp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_timing.txt", "w");
+        if (tfp != nullptr) {
+          fprintf(tfp,
+                  "rate=%.0f/s calls=%lld secs=%.1f | in=%.2f invoke=%.2f alloc=%.2f cpu=%.2f read=%.2f head=%.2f total=%.2f\n",
+                  rate, tc, secs, tIn, tInv, tAlloc, tCpu, tRead, tHead,
+                  tIn + tInv + tRead + tHead);
+          fclose(tfp);
+        }
+      }
       nCalls.store(0, std::memory_order_relaxed);
     }
 

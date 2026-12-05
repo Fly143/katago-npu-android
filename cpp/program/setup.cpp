@@ -205,16 +205,41 @@ vector<NNEvaluator*> Setup::initializeNNEvaluators(
       computeDefaultEigenBackendThreads(expectedConcurrentEvals,logger);
 
     // App 的 gtp.cfg 把 numNNServerThreadsPerModel 定死为 1，所有评估因此完全串行
-    // （吞吐 = 1/单次延迟），NPU 推断与 CPU 头部无法跨线程重叠。在公共目录放一个
-    // 整数文件即可覆盖（引擎以 app uid 运行，能读 /storage/emulated/0），用于做
-    // 1/2/4 线程 A/B，不必重打包。
+    // （吞吐 = 1/单次延迟），NPU 推断与 CPU 头部无法跨线程重叠。用一个整数文件
+    // 覆盖它，做 1/2/4 线程 A/B，不必重打包。
+    //
+    // 找文件的顺序有讲究：App 每次启动都会重写 gtp.cfg（把值改回 1），所以不能靠
+    // 改配置；而 /storage/emulated/0 下由 adb shell 创建的文件会被 FUSE 改写属主
+    // （显示成 media_rw/660），引擎（app uid）读不到。**模型目录的上一级**是
+    // App 私有目录 files/app/，引擎一定能读，也正好是用户导入模型时的落点旁边。
     {
-      FILE* tf = fopen("/storage/emulated/0/kt_nn_threads", "r");
-      if (tf != nullptr) {
+      std::vector<std::string> cands;
+      cands.push_back("/storage/emulated/0/kt_nn_threads");
+      // <app>/files/app/external_model/<model> -> <app>/files/app/kt_nn_threads
+      {
+        size_t slash = nnModelFile.find_last_of("/\\");
+        if (slash != std::string::npos) {
+          std::string dir = nnModelFile.substr(0, slash);
+          size_t up = dir.find_last_of("/\\");
+          if (up != std::string::npos) {
+            std::string parent = dir.substr(0, up);
+            if (!parent.empty()) cands.push_back(parent + "/kt_nn_threads");
+            size_t up2 = parent.find_last_of("/\\");
+            if (up2 != std::string::npos && up2 > 0)
+              cands.push_back(parent.substr(0, up2) + "/kt_nn_threads");
+          }
+        }
+      }
+      for (size_t ci = 0; ci < cands.size(); ci++) {
+        FILE* tf = fopen(cands[ci].c_str(), "r");
+        if (tf == nullptr) continue;
         int v = 0;
         if (fscanf(tf, "%d", &v) == 1 && v >= 1 && v <= 32) {
           numNNServerThreadsPerModel = v;
-          logger.write("numNNServerThreadsPerModel overridden by /storage/emulated/0/kt_nn_threads = " + Global::intToString(v));
+          logger.write("numNNServerThreadsPerModel overridden by " + cands[ci] +
+                       " = " + Global::intToString(v));
+          fclose(tf);
+          break;
         }
         fclose(tf);
       }

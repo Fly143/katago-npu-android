@@ -90,9 +90,18 @@ struct ComputeContext {
   // TfLiteDelegate 的不透明指针。
   void* tfApi = nullptr;      // TfApi*
   void* tfModel = nullptr;    // TfLiteModel*
-  void* tfInterp = nullptr;   // TfLiteInterpreter*
+  void* tfInterp = nullptr;   // TfLiteInterpreter*（创建期校验用；运行走每线程那份）
   void* tfDelegate = nullptr; // TfLiteDelegate*
   void* tfLib = nullptr;      // dlopen 原生 libtensorflowlite.so 的句柄
+
+  // 重建每线程 delegate/解释器所需的参数（delegate 本体是每线程一份，见
+  // makeThreadInterp）。
+  std::vector<std::string> delKeys;
+  std::vector<std::string> delVals;
+  int execKind = 2;   // 0=纯CPU 1=NNAPI 2=QNN delegate
+  int tfThreads = 4;
+  bool perThread = false;   // 每线程解释器创建成功（getOutput 就不用全局锁）
+  std::string qnnCacheBase; // 每线程 cache_dir 的公共前缀
 
   // 可选的免掩码快图（<base>_maskless.tflite）。满盘时主图里 43 个掩码乘法全是
   // 恒等变换（mask 全 1），跳过它们 invoke 0.95 -> 0.81ms；小棋盘仍走主图，
@@ -144,6 +153,13 @@ struct BufferSlot {
 
 struct ComputeHandle {
   ComputeContext* context = nullptr;
+
+  // 本线程自己的解释器 + delegate。有了它们，getOutput 的「写输入→Invoke→读输出」
+  // 就只碰自己的张量内存，全局锁可以整个去掉，NPU 推断与 CPU 头部跨线程重叠。
+  void* interp = nullptr;      // TfLiteInterpreter*
+  void* interpFast = nullptr;  // TfLiteInterpreter*（可选无 mask 快图）
+  void* delegate = nullptr;    // TfLiteDelegate*（本线程私有）
+  bool ownInterp = false;      // 创建成功；false 时退回共享解释器 + 锁
 
   int nnXLen = 0;
   int nnYLen = 0;
