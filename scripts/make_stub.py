@@ -70,54 +70,62 @@ def make_stub(src_path, dst_path):
     header = "%s\n%s\n%s\n%s\ntrunk\n%s\n%s\n" % (
         name, SIDECAR_VERSION, in_ch, glob_ch, num_blocks, "\n".join(dims))
 
-    # ---- ginputw block: "ginputw\n<ic>\n<oc>\n" "@BIN@" + ic*oc float32 + "\n"
-    # (see nnhead.cpp: "@BIN@" is NOT followed by a newline -- match it by
-    # bytes, never by line; the float block ends with one '\n'.)
-    g_off = raw.find(b"\nginputw\n", trunk_at + len(b"\ntrunk\n"))
-    if g_off < 0:
-        raise ValueError("no ginputw block found")
-    g_off += 1                            # point at 'g' of ginputw
-    g_lines, g_pos = read_lines(raw, g_off, 3)
-    if g_lines[0] != "ginputw":
-        raise ValueError("ginputw parse mismatch: %r" % g_lines[0])
-    ic, oc = int(g_lines[1]), int(g_lines[2])
-    if raw[g_pos:g_pos + 5] == b"@BIN@":
-        # version >= 10: "@BIN@" + ic*oc little-endian float32 + "\n"
-        floats_bytes = ic * oc * 4
-        g_end = g_pos + 5 + floats_bytes
-        if raw[g_end:g_end + 1] != b"\n":
-            raise ValueError("expected '\\n' after ginputw floats at %d" % g_end)
-        g_end += 1
-    else:
-        # version 8 (b10/b15 ...): the weights are plain space-separated text
-        # floats, no @BIN@ marker, wrapped across lines (128 values/line = oc).
-        want = ic * oc
-        vals = []
-        pos2 = g_pos
-        while len(vals) < want:
-            nl = raw.find(b"\n", pos2)
-            if nl < 0:
-                raise ValueError("unterminated ginputw text block at %d" % pos2)
-            vals.extend(raw[pos2:nl].split())
-            pos2 = nl + 1
-        if len(vals) != want:
-            raise ValueError("ginputw text block has %d values, expected %d"
-                             % (len(vals), want))
-        g_end = pos2
-    # sanity: the block must be followed by another layer name line
-    nxt, _ = read_lines(raw, g_end, 1)
-    if not nxt[0] or not nxt[0][0].isalpha():
-        raise ValueError("ginputw block end does not land on a layer name: %r" % nxt[0])
-    ginputw_block = raw[g_off:g_end]
-
-    # ---- tail: from "trunk/norm" to EOF (trunk/norm + trunk/actv + heads)
-    t_off = raw.find(b"\ntrunk/norm\n")
+    # ---- head start: the ginputw block (standard) or the norm marker (nbt).
+    # nbt files (b18/b28, version 14) have no ginputw at all -- the trunk
+    # projects the global features itself and the CPU head never uses it
+    # (gEmbedInputIdx is -1) -- and their trunk/norm is called
+    # model.norm_trunkfinal, sitting after the trunk blocks instead of before
+    # them. Take whichever marker comes first.
+    search_from = trunk_at + len(b"\ntrunk\n")
+    g_off = raw.find(b"\nginputw\n", search_from)
+    t_off = raw.find(b"\ntrunk/norm\n", search_from)
     if t_off < 0:
-        raise ValueError("no trunk/norm marker found")
+        t_off = raw.find(b"\nmodel.norm_trunkfinal\n", search_from)
+    if t_off < 0:
+        raise ValueError("no trunk/norm (or nbt norm_trunkfinal) marker found")
+    have_g = g_off >= 0 and g_off < t_off
+    ginputw_block = b""
+    ic = oc = 0
+    if have_g:
+        g_off += 1                            # point at 'g' of ginputw
+        g_lines, g_pos = read_lines(raw, g_off, 3)
+        if g_lines[0] != "ginputw":
+            raise ValueError("ginputw parse mismatch: %r" % g_lines[0])
+        ic, oc = int(g_lines[1]), int(g_lines[2])
+        if raw[g_pos:g_pos + 5] == b"@BIN@":
+            # version >= 10: "@BIN@" + ic*oc little-endian float32 + "\n"
+            floats_bytes = ic * oc * 4
+            g_end = g_pos + 5 + floats_bytes
+            if raw[g_end:g_end + 1] != b"\n":
+                raise ValueError("expected '\\n' after ginputw floats at %d" % g_end)
+            g_end += 1
+        else:
+            # version 8 (b10/b15 ...): the weights are plain space-separated text
+            # floats, no @BIN@ marker, wrapped across lines (oc values per line).
+            want = ic * oc
+            vals = []
+            pos2 = g_pos
+            while len(vals) < want:
+                nl = raw.find(b"\n", pos2)
+                if nl < 0:
+                    raise ValueError("unterminated ginputw text block at %d" % pos2)
+                vals.extend(raw[pos2:nl].split())
+                pos2 = nl + 1
+            if len(vals) != want:
+                raise ValueError("ginputw text block has %d values, expected %d"
+                                 % (len(vals), want))
+            g_end = pos2
+        # sanity: the block must be followed by another layer name line
+        nxt, _ = read_lines(raw, g_end, 1)
+        if not nxt[0] or not nxt[0][0].isalpha():
+            raise ValueError("ginputw block end does not land on a layer name: %r" % nxt[0])
+        ginputw_block = raw[g_off:g_end]
+
+    # ---- tail: from the norm marker to EOF (norm + actv + heads)
     t_off += 1
     tail = raw[t_off:]
-    if not tail.startswith(b"trunk/norm\n"):
-        raise ValueError("tail does not start at trunk/norm")
+    if not (tail.startswith(b"trunk/norm\n") or tail.startswith(b"model.norm_trunkfinal\n")):
+        raise ValueError("tail does not start at a norm marker: %r" % tail[:40])
 
     out = header.encode("ascii") + ginputw_block + tail
     with gzip.GzipFile(dst_path, "wb", compresslevel=6, mtime=0) as f:

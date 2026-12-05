@@ -143,6 +143,35 @@ bool parseFloat(std::vector<float>* dst, size_t n, Cursor* c) {
 // 头权重加载
 // ---------------------------------------------------------------------------
 
+// nbt（b18/b28，version 14）的层名与标准 KataGo 格式不同，但头部架构完全一致，
+// 只是名字换了。这里做一次映射，下面的分派逻辑就能原样复用。
+static std::string mapLayerName(const std::string& nm) {
+  static const std::pair<const char*, const char*> kAlias[] = {
+      {"model.norm_trunkfinal", "trunk/norm"},
+      {"model.act_trunkfinal", "trunk/actv"},
+      {"model.policy_head.conv1p", "p1/intermediate_conv/w"},
+      {"model.policy_head.conv1g", "g1/w"},
+      {"model.policy_head.biasg", "g1/norm"},
+      {"model.policy_head.linear_g", "matmulg2w"},
+      {"model.policy_head.bias2", "p1/norm"},
+      {"model.policy_head.conv2p", "p2/w"},
+      {"model.policy_head.linear_pass", "matmulpass"},
+      {"model.value_head.conv1", "v1/w"},
+      {"model.value_head.bias1", "v1/norm"},
+      {"model.value_head.linear2", "v2/w"},
+      {"model.value_head.bias2", "v2/b"},
+      {"model.value_head.linear_valuehead", "v3/w"},
+      {"model.value_head.bias_valuehead", "v3/b"},
+      {"model.value_head.linear_miscvaluehead", "sv3/w"},
+      {"model.value_head.bias_miscvaluehead", "sv3/b"},
+      {"model.value_head.conv_ownership", "vownership/w"},
+  };
+  for (const auto& a : kAlias) {
+    if (nm == a.first) return a.second;
+  }
+  return nm;
+}
+
 bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string* err) {
   std::string raw;
   if (!readWholeFile(path, &raw, err)) return false;
@@ -165,25 +194,28 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     if (!c.line(&line)) { *err = "主干维度缺失"; return false; }
     dims.push_back(atoi(line.c_str()));
   }
-  // version >= 15 的官方导出会多写 trunk_norm_kind + 5 个预留行，但 BadukAI 的
-  // 10008 格式没有这几行。不要按版本猜，直接扫到唯一标记 "ginputw" 为止。
+  // 找头部起点。标准格式在 dims 之后紧跟 ginputw；nbt（b18/b28）没有 ginputw，
+  // 头部直接接在主干块之后、以 model.norm_trunkfinal 起头（可能离 dims 很远，
+  // 因为主干块夹在中间），所以按**字节**扫、取先出现的那个，不再限制 32 行。
+  bool haveGInputW = false;
   {
-    bool found = false;
-    for (int i = 0; i < 32 && c.p < raw.size(); i++) {
-      std::string t;
-      if (!c.line(&t)) break;
-      size_t b = t.find_first_not_of(" \t\r");
-      size_t q = t.find_last_not_of(" \t\r");
-      if (b == std::string::npos) continue;
-      t = t.substr(b, q - b + 1);
-      if (t == "ginputw") {
-        // 回退到这一行开头，交给下面的 ginputw 分支正常读
-        c.p = c.p - (t.size() + 1);
-        found = true;
-        break;
-      }
+    const size_t gAt = raw.find("\nginputw\n", c.p);
+    const size_t nAt = raw.find("\ntrunk/norm\n", c.p);
+    const size_t mAt = raw.find("\nmodel.norm_trunkfinal\n", c.p);
+    size_t normAt = std::string::npos;
+    if (nAt != std::string::npos) normAt = nAt;
+    if (mAt != std::string::npos && (normAt == std::string::npos || mAt < normAt))
+      normAt = mAt;
+    if (gAt != std::string::npos && (normAt == std::string::npos || gAt < normAt)) {
+      c.p = gAt + 1;            // 站在 "ginputw" 行首
+      haveGInputW = true;
+    } else if (normAt != std::string::npos) {
+      c.p = normAt + 1;         // 站在 trunk/norm（或其别名）行首
+      haveGInputW = false;
+    } else {
+      *err = "找不到 ginputw / trunk/norm 标记";
+      return false;
     }
-    if (!found) { *err = "找不到 ginputw 标记"; return false; }
   }
   (void)numBlocks;
 
@@ -194,14 +226,19 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
   auto skipLayer = [&]() -> bool { return false; };
   (void)skipLayer;
 
-  // ginputw：name + ic, oc + 浮点块
-  if (!c.line(&line) || line != "ginputw") { *err = "ginputw 缺失"; return false; }
-  if (!c.line(&line)) { *err = "ginputw ic 缺失"; return false; }
-  const long gIn = atol(line.c_str());
-  if (!c.line(&line)) { *err = "ginputw oc 缺失"; return false; }
-  const long gOut = atol(line.c_str());
-  {
-    if (!parseFloat(&out->gInputW, (size_t)gIn * gOut, &c)) { *err = "ginputw 权重解析失败"; return false; }
+  // ginputw：name + ic, oc + 浮点块。nbt 格式没有这一块（主干内部自己做全局
+  // 投影），跳过即可：拆分模式下 gEmbedInputIdx=-1，computeGlobalEmbedding
+  // 根本不会被调用，gInputW 用不上。
+  if (haveGInputW) {
+    if (!c.line(&line) || line != "ginputw") { *err = "ginputw 缺失"; return false; }
+    if (!c.line(&line)) { *err = "ginputw ic 缺失"; return false; }
+    const long gIn = atol(line.c_str());
+    if (!c.line(&line)) { *err = "ginputw oc 缺失"; return false; }
+    const long gOut = atol(line.c_str());
+    if (!parseFloat(&out->gInputW, (size_t)gIn * gOut, &c)) {
+      *err = "ginputw 权重解析失败";
+      return false;
+    }
     out->hasGInputW = true;
     out->numGlobalFeatures = (int)gIn;
     if (gOut != out->cTrunk) {
@@ -211,7 +248,11 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
   }
 
   // trunk/norm：name, c_in, epsilon, has_scale, has_bias + 3~4 个浮点块
-  if (!c.line(&line) || line != "trunk/norm") { *err = "trunk/norm 缺失"; return false; }
+  if (!c.line(&line) ||
+      (line != "trunk/norm" && line != "model.norm_trunkfinal")) {
+    *err = "trunk/norm 缺失: " + line;
+    return false;
+  }
   if (!c.line(&line)) { *err = "trunk/norm c_in 缺失"; return false; }
   const long tnC = atol(line.c_str());
   if (!c.line(&line)) { *err = "trunk/norm epsilon 缺失"; return false; }   // 1e-20
@@ -236,7 +277,11 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
   }
 
   // trunk/actv：只有名字
-  if (!c.line(&line) || line != "trunk/actv") { *err = "trunk/actv 缺失"; return false; }
+  if (!c.line(&line) ||
+      (line != "trunk/actv" && line != "model.act_trunkfinal")) {
+    *err = "trunk/actv 缺失: " + line;
+    return false;
+  }
 
   // ---- 头部各层 ----
   int guard = 0;
@@ -249,6 +294,8 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     size_t q = nm.find_last_not_of(" \t\r");
     if (b == std::string::npos) continue;
     nm = nm.substr(b, q - b + 1);
+    // nbt 层名 -> 标准层名（见 mapLayerName）
+    nm = mapLayerName(nm);
     const size_t afterName = c.p;
 
     // 参数行
