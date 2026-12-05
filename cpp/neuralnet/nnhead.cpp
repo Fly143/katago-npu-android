@@ -199,18 +199,27 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
   // 因为主干块夹在中间），所以按**字节**扫、取先出现的那个，不再限制 32 行。
   bool haveGInputW = false;
   {
-    const size_t gAt = raw.find("\nginputw\n", c.p);
-    const size_t nAt = raw.find("\ntrunk/norm\n", c.p);
-    const size_t mAt = raw.find("\nmodel.norm_trunkfinal\n", c.p);
+    // c.line() 已经越过了行尾的换行，所以这里搜**不带前导换行**的标记，找到后
+    // 再回退到行首。带 \n 的写法会因为搜索起点已在标记上而永远找不到。
+    auto findLine = [&](const char* tok) -> size_t {
+      const size_t at = raw.find(tok, c.p);
+      if (at == std::string::npos) return at;
+      size_t ls = at;
+      while (ls > 0 && raw[ls - 1] != '\n') ls--;
+      return ls;
+    };
+    const size_t gAt = findLine("ginputw");
+    const size_t nAt = findLine("trunk/norm");
+    const size_t mAt = findLine("model.norm_trunkfinal");
     size_t normAt = std::string::npos;
     if (nAt != std::string::npos) normAt = nAt;
     if (mAt != std::string::npos && (normAt == std::string::npos || mAt < normAt))
       normAt = mAt;
     if (gAt != std::string::npos && (normAt == std::string::npos || gAt < normAt)) {
-      c.p = gAt + 1;            // 站在 "ginputw" 行首
+      c.p = gAt;                // 站在 "ginputw" 行首
       haveGInputW = true;
     } else if (normAt != std::string::npos) {
-      c.p = normAt + 1;         // 站在 trunk/norm（或其别名）行首
+      c.p = normAt;             // 站在 trunk/norm（或其别名）行首
       haveGInputW = false;
     } else {
       *err = "找不到 ginputw / trunk/norm 标记";

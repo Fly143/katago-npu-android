@@ -1001,6 +1001,8 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
               handle->headWeights.cTrunk, handle->headWeights.cP1,
               handle->headWeights.cV1, handle->headWeights.cV2,
               handle->headWeights.numValue, handle->headWeights.numScore);
+    } else {
+      fprintf(stderr, "SNPE: loadNNHeadWeights FAILED: %s\n", headErr.c_str());
     }
   }
   return handle.release();
