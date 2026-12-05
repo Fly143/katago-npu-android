@@ -2252,6 +2252,33 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
     #   SNPE: split model detected, head weights loaded: cTrunk=384 cP1=48 ...
     #   SNPE: split model, head computed on CPU (cTrunk=384)
     ```
+  - **设备端 CLI 环境（2026-12-06 实测，K90 PM）**：App 里的引擎跑得通、CLI 却段错误，
+    差别全在环境。**最可靠的办法是直接读正在运行的引擎进程**：
+    ```
+    # 找到引擎进程（App 跑分析时才有）
+    for p in /proc/[0-9]*; do tr '\0' ' ' < $p/cmdline 2>/dev/null | grep -q katago && echo $p; done
+    tr '\0' '\n' < /proc/<pid>/environ | grep -E 'LD_LIBRARY_PATH|ADSP'
+    ```
+    K90 PM 实测到的两行（**照抄即可**）：
+    ```
+    LD_LIBRARY_PATH=<APKLIB>:/data/data/net.kir.baduk_ai/files/app/hexagon:/vendor/lib64:/system/vendor/lib64
+    ADSP_LIBRARY_PATH=<APKLIB>;/data/data/.../app/hexagon;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp
+    ```
+    两个坑：
+    1. **`ADSP_LIBRARY_PATH` 用分号 `;` 分隔，`LD_LIBRARY_PATH` 用冒号 `:`** —— 混用会导致
+       SNPE 找不到 skel（`Failed to load skel, error: 1002` → `QnnBackend_DeviceCreate()
+       failed` → 段错误）。脚本里写 `su ... -c "A=B;C=D cmd"` 还会被 shell 当成分号断句，
+       要把路径放进脚本文件的变量里。
+    2. **`files/app/hexagon/` 才是 skel 目录**（191MB，`libQnnHtpV68~V81Skel.so`）。SNPE 2.51
+       内部走 QNN，要的是 **Qnn**Htp skel，不是 SnpeHtp skel —— 推错文件会报
+       `Undefined symbol snpe_2_51_0_skel_handle_invoke_uri`（系统 vendor 里的是旧版）。
+    其它踩过的：
+    - `/sdcard` 是 `noexec`，二进制要放 `/data/local/tmp` 或 app 自己的 files 目录
+    - `export LD_LIBRARY_PATH` 之后，脚本里的 `printf`/`grep` 会被 vendor libc++ 弄坏
+      （`cannot locate symbol _ZNSt3__113__hash_memoryEPKvm`）—— 引擎自身有
+      `pinSystemLibcxx()` 兜底，shell 工具没有；要么内联设置，要么用完立刻 `unset`
+    - 模型放 `/sdcard` 时 app uid 读不到，放 `/data/data/<pkg>/files/` 下并 chown
+    - 早前用 `su <appuid>` 走 `/storage/emulated/0/Android/data/...` 会因 FUSE 改写属主失败
   - 中间量对拍：`KATAGO_HEAD_DBG=<file>` 会落盘 T/P1/G1/GP/V1/VP/POL（每块 = 8字节tag +
     int64 元素数 + float32 数据），用来定位是哪一层算错。
 

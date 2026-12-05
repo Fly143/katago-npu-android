@@ -1539,6 +1539,25 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                       k + 1 < n ? "," : "");
             }
             fprintf(out, "\n");
+            // 全张量统计：只看前 16 字节判断不出整体是否退化。int8 在设备上曾
+            // 输出恒定值，头部随之算出满屏 50.0/0.0；min/max/mean/std 一眼可辨。
+            {
+              const size_t cnt = li.count;
+              double mn = 1e300, mx = -1e300, sum = 0, sum2 = 0;
+              for (size_t k = 0; k < cnt; k++) {
+                const int code = li.tfSigned ? (int)(int8_t)computeHandle->ioOutQ[ii][k]
+                                             : (int)computeHandle->ioOutQ[ii][k];
+                const double v = (double)(code - (long)li.stepFor0) * li.step;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+                sum += v;
+                sum2 += v * v;
+              }
+              const double mean = cnt ? sum / (double)cnt : 0.0;
+              const double var = cnt ? sum2 / (double)cnt - mean * mean : 0.0;
+              fprintf(out, "  STATS n=%zu min=%.4f max=%.4f mean=%.4f std=%.4f\n",
+                      cnt, mn, mx, mean, var > 0 ? std::sqrt(var) : 0.0);
+            }
           }
         }
         if (df != nullptr) fclose(df);
