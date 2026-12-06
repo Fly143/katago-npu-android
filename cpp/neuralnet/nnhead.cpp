@@ -583,6 +583,11 @@ struct ConvJob {
   size_t plane;
   int nblk;      // outC / 8
   int oc0Base;   // 输出通道起点（= blk*8）
+  // 权重的存储步长 = 文件里每个输入通道占多少个输出通道。调用方只取 base 通道
+  // （outC=1）时它仍可能是 2（b18 的 p2/w / matmulpass 存了 base+optimism 两路），
+  // 用 outC 当步长会隔一个读一个，取到完全错误的权重。
+  int wStride = 0;   // 0 = 用 outC
+  int stride() const { return wStride > 0 ? wStride : outC; }
 };
 
 // 8 个输出通道 × 8 个 p，16 个累加器常驻寄存器 —— 结构照抄反汇编出来的原版
@@ -618,7 +623,7 @@ inline void conv1x1Block(const ConvJob& j, int blk) {
     float32x4_t a70 = vdupq_n_f32(0.0f), a71 = vdupq_n_f32(0.0f);
     for (int ic = 0; ic < j.inC; ic++) {
       const float* const __restrict sp = j.in + (size_t)ic * plane + p;
-      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.outC + oc0;
+      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.stride() + oc0;
       __builtin_prefetch(sp + 64, 0, 1);
       const float32x4_t wu = vld1q_f32(wr + 0);
       const float32x4_t wv = vld1q_f32(wr + 4);
@@ -653,7 +658,7 @@ inline void conv1x1Block(const ConvJob& j, int blk) {
   for (; p < plane; p++) {
     for (int ic = 0; ic < j.inC; ic++) {
       const float* const __restrict sp = j.in + (size_t)ic * plane;
-      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.outC + oc0;
+      const float* const __restrict wr = j.w + (size_t)ic * (size_t)j.stride() + oc0;
       const float s = sp[p];
       d0[p] += s * wr[0]; d1[p] += s * wr[1];
       d2[p] += s * wr[2]; d3[p] += s * wr[3];
@@ -786,14 +791,19 @@ __attribute__((noinline)) void conv1x1(
   ConvJob j;
   j.in = in; j.inC = inC; j.w = w.data(); j.outC = outC;
   j.dst = dstBase; j.plane = plane; j.nblk = outC / 8; j.oc0Base = 0;
+  // 存储步长：w 是 [inC][storedOutC]，调用方只要 base 通道时 storedOutC 可能 > outC。
+  j.wStride = (inC > 0 && outC > 0 && (w.size() % (size_t)(inC * outC)) == 0)
+                  ? (int)(w.size() / (size_t)(inC * outC))
+                  : outC;
   g_headPool.run(j, headNumThreads());
 
   // 尾部不足 8 个输出通道（outC=1 的 policy/ownership 走这里），单线程标量
+  const int wStride = j.stride();
   for (int oc = (outC / 8) * 8; oc < outC; oc++) {
     float* const __restrict d = dstBase + (size_t)oc * plane;
     for (int ic = 0; ic < inC; ic++) {
       const float* const __restrict sp = in + (size_t)ic * plane;
-      const float wv = w[(size_t)ic * (size_t)outC + (size_t)oc];
+      const float wv = w[(size_t)ic * (size_t)wStride + (size_t)oc];
       for (size_t p = 0; p < plane; p++) d[p] += sp[p] * wv;
     }
   }
@@ -916,17 +926,20 @@ void poolRowsValueHead(
   }
 }
 
-// out[o] = Σ_i in[i] * w[i*outC + o]
+// out[o] = Σ_i in[i] * w[i*wStride + o]，wStride 默认 outC。
+// matmulpass 在 b18 里存了 base+optimism 两路（stride=2），调用方只要 base。
 void matmulVec(
   const std::vector<float>& in, int inC,
   const std::vector<float>& w, int outC,
-  std::vector<float>* out
+  std::vector<float>* out,
+  int wStride = 0
 ) {
+  const int st = wStride > 0 ? wStride : outC;
   out->assign((size_t)outC, 0.0f);
   for (int o = 0; o < outC; o++) {
     float s = 0.0f;
     for (int i = 0; i < inC; i++) {
-      const float wv = w[(size_t)i * outC + o];
+      const float wv = w[(size_t)i * st + o];
       s += in[(size_t)i] * wv;
     }
     (*out)[o] = s;
@@ -996,7 +1009,12 @@ void computeNNHead(
     static thread_local std::vector<float> pol, passLogit;
     conv1x1(p1.data(), w.cP1, nnX, nnY, w.p2Conv, 1, &pol);
     for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
-    matmulVec(gp, w.cP1 * 3, w.gpoolToPass, 1, &passLogit);
+    {
+      const size_t gsz = w.gpoolToPass.size();
+      const int gIn = w.cP1 * 3;
+      const int mpStride = (gIn > 0 && (gsz % (size_t)gIn) == 0) ? (int)(gsz / (size_t)gIn) : 1;
+      matmulVec(gp, gIn, w.gpoolToPass, 1, &passLogit, mpStride);
+    }
     policy[area] = passLogit[0];
   }
 

@@ -1565,6 +1565,34 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     }
     tPostEnd = snpeClk::now();
 
+    // 输入落盘：PC 上用同一批字节跑 trunk ONNX/dlc，就能判断"设备 trunk"对不对
+    // （对 → 头部错；不对 → dlc 导出错）。
+    if (const char* id = getenv("KATAGO_INPUT_DUMP")) {
+      static std::atomic<int> inDumped{0};
+      if (inDumped.fetch_add(1) == 0) {
+        if (FILE* f = fopen(id, "wb")) {
+          auto put = [&](const char* tag, const std::vector<float>& v) {
+            char t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            strncpy(t, tag, 7);
+            fwrite(t, 1, 8, f);
+            int64_t n = (int64_t)v.size();
+            fwrite(&n, sizeof(int64_t), 1, f);
+            if (n > 0) fwrite(v.data(), sizeof(float), (size_t)n, f);
+          };
+          int32_t hdr[3] = {computeHandle->nnXLen, computeHandle->nnYLen, in->symmetry};
+          fwrite(hdr, sizeof(int32_t), 3, f);
+          {
+            int32_t sy = in->symmetry;
+            fwrite(&sy, sizeof(int32_t), 1, f);   // symmetry of the row that owns SP/GL/MK
+          }
+          put("SP", computeHandle->spatial);
+          put("GL", computeHandle->global);
+          put("MK", computeHandle->maskBuf);
+          fclose(f);
+        }
+      }
+    }
+
     // 拆分模式：图只有一个输出、元素数 = area*cTrunk → 它是主干特征图，
     // 5 个头在 CPU 侧算（与 litertbackend 的 split 分支同一套 computeNNHead）。
     {
@@ -1600,6 +1628,18 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
       if (headComputed) {
         // 头已经写进 raw，跳过下面按元素数识别输出的整图打包。
+        // 但先落盘（与整网路径的 KATAGO_RAW_DUMP 同一格式），否则拆分拿不到对比样本。
+        if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+          static std::atomic<int> rawDumped{0};
+          if (rawDumped.fetch_add(1) == 0) {
+            if (FILE* rf = fopen(rd, "wb")) {
+              int hdr[4] = {area, kPolicyOffset, kValueOffset, in->symmetry};
+              fwrite(hdr, sizeof(int), 3, rf);
+              fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
+              fclose(rf);
+            }
+          }
+        }
         return;
       }
     }
@@ -1740,6 +1780,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       copyInto(kValueOffset, iValue, 3);
       copyInto(kScoreOffset, iScore, 6);
       copyInto(kOwnershipOffset, iOwn, (size_t)area);
+    }
+
+    // 最终 policy/value/score/ownership 落盘。整网与拆分两条路都在这里填 raw，
+    // 所以同一个 env 就能拿两边的同位置输出逐点对比（拆分错在哪一目了然）。
+    if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+      static std::atomic<int> rawDumped{0};
+      if (rawDumped.fetch_add(1) == 0) {
+        if (FILE* rf = fopen(rd, "wb")) {
+          int hdr[3] = {area, kPolicyOffset, kValueOffset};
+          fwrite(hdr, sizeof(int), 3, rf);
+          fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
+          fclose(rf);
+        }
+      }
     }
 
     const float* raw = computeHandle->raw.data();
