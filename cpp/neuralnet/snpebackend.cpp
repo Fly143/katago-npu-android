@@ -987,6 +987,11 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   // Transfer the captured input/output layer metadata from the context.
   handle->layers = context->inputLayers;
   handle->outputLayers = context->outputLayers;
+  for (size_t i = 0; i < handle->outputLayers.size(); i++) {
+    const LayerInfo& li = handle->outputLayers[i];
+    fprintf(stderr, "SNPE-OUT[%zu] name=%s count=%zu elemSize=%d\n", i,
+            li.name.c_str(), li.count, (int)li.elementSize);
+  }
   // 拆分模式：存根是完整 KataGo 模型文件时（.dlc 只有主干），头部权重从它里面读，
   // getOutput 再用 computeNNHead 在 CPU 侧算 5 个头。普通 9 字段存根解析会失败，
   // hasHead 保持 false，走原来的整图路径。
@@ -1607,10 +1612,11 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
     }
 
+    bool headComputed = false;
     // 拆分模式：图只有一个输出、元素数 = area*cTrunk → 它是主干特征图，
     // 5 个头在 CPU 侧算（与 litertbackend 的 split 分支同一套 computeNNHead）。
     {
-      bool headComputed = false;
+      // (headComputed 声明提升到外层作用域，Stage3 的门要用)
       if (computeHandle->hasHead && computeHandle->outputTensors.size() == 1) {
         const int areaS = computeHandle->nnXLen * computeHandle->nnYLen;
         const size_t want = (size_t)areaS * (size_t)computeHandle->headWeights.cTrunk;
@@ -1650,14 +1656,21 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
               int hdr[4] = {area, kPolicyOffset, kValueOffset, in->symmetry};
               fwrite(hdr, sizeof(int), 3, rf);
               fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
+              { int64_t npol = (int64_t)computeHandle->policy.size();
+                    fwrite(&npol, sizeof(int64_t), 1, rf);
+                    if (npol > 0) fwrite(computeHandle->policy.data(), sizeof(float), (size_t)npol, rf); }
               fclose(rf);
             }
           }
         }
-        return;
+        // 不再 return：下面的 Stage3 会按 headComputed 跳过，但 blend、
+        // copyOutputsWithSymmetry、value/ownership 输出必须照常执行——
+        // 早退会让 out.policyProbs 永远为空，搜索拿到空 policy 等于随机选点
+        // （实测着法全是边线，而 raw dump 里 policy 明明是对的）。
       }
     }
 
+    if (!headComputed) {
     // Stage 3: identify outputs by element count (mirrors litert's packRaw --
     // converters disagree on order, and reading positionally can pick the
     // one-float pass tensor as the policy) and lay them out in raw.
@@ -1805,10 +1818,15 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           int hdr[3] = {area, kPolicyOffset, kValueOffset};
           fwrite(hdr, sizeof(int), 3, rf);
           fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
+          { int64_t npol = (int64_t)computeHandle->policy.size();
+                fwrite(&npol, sizeof(int64_t), 1, rf);
+                if (npol > 0) fwrite(computeHandle->policy.data(), sizeof(float), (size_t)npol, rf); }
           fclose(rf);
         }
       }
     }
+
+    }   // end of !headComputed
 
     const float* raw = computeHandle->raw.data();
     const float optimism = (float)in->policyOptimism;
@@ -1822,6 +1840,17 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     NNOutput& out = *outputs[row];
     SymmetryHelpers::copyOutputsWithSymmetry(computeHandle->policy.data(), out.policyProbs, 1,
                                              computeHandle->nnYLen, computeHandle->nnXLen, in->symmetry);
+
+  // 搜索真正消费的是 blend 之后的 policyProbs；在它填好之后再落盘一次（追加）。
+  if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+    if (FILE* rf = fopen(rd, "ab")) {
+      int64_t npol = (int64_t)computeHandle->policy.size();
+      fwrite(&npol, sizeof(int64_t), 1, rf);
+      if (npol > 0)
+        fwrite(computeHandle->policy.data(), sizeof(float), (size_t)npol, rf);
+      fclose(rf);
+    }
+  }
 
     // pass is the last policy entry, not a separate tensor.
     out.policyProbs[area] = raw[kPolicyOffset + area] +

@@ -1078,6 +1078,17 @@ void computeNNHead(
     static thread_local std::vector<float> val;
     matmulVec(v2, w.cV2, w.v3Mul, w.numValue, &val);
     for (int i = 0; i < w.numValue && i < 3; i++) value[i] = val[(size_t)i] + w.v3Bias[(size_t)i];
+    // 实验开关：完整模型的 value 从未被识别（raw 恒 0）却着法正常，而拆分的 value
+    // 非零——若它错了会带偏搜索。kt_zero_value=1 时把 value 清零做对照。
+    static const bool zeroValue = []() {
+      FILE* f = fopen("/data/data/net.kir.baduk_ai/files/app/kt_zero_value", "r");
+      if (f) { fclose(f); return true; }
+      return getenv("KATAGO_ZERO_VALUE") != nullptr;
+    }();
+    if (zeroValue) {
+      for (int i = 0; i < 3; i++) value[i] = 0.0f;
+      for (int i = 0; i < 6; i++) score[i] = 0.0f;
+    }
   }
   {
     static thread_local std::vector<float> sv;
