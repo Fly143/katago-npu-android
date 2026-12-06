@@ -883,12 +883,13 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
           // (KATAGO_SNPE_TF_SIGNED / KATAGO_SNPE_TF_UNSIGNED) for A/B runs.
           const bool forceUnsigned = getenv("KATAGO_SNPE_TF_UNSIGNED") != nullptr;
           const bool forceSigned = getenv("KATAGO_SNPE_TF_SIGNED") != nullptr;
-          bool dspServing = false;
-          if (api->UtilIsRuntimeAvailable != nullptr && getenv("KATAGO_SNPE_CPU") == nullptr) {
-            dspServing = api->UtilIsRuntimeAvailable(kRtDsp);
-          }
+          // 默认 unsigned：HTP 上 b18 的 trunk 输出字节 138 表示零点（编码 offset=-138），
+          // 按 signed 读会变成 -118 -> (code-10)*step = -66.4，整个 trunk 塌成常数
+          // （App 里 STATS std=0.65、满屏 50.0/0.0 就是这个）。CLI 测试一直靠
+          // KATAGO_SNPE_TF_UNSIGNED=1 覆盖，App 注入不了 env，所以只有 App 暴露出来。
+          // 保留 KATAGO_SNPE_TF_SIGNED 给确实需要有符号的模型。
+          li.tfSigned = forceSigned && !forceUnsigned;
           if (li.elementSize == 1 && li.step > 0.0f) {
-            li.tfSigned = forceSigned || (!forceUnsigned && dspServing);
             if (li.tfSigned) {
               li.codeLo = -128;
               li.codeHi = 127;
@@ -1520,14 +1521,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         // 存储下 app 不能写 /storage/emulated/0 根目录，所以按优先级试：应用私有
         // 目录（引擎以 app uid 运行，一定可写，adb root 可读）→ /data/local/tmp
         // （测试机 su 场景）→ 公共目录（有 MANAGE_EXTERNAL_STORAGE 时能成）。
-        FILE* df = fopen("/data/data/net.kir.baduk_ai/files/app/kt_snpe_dump.txt", "a");
-        if (df == nullptr) df = fopen("/data/local/tmp/kt_snpe_dump.txt", "a");
-        if (df == nullptr) df = fopen("/storage/emulated/0/kt_snpe_dump.txt", "a");
+        // 每次 eval 都 fopen×3 + 写 stderr 是纯开销（App 里"变慢"就是它）。
+        // 只保留前 4 次调用的诊断输出。
+        static std::atomic<int> snpeDumpN{0};
+        const bool doSnpeDump = snpeDumpN.fetch_add(1, std::memory_order_relaxed) < 4;
+        FILE* df = doSnpeDump ? fopen("/data/data/net.kir.baduk_ai/files/app/kt_snpe_dump.txt", "a")
+                              : nullptr;
+        if (doSnpeDump && df == nullptr) df = fopen("/data/local/tmp/kt_snpe_dump.txt", "a");
+        if (doSnpeDump && df == nullptr) df = fopen("/storage/emulated/0/kt_snpe_dump.txt", "a");
         for (size_t ii = 0; ii < computeHandle->outputLayers.size(); ii++) {
           const LayerInfo& li = computeHandle->outputLayers[ii];
           if (li.elementSize != 1) continue;
           for (int pass = 0; pass < 2; pass++) {
-            FILE* out = (pass == 0) ? stderr : df;
+            FILE* out = (pass == 0) ? (doSnpeDump ? stderr : nullptr) : df;
+            if (out == nullptr) continue;
             if (out == nullptr) continue;
             fprintf(out, "SNPE-DUMP layer=%s count=%d min=%.6f step=%.6f stepFor0=%ld "
                     "signed=%d rawbytes=",
