@@ -792,9 +792,13 @@ __attribute__((noinline)) void conv1x1(
   j.in = in; j.inC = inC; j.w = w.data(); j.outC = outC;
   j.dst = dstBase; j.plane = plane; j.nblk = outC / 8; j.oc0Base = 0;
   // 存储步长：w 是 [inC][storedOutC]，调用方只要 base 通道时 storedOutC 可能 > outC。
-  j.wStride = (inC > 0 && outC > 0 && (w.size() % (size_t)(inC * outC)) == 0)
+  // 只在权重的存储通道数与调用方要的 outC 不同时才覆盖（例如 b18 的 p2/w 存了
+  // base+optimism 两路、调用方只要 base）。方阵情形 size==inC*outC，公式恒得 1，
+  // 那会把正常的步长 outC 也破坏掉——所以默认必须留 0（即用 outC）。
+  j.wStride = (inC > 0 && outC > 0 && w.size() != (size_t)(inC * outC) &&
+               (w.size() % (size_t)(inC * outC)) == 0)
                   ? (int)(w.size() / (size_t)(inC * outC))
-                  : outC;
+                  : 0;
   g_headPool.run(j, headNumThreads());
 
   // 尾部不足 8 个输出通道（outC=1 的 policy/ownership 走这里），单线程标量
@@ -948,6 +952,31 @@ void matmulVec(
 
 }  // namespace
 
+// nbt（b18/b28，version 14）的卷积权重按 [oc][ic] 存，标准格式是 [ic][oc]。
+// 内核固定按 w[ic*outC + oc] 取数——在 oc=0 时两种布局恰好一致（w[ic] 就是
+// 第一行），所以只有 ch0 对得上、其余全错。默认关闭，用 KATAGO_HEAD_OC_FIRST=1
+// 或模型同目录的 oc_first.marker 打开。
+static bool weightOrderIsOCFirst() {
+  static const bool v = []() {
+    if (const char* e = getenv("KATAGO_HEAD_OC_FIRST")) return atoi(e) != 0;
+    return false;
+  }();
+  return v;
+}
+
+// [oc][ic] -> [ic][oc]，就地转到调用方给的 scratch（线程局部，形状不变时只是重排）
+static const std::vector<float>& transposeWeights(const std::vector<float>& src,
+                                                 int inC, int outC,
+                                                 std::vector<float>* scratch) {
+  if ((size_t)inC * (size_t)outC != src.size()) return src;
+  scratch->resize(src.size());
+  const size_t plane = (size_t)inC;
+  for (int oc = 0; oc < outC; oc++)
+    for (int ic = 0; ic < inC; ic++)
+      (*scratch)[ic * outC + oc] = src[(size_t)oc * plane + ic];
+  return *scratch;
+}
+
 void computeNNHead(
   const NNHeadWeights& w,
   int nnX, int nnY,
@@ -969,6 +998,8 @@ void computeNNHead(
   // 主干转换缓冲同样常驻：原来每次 eval 新分配 370KB（超过 mmap 阈值），
   // t 指向全新页、缓存全冷 —— 实测 conv 单次从 0.43ms 掉到 1.8ms。
   static thread_local std::vector<float> trunkBuf;
+  // nbt 权重是 [oc][ic]，内核按 [ic][oc] 索引；见 weightOrderIsOCFirst()
+  static thread_local std::vector<float> wScratch;
   const float* t = trunk;
   // 图输出是 NHWC [y][x][C]；头内部统一用通道优先 [c][y][x]，先转一次。
   {
@@ -988,9 +1019,18 @@ void computeNNHead(
     t = trunkBuf.data();
   }
 
+  const bool ocFirst = weightOrderIsOCFirst();
+
   // ---- policy head ----
-  conv1x1(t, C, nnX, nnY, w.p1Conv, w.cP1, &p1);
-  conv1x1(t, C, nnX, nnY, w.g1Conv, w.cP1, &g1);
+  conv1x1(t, C, nnX, nnY, ocFirst ? transposeWeights(w.p1Conv, w.cTrunk, w.cP1, &wScratch)
+                                  : w.p1Conv,
+          w.cP1, &p1);
+  conv1x1(t, C, nnX, nnY, ocFirst ? transposeWeights(w.g1Conv, w.cTrunk, w.cP1, &wScratch)
+                                  : w.g1Conv,
+          w.cP1, &g1);
+  static thread_local std::vector<float> p1Raw, g1Raw;
+  p1Raw = p1;
+  g1Raw = g1;
   bnRelu(&g1, w.cP1, nnX, nnY, w.g1Mean, w.g1Std, w.g1Beta, mask, w.epsilon, w.useMish);
   poolRowsGPool(g1, w.cP1, nnX, nnY, mask, maskSum, &gp);
   matmulVec(gp, w.cP1 * 3, w.gpoolToBias, w.cP1, &g1Bias);
@@ -1007,7 +1047,11 @@ void computeNNHead(
   {
     // 每 eval 都 new vector 的开销不小（4 个 361 元素 + 小向量），改常驻 scratch。
     static thread_local std::vector<float> pol, passLogit;
-    conv1x1(p1.data(), w.cP1, nnX, nnY, w.p2Conv, 1, &pol);
+    {
+      const std::vector<float>& p2src =
+          ocFirst ? transposeWeights(w.p2Conv, w.cP1, 2, &wScratch) : w.p2Conv;
+      conv1x1(p1.data(), w.cP1, nnX, nnY, p2src, 1, &pol);
+    }
     for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
     {
       const size_t gsz = w.gpoolToPass.size();
@@ -1019,7 +1063,9 @@ void computeNNHead(
   }
 
   // ---- value head ----
-  conv1x1(t, C, nnX, nnY, w.v1Conv, w.cV1, &v1);
+  conv1x1(t, C, nnX, nnY, ocFirst ? transposeWeights(w.v1Conv, w.cTrunk, w.cV1, &wScratch)
+                                  : w.v1Conv,
+          w.cV1, &v1);
   bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish);
   poolRowsValueHead(v1, w.cV1, nnX, nnY, maskSum, &vp);
   matmulVec(vp, w.cV1 * 3, w.v2Mul, w.cV2, &v2);
@@ -1043,11 +1089,15 @@ void computeNNHead(
   }
   {
     static thread_local std::vector<float> own;
-    conv1x1(v1.data(), w.cV1, nnX, nnY, w.vOwnershipConv, 1, &own);
+    conv1x1(v1.data(), w.cV1, nnX, nnY,
+          ocFirst ? transposeWeights(w.vOwnershipConv, w.cV1, 1, &wScratch)
+                  : w.vOwnershipConv,
+          1, &own);
     for (int i = 0; i < area; i++) ownership[i] = own[(size_t)i];
   }
 
-  // 调试：把中间量落盘，和 PC 上的 Python 复现逐段对比
+  // 调试：把中间量落盘，和 PC 上的 Python 复现逐段对比。
+  // P1RAW/G1RAW 是 BN 之前的 conv 输出——只有它们对得上，才能说 conv 没问题。
   if (const char* dbg = getenv("KATAGO_HEAD_DBG")) {
     if (FILE* fp = fopen(dbg, "wb")) {
       auto put = [&](const char* tag, const std::vector<float>& v) {
@@ -1059,6 +1109,8 @@ void computeNNHead(
         if (n > 0) fwrite(v.data(), sizeof(float), (size_t)n, fp);
       };
       put("T", trunkBuf);
+      put("P1RAW", p1Raw);
+      put("G1RAW", g1Raw);
       put("P1", p1);
       put("G1", g1);
       put("GP", gp);
