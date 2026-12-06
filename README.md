@@ -2209,6 +2209,44 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
     `kt_nn_threads`（读模型目录上一级，因为 App 每次启动重写 gtp.cfg，而 FUSE 会改写
     `/storage/emulated/0` 下文件的属主）、`kt_skip_alloc`、`kt_htp_perf`、`kt_htp_hmx`、
     `kt_exec`(qnn|nnapi|cpu)。
+- **🎯 int8 trunk 在设备上输出退化的根因（2026-12-06，已修复）**：
+  症状是拆分模式满屏 `50.0/0.0`、着法全是边线，而 fp16 正常、PC 上 int8 也正常。
+  逐层对拍（设备 dump vs PC `snpe-net-run`）定位到**不是** HTP 执行错、也**不是**
+  反量化读错，而是 **`snpe-dlc-quant` 给输出张量分配的量化范围太宽**：
+  | | min | max | scale | 实际用到的码 |
+  |---|---|---|---|---|
+  | 默认（`min-max`、无算法）| -1433.06 | 909.44 | **9.186** | **7 / 256** |
+  | `--act_quantizer_calibration mse --algorithms cle` | -71.56 | 60.67 | **0.519** | **66 / 256** |
+  真实数据只有 ±27 —— 7 个码意味着每个码跨 9.2 个单位，trunk 特征直接被压成常量，
+  头部随之算出无意义的 policy。修好后设备 code 与 PC 浮点的 **spearman rho 从 ≈0 升到 0.744**。
+  - 校准数据本身是干净的（`spatial∈[0,1]`、`global∈[-0.5,0.5]`，无离群值），锅在量化器选项。
+  - 这个 SDK 的 `--algorithms` **只认 `cle`**（`bc`/`tf`/`enhanced` 都报 Invalid optimization），
+    `--use_encoding_optimizations` 已废弃；`--act_quantizer_calibration` 取值
+    `min-max(默认)/sqnr/entropy/mse/percentile`。
+  - **查编码**：`snpe-dlc-info -i x.dlc` 里搜输出层名，形如
+    `model.blocks.17/911 encoding : bitwidth 8, min .., max .., scale .., offset ..`。
+  - **设备上验证码数**：`KATAGO_SNPE_CODE_DUMP=<file>` 落盘 header `{n, stepFor0, signed}` +
+    原始字节；码只落在十来个值上就说明范围又宽了。
+- **拆分 trunk-dlc 的完整重建管线（官方权重 → 可用 int8 dlc）**：
+  ```
+  # 1. 官方权重 → ONNX（PC 上的 onnx 后端构建才有 dumponnx）
+  build-onnx/katago.exe dumponnx -model m.bin.gz -out m_full.onnx \
+      -nn-x-len 19 -nn-y-len 19 -skip-scale8
+  # 2. 截断到 trunk/norm 之前（不能用 --require-exact-nnlen，那是 maskless 的错图）
+  python scripts/export_trunk_onnx.py --onnx m_full.onnx --trunk-output <pre-norm张量> --out m_prenorm.onnx
+  # 3. 转 float32 dlc（NCHW 声明，SNPE 自己转 NHWC；nbt 的 InputGlobal 是 rank4，不用 flatten）
+  snpe-onnx-to-dlc -i m_prenorm.onnx -o m_trunk_f32.dlc \
+      -d InputSpatial 1,22,19,19 -d InputGlobal 1,19,1,1 -d InputMask 1,1,19,19 \
+      --out_node <同上>
+  # 4. int8 量化 —— 必须带 mse，否则输出范围会宽 50 倍（见上一节）
+  snpe-dlc-quant --input_dlc m_trunk_f32.dlc --input_list <NHWC校准清单> \
+      --output_dlc m_trunk_i8.dlc --act_quantizer_calibration mse --algorithms cle
+  # 5. 存根（完整模型文件，含头部权重）与 .dlc 同名配对
+  python scripts/make_stub.py <官方.bin.gz> <base>.bin.gz
+  ```
+  b18 参考数据：`dumponnx` 100.6MB → 截断 897 nodes → f32 dlc 100.8MB → int8 25.7MB；
+  截断点是 `model.blocks.17/911`（`model.norm_trunkfinal/scale` 的第一个输入）。
+
 - **nbt 系模型（b18/b28/kata9x9/M2，version 14）的 sidecar 与拆分（2026-12-05）**：
   这一族的官方权重文件与标准 KataGo 格式有四处不同，`loadNNHeadWeights` 和
   `make_stub.py` 都已适配（commit `4573978e` / `c72fa9a0` / `7b3dee47` / `d292c2b0`）：

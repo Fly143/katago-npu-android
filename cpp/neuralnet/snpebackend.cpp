@@ -1557,6 +1557,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
               const double var = cnt ? sum2 / (double)cnt - mean * mean : 0.0;
               fprintf(out, "  STATS n=%zu min=%.4f max=%.4f mean=%.4f std=%.4f\n",
                       cnt, mn, mx, mean, var > 0 ? std::sqrt(var) : 0.0);
+              // 原始 int8 code 落盘（第二个通道：判断是"反量化读错"还是"HTP 执行不同"）。
+              // 若 code 分布与 PC 端一致 -> 执行相同、我们反量化错；否则执行不同。
+              if (const char* cd = getenv("KATAGO_SNPE_CODE_DUMP")) {
+                static std::atomic<int> codeDumped{0};
+                if (codeDumped.fetch_add(1) == 0) {
+                  if (FILE* cf = fopen(cd, "wb")) {
+                    int32_t h2[3] = {(int32_t)cnt, (int32_t)li.stepFor0, li.tfSigned ? 1 : 0};
+                    fwrite(h2, sizeof(int32_t), 3, cf);
+                    fwrite(computeHandle->ioOutQ[ii].data(), 1, cnt, cf);
+                    fprintf(cf, "");
+                    fclose(cf);
+                  }
+                }
+              }
             }
           }
         }
