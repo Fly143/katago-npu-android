@@ -7,7 +7,10 @@
 #ifdef USE_SNPE_BACKEND
 
 #include <dlfcn.h>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -80,6 +83,32 @@ inline void snpeEnsureFastrpcLoaded() {
 
 namespace NeuralNetSNPE {
 
+// SNPE 的 user buffer 是给 HTP/DSP 做 DMA 的，要求 128 字节对齐；std::vector
+// 默认只保证 alignof(max_align_t)（16）。snpe-net-run 用原生 TF8 用户缓冲区
+// 能正常写回输出，而我们的缓冲区不被写入，对齐就是首要嫌疑。
+template <typename T, size_t Align>
+struct AlignedAllocator {
+  using value_type = T;
+  AlignedAllocator() noexcept = default;
+  template <typename U>
+  AlignedAllocator(const AlignedAllocator<U, Align>&) noexcept {}
+  template <typename U>
+  struct rebind {
+    using other = AlignedAllocator<U, Align>;
+  };
+  T* allocate(size_t n) {
+    void* p = nullptr;
+    if (posix_memalign(&p, Align, n * sizeof(T)) != 0) throw std::bad_alloc();
+    return static_cast<T*>(p);
+  }
+  void deallocate(T* p, size_t) noexcept { free(p); }
+  template <typename U>
+  bool operator==(const AlignedAllocator<U, Align>&) const noexcept { return true; }
+  template <typename U>
+  bool operator!=(const AlignedAllocator<U, Align>&) const noexcept { return false; }
+};
+using AlignedBytes = std::vector<uint8_t, AlignedAllocator<uint8_t, 128>>;
+
 constexpr const char* kSignature = "serving_default";
 
 // Normalized output layout in floats, identical to the LiteRT backend's so the
@@ -112,6 +141,10 @@ struct LayerInfo {
   int codeHi = 255;   // -128..127 (signed, KATAGO_SNPE_TF_SIGNED=1)
   bool tfSigned = false;
   bool isInput = false;
+  // 张量自己的 encoding 对象（Snpe_IBufferAttributes_GetEncoding_Ref 返回的借用
+  // 指针，生命周期跟着 ComputeContext::keptAttrs 里的 attributes）。原版引擎就是
+  // 直接把它交给 Util_CreateUserBuffer，而不是自己再造一个 TfN。
+  void* encRef = nullptr;
 };
 
 struct LoadedModel {
@@ -146,6 +179,10 @@ struct ComputeContext {
   // Same for the graph's outputs: name + element count + TF-N encoding, read
   // once here so getOutput can size and bind its user buffers every call.
   std::vector<LayerInfo> outputLayers;
+
+  // IBufferAttributes handles kept alive for the whole context: the encoding
+  // refs stored in LayerInfo are owned by them. Released in freeComputeContext.
+  std::vector<void*> keptAttrs;
 };
 
 struct ComputeHandle {
@@ -205,10 +242,10 @@ struct ComputeHandle {
   std::vector<void*> ioTfN;      // per-layer TF-N encodings (int8)
   std::vector<void*> ioFloat16;  // per-layer FloatN encodings (fp16 dlcs)
   int dumpCounter = 0;           // KATAGO_DUMP_INPUTS sample numbering
-  std::vector<uint8_t> ioSpatialQ;  // int8 input staging -- only used when
-  std::vector<uint8_t> ioGlobalQ;   // the dlc's inputs are int8
-  std::vector<uint8_t> ioMaskQ;
-  std::vector<std::vector<uint8_t>> ioOutQ;  // raw int8 output codes
+  AlignedBytes ioSpatialQ;  // int8 input staging -- only used when
+  AlignedBytes ioGlobalQ;   // the dlc's inputs are int8
+  AlignedBytes ioMaskQ;
+  std::vector<AlignedBytes> ioOutQ;  // raw int8 output codes
 };
 
 struct InputBuffers {};

@@ -411,8 +411,14 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
         }
       }
       if (skipOrder || order.empty()) {
-        // Default: HTP first (the .dlc is HTP-oriented), then GPU, then CPU.
-        order = {kRtDsp, kRtGpu, 0};
+        // DSP only by default. Measured on the V73 test machine: with the
+        // {DSP,GPU,CPU} list SNPE silently offloads part of the graph to the GPU
+        // and the int8 user-buffer outputs come back as all zeros (identical to
+        // forcing GPU only); with DSP alone the graph runs on the HTP and the
+        // outputs are real. A silent fallback to a runtime that cannot fill our
+        // buffers is worse than a loud failure, so do not offer GPU/CPU unless
+        // KATA_SNPE_RUNTIMES asks for them.
+        order = {kRtDsp};
       }
       // KATAGO_SNPE_CPU=1 restricts the runtime list to the CPU. The CPU path is
       // slow but needs no DSP at all, which makes it possible to run the engine
@@ -602,15 +608,19 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
       fprintf(stderr, "SNPE: ErrorCode after SetInitCacheMode -> %u (0x%x)\n", ec2, ec2);
     }
   }
-  // Reference engine does NOT call SetAcceleratedInit. Its [builder,#0x27]
-  // stays at the default (enabled), which 0x577ec8 reads during network
-  // creation. However, the default accelerated init requires the HTP context
-  // to be properly initialized (libhexagon_interface.so), which is missing on
-  // this device. When accelerated init fails, SNPE falls back to cache-based
-  // init, which requires SetCacheCompatibilityMode to work "but that sets
-  // error 310 on this device. Try SetAcceleratedInit(false) to skip the
-  // accelerated path entirely and go straight to regular Build.
-  if (api->SNPEBuilderSetAcceleratedInit != nullptr) {
+  // Reference engine does NOT call SetAcceleratedInit (disasm 0x11a4d4-0x11a4f0:
+  // SetCacheCompatibilityMode -> ValidateCache -> SetInitCacheMode -> Build).
+  // Its [builder,#0x27] stays at the default (enabled), which 0x577ec8 reads
+  // during network creation. However, the default accelerated init requires the
+  // HTP context to be properly initialized (libhexagon_interface.so), which is
+  // missing on this device. When accelerated init fails, SNPE falls back to
+  // cache-based init, which requires SetCacheCompatibilityMode to work "but that
+  // sets error 310 on this device. Historically we called SetAcceleratedInit(false)
+  // to skip the accelerated path; but the call itself leaves error 1700
+  // ("Memory Corruption detected. Backend interface function pointer is NULL")
+  // latched, and the reference engine never does it. Default to NOT calling it;
+  // KATAGO_SNPE_ACCEL_INIT=1 restores the old behaviour for A/B runs.
+  if (api->SNPEBuilderSetAcceleratedInit != nullptr && getenv("KATAGO_SNPE_ACCEL_INIT") != nullptr) {
     bool accOk = api->SNPEBuilderSetAcceleratedInit(builder, false);
     fprintf(stderr, "SNPE: SetAcceleratedInit(false) -> %s\n", accOk ? "FAIL" : "OK");
     if (api->ErrorCodeGetLastErrorCode != nullptr) {
@@ -939,7 +949,11 @@ ComputeContext* createComputeContext(const std::vector<int>& gpuIdxs, Logger* lo
         fprintf(stderr, "SNPE:   encoding=%p type=%d min=%g step=%g sfp=%ld\n",
                 encoding, encType, (double)li.min, (double)li.step, li.stepFor0);
         li.count = readDims(attrs, li.dims);
-        if (api->IBufferAttributesDelete != nullptr) api->IBufferAttributesDelete(attrs);
+        // Keep the attributes alive: li.encRef (the tensor's own encoding object)
+        // is owned by them, and the original engine hands that exact object to
+        // Util_CreateUserBuffer. Deleting attrs here would dangle it.
+        li.encRef = encoding;
+        ctx->keptAttrs.push_back(attrs);
       }
       fprintf(stderr, "SNPE: %s layer %u name='%s' count=%zu elemSize=%u min=%g step=%g dims=[%d,%d,%d,%d]\n",
               isInput ? "input" : "output", i, li.name.c_str(), li.count, li.elementSize,
@@ -969,6 +983,10 @@ void freeComputeContext(ComputeContext* computeContext) {
     delete bundle->buffer;
     delete bundle;
   }
+  if (api != nullptr && api->IBufferAttributesDelete != nullptr) {
+    for (void* attrs : computeContext->keptAttrs) api->IBufferAttributesDelete(attrs);
+  }
+  computeContext->keptAttrs.clear();
   delete computeContext;
 }
 
@@ -1288,26 +1306,35 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                   name.c_str());
           return false;
         }
-        enc = api->UserBufferEncodingTfNCreate != nullptr
-                  ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 8)
-                  : nullptr;
+        // Prefer the tensor's own encoding object (what the original engine
+        // passes): SNPE's internal zero-point/code-space convention is then
+        // guaranteed to match, instead of relying on our re-derived TfN.
+        enc = li.encRef;
+        if (enc == nullptr) {
+          enc = api->UserBufferEncodingTfNCreate != nullptr
+                    ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 8)
+                    : nullptr;
+          if (enc != nullptr) computeHandle->ioTfN.push_back(enc);
+        }
         if (enc == nullptr) {
           fprintf(stderr, "SNPE: TfN encoding create failed for '%s'\n", name.c_str());
           return false;
         }
-        computeHandle->ioTfN.push_back(enc);
       } else if (elemSize == 2) {
         if (li.step > 0.0f) {
           // uFxp_16 (TF16): 16-bit fixed point, not a float at all -- give it a
           // TF-N encoding with bitwidth 16 so SNPE reads our uint16 codes.
-          enc = api->UserBufferEncodingTfNCreate != nullptr
-                    ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 16)
-                    : nullptr;
+          enc = li.encRef;
+          if (enc == nullptr) {
+            enc = api->UserBufferEncodingTfNCreate != nullptr
+                      ? api->UserBufferEncodingTfNCreate((uint64_t)li.stepFor0, li.step, 16)
+                      : nullptr;
+            if (enc != nullptr) computeHandle->ioTfN.push_back(enc);
+          }
           if (enc == nullptr) {
             fprintf(stderr, "SNPE: TfN(16) encoding create failed for '%s'\n", name.c_str());
             return false;
           }
-          computeHandle->ioTfN.push_back(enc);
         } else {
           // fp16 .dlc (the app's kata1-tf3 external models, and --float_bitwidth
           // 16 exports): FloatN(16) encoding. step==0 distinguishes it from the
@@ -1361,7 +1388,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     for (const LayerInfo& li : computeHandle->layers) {
       const float* data = nullptr;
       size_t count = 0;
-      std::vector<uint8_t>* qStore = nullptr;
+      AlignedBytes* qStore = nullptr;
       if (li.name.find("Spatial") != std::string::npos) {
         data = spatialPtr;
         count = (size_t)area * (size_t)computeHandle->numSpatialFeatures;
@@ -1491,7 +1518,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     if (doBufCheck) {
       before.reserve(computeHandle->outputLayers.size());
       for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
-        const std::vector<uint8_t>& q = computeHandle->ioOutQ[i];
+        const AlignedBytes& q = computeHandle->ioOutQ[i];
         size_t n = q.size() < 16 ? q.size() : 16;
         before.push_back(std::vector<uint8_t>(q.begin(), q.begin() + n));
       }
@@ -1501,7 +1528,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     if (doBufCheck) {
       for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
         const LayerInfo& li = computeHandle->outputLayers[i];
-        const std::vector<uint8_t>& q = computeHandle->ioOutQ[i];
+        const AlignedBytes& q = computeHandle->ioOutQ[i];
         size_t n = q.size() < 16 ? q.size() : 16;
         bool same = (before.size() > i) && (before[i].size() == n);
         if (same) {
