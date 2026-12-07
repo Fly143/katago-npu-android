@@ -1197,6 +1197,10 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 （与 Float 路径数值一致），所以 dlc 与 HTP 都没问题，是运行时列表导致的静默回落。
 默认已改为 DSP-only（`KATA_SNPE_RUNTIMES=2` 之外仍可覆盖；`KATAGO_SNPE_CPU=1` 保持纯 CPU）。
 
+顺带 A/B 过另外两处与原版引擎的差异，均**不影响** V73 上的 trunk 数值（相关都停在
+0.808）：`SetCacheCompatibilityMode` 单次 vs 两次（`KATAGO_SNPE_SINGLE_CACHE_COMPAT=1`），
+以及 `SetAcceleratedInit` 调用与否。后者仍保持默认不调用（它会留下错误 1700，原版也不调）。
+
 ### 自产 `.dlc` 与本仓库 SNPE 后端（阶段 3，端到端已跑通）
 
 **自产 dlc 的转换链**（`qairt-converter` 是 Python 脚本，`PYTHONPATH=<sdk>/lib/python`）：

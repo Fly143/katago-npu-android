@@ -559,12 +559,18 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
       unsigned int ec = api->ErrorCodeGetLastErrorCode();
       fprintf(stderr, "SNPE: ErrorCode after SetCacheCompatibilityMode(true) -> %u (0x%x)\n", ec, ec);
     }
-    // Clear error 310 by calling SetCacheCompatibilityMode(false)
-    bool clearOk = api->SNPEBuilderSetCacheCompatibilityMode(builder, false);
-    fprintf(stderr, "SNPE: SetCacheCompatibilityMode(false) -> %s\n", clearOk ? "FAIL" : "OK");
-    if (api->ErrorCodeGetLastErrorCode != nullptr) {
-      unsigned int ecClear = api->ErrorCodeGetLastErrorCode();
-      fprintf(stderr, "SNPE: ErrorCode after SetCacheCompatibilityMode(false) -> %u (0x%x)\n", ecClear, ecClear);
+    // Clear error 310 by calling SetCacheCompatibilityMode(false).
+    // The reference engine calls SetCacheCompatibilityMode exactly ONCE (with
+    // 1) and never does this; the second call also feeds into what HTP
+    // compiles. Keep it default-on but A/B-able with
+    // KATAGO_SNPE_SINGLE_CACHE_COMPAT=1 (reference behaviour).
+    if (getenv("KATAGO_SNPE_SINGLE_CACHE_COMPAT") == nullptr) {
+      bool clearOk = api->SNPEBuilderSetCacheCompatibilityMode(builder, false);
+      fprintf(stderr, "SNPE: SetCacheCompatibilityMode(false) -> %s\n", clearOk ? "FAIL" : "OK");
+      if (api->ErrorCodeGetLastErrorCode != nullptr) {
+        unsigned int ecClear = api->ErrorCodeGetLastErrorCode();
+        fprintf(stderr, "SNPE: ErrorCode after SetCacheCompatibilityMode(false) -> %u (0x%x)\n", ecClear, ecClear);
+      }
     }
   }
   // ValidateCache: checks whether a valid cache exists. Returns 0 on success,
