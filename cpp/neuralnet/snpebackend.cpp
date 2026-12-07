@@ -246,6 +246,16 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
   // KATAGO_SNPE_LOGLEVEL overrides for a verbose capture.
   int snpeLogLevel = 1;
   if (const char* envLvl = getenv("KATAGO_SNPE_LOGLEVEL")) snpeLogLevel = atoi(envLvl);
+      // App 注入不了 env：kt_snpe_log 文件可设 SNPE 日志级别（3=info 才会
+      // 打出 profiling 的 per-layer 表；2=warn 会把它们过滤掉）。
+      if (getenv("KATAGO_SNPE_LOGLEVEL") == nullptr) {
+        FILE* lf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_snpe_log", "r");
+        if (lf != nullptr) {
+          char b2[8] = {0};
+          if (fgets(b2, sizeof(b2), lf) != nullptr) snpeLogLevel = atoi(b2);
+          fclose(lf);
+        }
+      }
   if (api->UtilInitializeLogging != nullptr) api->UtilInitializeLogging(snpeLogLevel);
   if (api->UtilSetLogLevel != nullptr) api->UtilSetLogLevel(snpeLogLevel);
 
@@ -502,6 +512,17 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
   if (api->SNPEBuilderSetProfilingLevel != nullptr) {
     int profLevel = 0;
     if (const char* envProf = getenv("KATAGO_SNPE_PROFILING")) profLevel = atoi(envProf);
+      // App 注入不了 env，用文件开关 kt_snpe_prof=1/2/3：打开后 SNPE 把
+      // per-layer 耗时打到 stderr（已被 kt_engine_err.txt 捕获），用来定位
+      // execute=25ms 花在哪一层（HTP 慢，还是部分算子回退 CPU）。
+      if (profLevel == 0) {
+        FILE* pf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_snpe_prof", "r");
+        if (pf != nullptr) {
+          char buf[8] = {0};
+          if (fgets(buf, sizeof(buf), pf) != nullptr) profLevel = atoi(buf);
+          fclose(pf);
+        }
+      }
     bool profOk = api->SNPEBuilderSetProfilingLevel(builder, profLevel);
     fprintf(stderr, "SNPE: SetProfilingLevel(%d) -> %s\n", profLevel,
             profOk ? "FAIL" : "OK");
@@ -1096,6 +1117,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
   void* snpe = bundle->snpe;
 
   const int area = computeHandle->nnXLen * computeHandle->nnYLen;
+  // App 注入不了 env：kt_raw_dump_path 文件里放目标路径即可开启 raw 落盘
+  const char* rawDumpPath = getenv("KATAGO_RAW_DUMP");
+  if (rawDumpPath == nullptr) {
+    static char rawPathBuf[512] = {0};
+    FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
+    if (rf0 != nullptr) {
+      if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
+        char* nl = strchr(rawPathBuf, '\n');
+        if (nl) *nl = 0;
+        if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
+      }
+      fclose(rf0);
+    }
+  }
 
   // The .dlc is compiled for batch 1, so a multi-row request is served one row
   // at a time. CpuLocal pins the batch size to 2, which is what makes this
@@ -1447,8 +1482,42 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     }
 
     tBindEnd = snpeClk::now();
+    // Execute 前后对比输出缓冲区：判断"绑定错（没写入）"还是"写了但解码错"。
+    // App 里 fp16/int8 都出垃圾（fp16 近零噪声、value=[0,0,0]、policy 均匀），
+    // 需要区分是 SNPE 没写，还是我们读错。
+    static std::atomic<int> bufCheckN{0};
+    const bool doBufCheck = bufCheckN.fetch_add(1, std::memory_order_relaxed) < 3;
+    std::vector<std::vector<uint8_t>> before;
+    if (doBufCheck) {
+      before.reserve(computeHandle->outputLayers.size());
+      for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+        const std::vector<uint8_t>& q = computeHandle->ioOutQ[i];
+        size_t n = q.size() < 16 ? q.size() : 16;
+        before.push_back(std::vector<uint8_t>(q.begin(), q.begin() + n));
+      }
+    }
     const int execRc =
         api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
+    if (doBufCheck) {
+      for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+        const LayerInfo& li = computeHandle->outputLayers[i];
+        const std::vector<uint8_t>& q = computeHandle->ioOutQ[i];
+        size_t n = q.size() < 16 ? q.size() : 16;
+        bool same = (before.size() > i) && (before[i].size() == n);
+        if (same) {
+          for (size_t k = 0; k < n; k++)
+            if (before[i][k] != q[k]) { same = false; break; }
+        }
+        fprintf(stderr,
+                "SNPE-BUF[%zu] name=%s count=%zu elemSize=%u bytes_after=%zu "
+                "unchanged=%d first8=", i, li.name.c_str(), li.count, li.elementSize,
+                q.size(), same ? 1 : 0);
+        for (size_t k = 0; k < n; k++)
+          fprintf(stderr, "%u%s", (unsigned)q[k], k + 1 < n ? "," : "");
+        fprintf(stderr, "\n");
+      }
+      fflush(stderr);
+    }
     if (execRc != 0) {
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
@@ -1593,7 +1662,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
 
     // 输入落盘：PC 上用同一批字节跑 trunk ONNX/dlc，就能判断"设备 trunk"对不对
     // （对 → 头部错；不对 → dlc 导出错）。
-    if (const char* id = getenv("KATAGO_INPUT_DUMP")) {
+      const char* inDumpPath = getenv("KATAGO_INPUT_DUMP");
+      if (inDumpPath == nullptr) {
+        static char inPathBuf[512] = {0};
+        FILE* pf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_input_dump_path", "r");
+        if (pf0 != nullptr) {
+          if (fgets(inPathBuf, sizeof(inPathBuf), pf0) != nullptr) {
+            char* nl = strchr(inPathBuf, '\n');
+            if (nl) *nl = 0;
+            if (inPathBuf[0]) inDumpPath = inPathBuf;
+          }
+          fclose(pf0);
+        }
+      }
+    if (const char* id = inDumpPath) {
       static std::atomic<int> inDumped{0};
       if (inDumped.fetch_add(1) == 0) {
         if (FILE* f = fopen(id, "wb")) {
@@ -1656,7 +1738,19 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       if (headComputed) {
         // 头已经写进 raw，跳过下面按元素数识别输出的整图打包。
         // 但先落盘（与整网路径的 KATAGO_RAW_DUMP 同一格式），否则拆分拿不到对比样本。
-        if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+      if (rawDumpPath == nullptr) {
+        FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
+        if (rf0 != nullptr) {
+          static char rawPathBuf[512];
+          if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
+            char* nl = strchr(rawPathBuf, '\n');
+            if (nl) *nl = 0;
+            if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
+          }
+          fclose(rf0);
+        }
+      }
+        if (const char* rd = rawDumpPath) {
           static std::atomic<int> rawDumped{0};
           if (rawDumped.fetch_add(1) == 0) {
             if (FILE* rf = fopen(rd, "wb")) {
@@ -1818,7 +1912,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
 
     // 最终 policy/value/score/ownership 落盘。整网与拆分两条路都在这里填 raw，
     // 所以同一个 env 就能拿两边的同位置输出逐点对比（拆分错在哪一目了然）。
-    if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+    if (const char* rd = rawDumpPath) {
       static std::atomic<int> rawDumped{0};
       if (rawDumped.fetch_add(1) == 0) {
         if (FILE* rf = fopen(rd, "wb")) {
@@ -1849,7 +1943,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                                              computeHandle->nnYLen, computeHandle->nnXLen, in->symmetry);
 
   // 搜索真正消费的是 blend 之后的 policyProbs；在它填好之后再落盘一次（追加）。
-  if (const char* rd = getenv("KATAGO_RAW_DUMP")) {
+  if (const char* rd = rawDumpPath) {
     if (FILE* rf = fopen(rd, "ab")) {
       int64_t npol = (int64_t)computeHandle->policy.size();
       fwrite(&npol, sizeof(int64_t), 1, rf);
@@ -1875,6 +1969,50 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     out.nnXLen = computeHandle->nnXLen;
     out.nnYLen = computeHandle->nnYLen;
     out.policyOptimismUsed = (float)in->policyOptimism;
+  }
+
+  // 无条件落盘计时（每 64 次 eval 覆写一次）。原来只有 KATAGO_SNPE_TIME=1 才打，
+  // 而 App 注入不了 env，所以 dlc 路径一直拿不到 kt_timing.txt —— 表现为
+  // "1100 visits 却没有 timing 文件"。
+  {
+    static std::atomic<long long> nCalls{0}, aS1{0}, aBind{0}, aExec{0},
+        aPost{0}, aPack{0};
+    static snpeClk::time_point tFirst{};
+    const auto us = [](snpeClk::time_point a, snpeClk::time_point b) {
+      return (long long)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    };
+    aS1.fetch_add(us(t0, tStage1End), std::memory_order_relaxed);
+    aBind.fetch_add(us(tStage1End, tBindEnd), std::memory_order_relaxed);
+    aExec.fetch_add(us(tBindEnd, tExecEnd), std::memory_order_relaxed);
+    aPost.fetch_add(us(tExecEnd, tPostEnd), std::memory_order_relaxed);
+    aPack.fetch_add(us(tPostEnd, snpeClk::now()), std::memory_order_relaxed);
+    const long long c = nCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (c == 1) tFirst = snpeClk::now();
+    if (c % 64 == 0) {
+      const double secs =
+          std::chrono::duration<double>(snpeClk::now() - tFirst).count();
+      const double k = 64.0;
+      const double rate = secs > 0.2 ? (double)c / secs : 0.0;
+      if (FILE* tfp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_timing.txt", "w")) {
+        const long long v1 = aS1.exchange(0, std::memory_order_relaxed);
+        const long long v2 = aBind.exchange(0, std::memory_order_relaxed);
+        const long long v3 = aExec.exchange(0, std::memory_order_relaxed);
+        const long long v4 = aPost.exchange(0, std::memory_order_relaxed);
+        const long long v5 = aPack.exchange(0, std::memory_order_relaxed);
+        const int dsp = (api->UtilIsRuntimeAvailable != nullptr)
+                            ? (int)api->UtilIsRuntimeAvailable(kRtDsp) : -1;
+        const int gpu = (api->UtilIsRuntimeAvailable != nullptr)
+                            ? (int)api->UtilIsRuntimeAvailable(kRtGpu) : -1;
+        const int cpu = (api->UtilIsRuntimeAvailable != nullptr)
+                            ? (int)api->UtilIsRuntimeAvailable(0) : -1;
+        fprintf(tfp,
+                "rate=%.0f/s calls=%lld secs=%.1f | stage1=%.2f bind+quant=%.2f "
+                "execute=%.2f post=%.2f pack=%.2f total=%.2f ms | DSP=%d GPU=%d CPU=%d\n",
+                rate, c, secs, v1 / k, v2 / k, v3 / k, v4 / k, v5 / k,
+                (v1 + v2 + v3 + v4 + v5) / k, dsp, gpu, cpu);
+        fclose(tfp);
+      }
+    }
   }
 
   if (getenv("KATAGO_SNPE_TIME") != nullptr) {

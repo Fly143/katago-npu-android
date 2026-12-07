@@ -1,5 +1,6 @@
 #include <dlfcn.h>
 #include <cstdio>
+#include <unistd.h>
 #include "main.h"
 
 #include "core/os.h"
@@ -217,6 +218,22 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
 // 所以必须在**任何**库加载之前用绝对路径把系统 libc++.so 钉进已加载表：
 // 构造函数早于 main，也早于 backend 探测里对 SNPE 的 dlopen。
 #ifdef __ANDROID__
+// App 不转发引擎 stderr，SNPE/QNN 的诊断（Build 失败、静默回退 CPU、skel 错误）
+// 全都看不见。放一个 kt_capture_stderr 标记文件就把 fd2 重定向到 kt_engine_err.txt。
+__attribute__((constructor)) static void captureStderrIfAsked() {
+  const char* marker = "/data/data/net.kir.baduk_ai/files/app/kt_capture_stderr";
+  FILE* m = fopen(marker, "r");
+  if (m == nullptr) return;
+  fclose(m);
+  const char* out = "/data/data/net.kir.baduk_ai/files/app/kt_engine_err.txt";
+  FILE* f = fopen(out, "a");
+  if (f == nullptr) return;
+  fflush(stderr);
+  dup2(fileno(f), 2);
+  setvbuf(stderr, nullptr, _IONBF, 0);
+  fprintf(stderr, "[stderr captured at %s]\n", out);
+}
+
 __attribute__((constructor)) static void pinSystemLibcxx() {
   void* h = dlopen("/system/lib64/libc++.so", RTLD_NOW | RTLD_GLOBAL);
   if (h == nullptr) {

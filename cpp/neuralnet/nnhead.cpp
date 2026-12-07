@@ -1109,7 +1109,20 @@ void computeNNHead(
 
   // 调试：把中间量落盘，和 PC 上的 Python 复现逐段对比。
   // P1RAW/G1RAW 是 BN 之前的 conv 输出——只有它们对得上，才能说 conv 没问题。
-  if (const char* dbg = getenv("KATAGO_HEAD_DBG")) {
+  const char* dbg = getenv("KATAGO_HEAD_DBG");
+    if (dbg == nullptr) {
+      static char hdBuf[512] = {0};
+      FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
+      if (hf != nullptr) {
+        if (fgets(hdBuf, sizeof(hdBuf), hf) != nullptr) {
+          char* nl = strchr(hdBuf, '\n');
+          if (nl) *nl = 0;
+          if (hdBuf[0]) dbg = hdBuf;
+        }
+        fclose(hf);
+      }
+    }
+    if (dbg) {
     if (FILE* fp = fopen(dbg, "wb")) {
       auto put = [&](const char* tag, const std::vector<float>& v) {
         char hdr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
