@@ -387,6 +387,23 @@ qairt-quantizer -i b18_trunk_f32.dlc -o b18_trunk_fio_i8.dlc \
 CPU 的 trunk 输出相关性仍然很差（komi 7.5 时 corr 0.10，std 3.8 vs 1.4），还不能作为
 交付默认；需要先在 K90 上复测再定。
 
+**16 位激活（`--act_bitwidth 16`）是 V73 上数值对齐的钥匙（2026-12-07 实测）**：
+
+| trunk dlc（V73 HTP vs CPU trunk corr，komi 7.5）| corr | 说明 |
+| --- | --- | --- |
+| int8 默认（`b18_trunk_i8`）| **0.09** | 崩溃 |
+| int8 + mse/cle（`i8b/i8c`）| **0.81 / 0.89** | 有改善但不够 |
+| **16 位激活（`a16`）** | **0.99** | 对齐（max\|diff\| 1.75）|
+| 16 位激活 + fill362（`a16f`）| **0.62（komi 361）** | 窗口撑到 ±362 后又退化 |
+
+`a16f` 的 InputGlobal 编码 `-18.1..18.1`（komi ±362、分辨率 0.011 目），HTP execute
+9ms；但 komi 361 时 HTP/CPU 相关降到 0.62，说明 V73 HTP 处理「宽 komi + 16 位激活」
+的数值仍不可靠。**交付建议：trunk 用 `a16`（komi ±10 内数值正确），需要宽 komi
+时待 K90/V81 复测 `a16f` 后再定**。`_d16` 系列已放入交付目录待验证。
+
+另：K90 上本仓库 CLI 二进制 `gtp` 子命令会静默退出（`version` 正常），卡在 K90 的
+运行环境环境变量上，最终以 App 内复验为准。
+
 ### 部署陷阱：App 重装会同时打断三件事（发版必看）
 
 App 重新安装后引擎突然不能用 SNPE/QNN，排查下来是**三个独立问题叠在一起**，
