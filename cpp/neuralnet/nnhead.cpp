@@ -1,6 +1,7 @@
 #include <arm_neon.h>
 #include "nnhead.h"
 
+#include <atomic>
 #include <cmath>
 #ifdef _OPENMP
 #include <omp.h>
@@ -1122,7 +1123,10 @@ void computeNNHead(
         fclose(hf);
       }
     }
-    if (dbg) {
+    // 只写第一次 eval：raw dump 也是“只写第一次”，两边必须来自同一次前向
+    // 才能逐点对比（否则不同局面/对称的 policy 会被误判成“布局错位”）。
+    static std::atomic<int> hdDumped{0};
+    if (dbg && hdDumped.fetch_add(1, std::memory_order_relaxed) == 0) {
     if (FILE* fp = fopen(dbg, "wb")) {
       auto put = [&](const char* tag, const std::vector<float>& v) {
         char hdr[8] = {0, 0, 0, 0, 0, 0, 0, 0};

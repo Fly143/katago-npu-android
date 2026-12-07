@@ -1943,7 +1943,10 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                                              computeHandle->nnYLen, computeHandle->nnXLen, in->symmetry);
 
   // 搜索真正消费的是 blend 之后的 policyProbs；在它填好之后再落盘一次（追加）。
+  // 只追加第一次，否则每次 eval 都涨 1452B（1.6MB 的 dump 就是这么来的）。
   if (const char* rd = rawDumpPath) {
+    static std::atomic<int> polAppended{0};
+    if (polAppended.fetch_add(1, std::memory_order_relaxed) == 0)
     if (FILE* rf = fopen(rd, "ab")) {
       int64_t npol = (int64_t)computeHandle->policy.size();
       fwrite(&npol, sizeof(int64_t), 1, rf);
