@@ -375,6 +375,18 @@ D:\DS\go\20b.tflite（App 内置，25.4MB）
 I/O 类型上，不在激活位宽上。**待办：把 tflite 量化流程改成 float32 I/O**，
 届时一份权重即可覆盖任意 komi 且保持 int8 速度。
 
+**SNPE 侧同样可以做 float I/O（2026-12-07 实验，未定稿）**：
+
+```bash
+qairt-quantizer -i b18_trunk_f32.dlc -o b18_trunk_fio_i8.dlc \
+    -l calmix_dlc.txt --preserve_io_datatype
+```
+
+产物 `snpe-dlc-info` 显示 3 个输入和 trunk 输出都是 `Float_32`、内部 int8
+（多出 Convert 层），komi 从结构上就不受 int8 输入窗口限制。但 V73 测试机上 HTP 与
+CPU 的 trunk 输出相关性仍然很差（komi 7.5 时 corr 0.10，std 3.8 vs 1.4），还不能作为
+交付默认；需要先在 K90 上复测再定。
+
 ### 部署陷阱：App 重装会同时打断三件事（发版必看）
 
 App 重新安装后引擎突然不能用 SNPE/QNN，排查下来是**三个独立问题叠在一起**，
@@ -1169,6 +1181,21 @@ libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
 引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
 
 > 注：以上验证用的是参考引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
+
+### SNPE 运行时顺序：默认必须 DSP-only（2026-12-07 实测）
+
+`{DSP,GPU,CPU}` 的运行时列表在 V73 测试机上会让 SNPE 把图的一部分静默分给 GPU，
+而 GPU 的 int8 user buffer 输出路径是坏的：
+
+| 运行时 | split trunk 输出（138624 字节）|
+| --- | --- |
+| `{DSP,GPU,CPU}`（旧默认） | **全 0** |
+| GPU only | 常数 / 全 0 |
+| DSP only | 正常非零（std 2.10，热 execute ≈ 4.5ms）|
+
+同一个 `_dsplit.dlc` 用 Qualcomm 的 `snpe-net-run --userbuffer_tf8` 在 DSP 上输出正确
+（与 Float 路径数值一致），所以 dlc 与 HTP 都没问题，是运行时列表导致的静默回落。
+默认已改为 DSP-only（`KATA_SNPE_RUNTIMES=2` 之外仍可覆盖；`KATAGO_SNPE_CPU=1` 保持纯 CPU）。
 
 ### 自产 `.dlc` 与本仓库 SNPE 后端（阶段 3，端到端已跑通）
 
@@ -2227,6 +2254,12 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
     `model.blocks.17/911 encoding : bitwidth 8, min .., max .., scale .., offset ..`。
   - **设备上验证码数**：`KATAGO_SNPE_CODE_DUMP=<file>` 落盘 header `{n, stepFor0, signed}` +
     原始字节；码只落在十来个值上就说明范围又宽了。
+  - **dump 必须来自同一次 eval（2026-12-07）**：`KATAGO_RAW_DUMP` 只写第一次 eval，而
+    `KATAGO_HEAD_DBG` 原来每次 eval 都覆盖，拿两者对比会把「不同局面/对称」误判成
+    「raw 下标布局坏了」（实测 base 与 POL 相关只有 0.715、opt 看似整体错位一格）。
+    两个 dump 都加「只写一次」后，同一次 eval 里 `POL == raw base == raw opt`
+    （corr 1.000000，最大差 0），说明 raw 布局本身是正确的；文件尾部每次 eval 追加
+    policy 的写法也已去掉（原来一个 dump 会涨到 1.6MB）。
 - **拆分 trunk-dlc 的完整重建管线（官方权重 → 可用 int8 dlc）**：
   ```
   # 1. 官方权重 → ONNX（PC 上的 onnx 后端构建才有 dumponnx）
