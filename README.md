@@ -2210,6 +2210,7 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
       - 依赖：QAIRT SDK2.51（`-QnnSdk`）、两个 python 环境（`-PySnpe` 装 onnx/onnxruntime/protobuf、`-PyTf` 装 onnx2tf+tensorflow 2.16+）、本仓库编译出的 `katago.exe`（dumponnx 导出器）
    3. tflite 模式内部四步（全部踩过坑，照做即可）：
       a. `flatten_global_input.py`：把 ONNX 的 `InputGlobal` 从 `[batch,19,1,1]` 改成 `[batch,19]`，全局投影由 Conv1x1 改成 MatMul。否则量化器的内部模型会把 NCHW 的 `[N,19,1,1]` 当 NHWC 读成 C=1，直接 `conv.cc: input_channel % filter_input_channel != 0 (1 != 0)` 失败。
+      a'. 老架构（b10/b15/b40/b60，2026-12-08 重做）：`InputGlobal` 本身就是 rank2、全局投影还是 Conv1x1 时，用 `conv1x1_to_matmul.py` 把 1x1 Conv 改写成 MatMul，再把 `InputGlobal` 声明成 rank4 `[1,1,1,19]`、图内 Reshape 回 `[1,19]`。否则 onnx2tf 的校准器分别报 `conv.cc input->dims->size != 4` 和 `TRANSPOSE ... perm 4 != dims 2`。引擎按顺序写 19 个 float，输入 rank 不影响结果。
       b. `quantize_tflite_int8.py --cind-raw`：用 onnx2tf `-oiqt` 做全 int8。校准数组必须**已经是 NHWC 布局**（onnx2tf 把数组原样喂给 NHWC 模型，传 NCHW 会在 conv prepare 报 `19 % ...` 失败），且**归一化必须是单位映射（mean 0 / std 1）**——网络吃原始特征（棋子 ±1、mask 0/1），按 mean/std 归一化会把 mask（std≈1e-6）放大到 1e6，量化图里的 DIV 会被量化成 0 而 invoke 失败/输出 NaN。
       c. `reorder_tflite_outputs.py`：int8 转换会重排图输出（`PartitionedCall:*` 顺序不稳定），而引擎按位置解读，必须把输出顺序恢复成规范序 `[policyPass, policy, value, scoreValue, ownership]`（float/fp16 转换一般已是规范序，脚本用形状自动识别，`--order` 可手工指定）。
       d. `make_snpe_stub.py`：tflite 分支的 `.bin.gz` 必须用**纯元数据存根（约 86 字节）**。用 `make_stub.py`（带 ginputw + 头部权重的拆分存根）会让引擎判定为“主干+头部拆分”格式、用存根里的头部权重重算头部，与全头 tflite 冲突 → 选点全错。
