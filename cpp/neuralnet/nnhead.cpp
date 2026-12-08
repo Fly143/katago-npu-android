@@ -346,14 +346,13 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
       char* endp = nullptr;
       long v = strtol(t.c_str(), &endp, 10);
       if (endp == nullptr || *endp != '\0') {
-        // 不是整数参数行。真正的权重行（老 .txt.gz 格式）是很多个浮点，停在原地
-        // 交给 parseFloat；单个浮点（如 BN 的 epsilon 1e-20）说明这是 BN 参数行，
-        // 按原逻辑回退到 name 之后，让 BN 分支从头读 c_in/epsilon/has_scale。
+        // 不是整数参数行。浮点行（老 .txt.gz 权重，可能每行只有一个数）停在原地
+        // 交给 parseFloat；不是浮点（下一层的名字）才回退，原逻辑不变。
         std::istringstream fs(t);
         float fv;
         int nf = 0;
         while (fs >> fv) nf++;
-        if (nf <= 1) c.p = afterName;
+        if (nf == 0) c.p = afterName;
         break;
       }
       nums.push_back(v);
@@ -390,6 +389,7 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     else if (nm == "g1/norm" || nm == "p1/norm" || nm == "v1/norm") {
       // BN 的 epsilon 是 "1e-20" 这种浮点串，通用整数收集会在这里中断，
       // 所以 BN 单独按 name, c_in, epsilon, has_scale, has_bias 的顺序读。
+      c.p = afterName;
       if (!c.line(&line)) { *err = nm + " c_in 缺失"; return false; }
       const long bnC = atol(line.c_str());
       if (!c.line(&line)) { *err = nm + " epsilon 缺失"; return false; }
