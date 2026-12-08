@@ -55,27 +55,48 @@ struct Cursor {
   }
 
   bool expectBin(size_t n, std::vector<float>* out) {
-    if (p + 5 > d->size() || d->compare(p, 5, "@BIN@") != 0) {
-      char buf[128];
-      snprintf(buf, sizeof(buf), "期望 @BIN@，实际 %s",
-               p + 16 <= d->size() ? d->substr(p, 16).c_str() : "<EOF>");
-      err = buf;
-      return false;
+    if (p + 5 <= d->size() && d->compare(p, 5, "@BIN@") == 0) {
+      p += 5;
+      if (p + 4 * n > d->size()) {
+        err = "浮点块被截断";
+        return false;
+      }
+      out->resize(n);
+      if (n > 0) memcpy(out->data(), d->data() + p, 4 * n);
+      p += 4 * n;
+      if (p >= d->size() || (*d)[p] != '\n') {
+        err = "浮点块后缺换行";
+        return false;
+      }
+      p++;
+      return true;
     }
-    p += 5;
-    if (p + 4 * n > d->size()) {
-      err = "浮点块被截断";
-      return false;
+    // 老 .txt.gz 模型（b10/b15 等）的权重是文本浮点：一行或多行空格分隔的数字，
+    // 没有 @BIN@ 标记。逐行收集，正好凑够 n 个才接受；遇到非数字行不消费。
+    {
+      std::vector<float> vals;
+      size_t q = p;
+      while (vals.size() < n) {
+        size_t e = d->find('\n', q);
+        if (e == std::string::npos) break;
+        std::istringstream ss(d->substr(q, e - q));
+        float v;
+        const size_t before = vals.size();
+        while (ss >> v) vals.push_back(v);
+        if (vals.size() == before) break;
+        q = e + 1;
+      }
+      if (vals.size() == n) {
+        *out = std::move(vals);
+        p = q;
+        return true;
+      }
     }
-    out->resize(n);
-    if (n > 0) memcpy(out->data(), d->data() + p, 4 * n);
-    p += 4 * n;
-    if (p >= d->size() || (*d)[p] != '\n') {
-      err = "浮点块后缺换行";
-      return false;
-    }
-    p++;
-    return true;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "期望 @BIN@，实际 %s",
+             p + 16 <= d->size() ? d->substr(p, 16).c_str() : "<EOF>");
+    err = buf;
+    return false;
   }
 
   // 读直到 @BIN@ 之前的整数参数行。遇到非数字行则停止且不消费它。
@@ -324,9 +345,29 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
       t = t.substr(bb);
       char* endp = nullptr;
       long v = strtol(t.c_str(), &endp, 10);
-      if (endp == nullptr || *endp != '\0') { c.p = afterName; break; }  // 不是参数，回退
+      if (endp == nullptr || *endp != '\0') {
+        // 不是整数参数行。真正的权重行（老 .txt.gz 格式）是很多个浮点，停在原地
+        // 交给 parseFloat；单个浮点（如 BN 的 epsilon 1e-20）说明这是 BN 参数行，
+        // 按原逻辑回退到 name 之后，让 BN 分支从头读 c_in/epsilon/has_scale。
+        std::istringstream fs(t);
+        float fv;
+        int nf = 0;
+        while (fs >> fv) nf++;
+        if (nf <= 1) c.p = afterName;
+        break;
+      }
       nums.push_back(v);
       c.p = e + 1;
+    }
+    if (!hasParams) {
+      // 文本权重（老 .txt.gz 格式）没有 @BIN@ 标记：下一行如果是浮点数，
+      // 就当参数块存在，具体个数交给下面的 parseFloat 校验。
+      size_t e = raw.find('\n', c.p);
+      std::istringstream ss(raw.substr(c.p, e == std::string::npos ? std::string::npos : e - c.p));
+      float v;
+      int nf = 0;
+      while (ss >> v) nf++;
+      if (nf > 0) hasParams = true;
     }
 
     std::vector<float> block;
