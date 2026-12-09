@@ -1407,6 +1407,31 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         data = maskBuf.data();
         count = maskBuf.size();
         qStore = &computeHandle->ioMaskQ;
+      } else if (computeHandle->hasHead &&
+                 li.count == (size_t)computeHandle->headWeights.cTrunk) {
+        // Hoisted global embedding (the original app's `ginputresult` input):
+        // ginputw lives OUTSIDE the quantized graph and is computed here in
+        // float on the CPU, so komi never goes through an 8-bit input window.
+        // The result is then quantized like any other input.
+        const int nGlobal = computeHandle->numGlobalFeatures > 0
+                                ? computeHandle->numGlobalFeatures
+                                : computeHandle->headWeights.numGlobalFeatures;
+        computeHandle->gEmbedBuf.assign((size_t)li.count, 0.0f);
+        if (nGlobal > 0 && global.size() >= (size_t)nGlobal) {
+          std::vector<float> emb;
+          std::string embErr;
+          if (!kago::computeGlobalEmbedding(computeHandle->headWeights, global.data(),
+                                            nGlobal, &emb, &embErr)) {
+            fail("Neural net: global embedding failed for '" + li.name + "': " + embErr);
+          }
+          const size_t n = emb.size() < computeHandle->gEmbedBuf.size()
+                               ? emb.size()
+                               : computeHandle->gEmbedBuf.size();
+          for (size_t z = 0; z < n; z++) computeHandle->gEmbedBuf[z] = emb[z];
+        }
+        data = computeHandle->gEmbedBuf.data();
+        count = computeHandle->gEmbedBuf.size();
+        qStore = &computeHandle->ioGEmbedQ;
       } else {
         fail("Neural net: SNPE input layer '" + li.name +
              "' does not match a KataGo export input (Spatial/Global/Mask)");

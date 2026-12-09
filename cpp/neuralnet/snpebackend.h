@@ -199,6 +199,7 @@ struct ComputeHandle {
   int spatialInputIdx = -1;
   int globalInputIdx = -1;
   int maskInputIdx = -1;
+  int gEmbedInputIdx = -1;   // hoisted global-embedding input (ginputw outside the graph)
   int policyOutputIdx = -1;
   int policyPassOutputIdx = -1;
   int valueOutputIdx = -1;
@@ -245,6 +246,8 @@ struct ComputeHandle {
   AlignedBytes ioSpatialQ;  // int8 input staging -- only used when
   AlignedBytes ioGlobalQ;   // the dlc's inputs are int8
   AlignedBytes ioMaskQ;
+  AlignedBytes ioGEmbedQ;   // staging for the hoisted global-embedding input
+  std::vector<float> gEmbedBuf;  // float form of that embedding (persistent)
   std::vector<AlignedBytes> ioOutQ;  // raw int8 output codes
 };
 
