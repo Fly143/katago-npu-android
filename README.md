@@ -375,6 +375,25 @@ D:\DS\go\20b.tflite（App 内置，25.4MB）
 I/O 类型上，不在激活位宽上。**待办：把 tflite 量化流程改成 float32 I/O**，
 届时一份权重即可覆盖任意 komi 且保持 int8 速度。
 
+**原版 b28 的做法（2026-12-08，直接分析 aki65 v1.23.1 release 的 `kata1-zhizi-b28c512nbt-muonfd2.dlc`）**：
+它是纯 int8（`uFxp_8`），但图里**没有 `InputGlobal`**，输入是
+`transformed_bin_inputs`（空间特征）、`ginputresult`（全局投影结果）、
+`inv_mask_sum_hw` / `mask_sum_hw_sqrt`（mask 标量）。即 `ginputw` 和 mask 归约都在
+**图外**用 float 算好再喂进去，komi 从不进入 8 位量化图。
+
+我们照做了（提交 `14024ca7`：SNPE 后端识别 cTrunk 大小的非标准输入，CPU float 算
+`computeGlobalEmbedding` 再按该层编码量化）。trunk 用 `ginputresult` 输入、头部权重
+从存根读，测试机实测：
+
+| trunk 配置 | HTP vs CPU trunk 相关（komi 7.5）| komi 361 |
+| --- | --- | --- |
+| int8 激活 + ginputresult | 0.75 | 0.72 |
+| **16 位激活 + ginputresult** | **0.996** | **0.998** |
+
+HTP/CPU 的 std 也一致（1.37 vs 1.38），komi 变化两边反应一致。交付里
+`_d16g`（16 位激活）和 `_i8g`（纯 int8，更快但 0.75）就是这一族；存根里注入了
+`ginputw` 权重（nbt 官方文件本身不含这一块）。
+
 **SNPE 侧同样可以做 float I/O（2026-12-07 实验，未定稿）**：
 
 ```bash
