@@ -422,6 +422,19 @@ CPU 的 trunk 输出相关性仍然很差（komi 7.5 时 corr 0.10，std 3.8 vs 
 `_i8g` 是同结构的纯 int8（最快，但精度只有 0.75）；`_d16` = a16（komi ±10）、`_d16w` = a16f（极端 komi ±362）
 是旧的 InputGlobal 方案，仅留作对照。四个都在交付目录里；K90 App 上的最终复测待设备上线后进行。
 
+**K90（SM8850/V81）进展与未决问题（2026-12-10）**：
+- 旧 APK（12/8 引擎）加载 `_d16g` 报 `SNPE input layer 'ginputresult' does not match a KataGo
+  export input`——12/8 构建早于 gEmbed 判断逻辑，测试机（12/9 构建）同一模型正常。
+  用 12/9 引擎重打包 APK（同 debug 证书，v1+v2+v3 验签通过）安装成功，App 内
+  初始化正常（HTP skel 加载、cache 生成、`GTP ready`）。
+- 但用户实测**选点乱跳**（单 visit 选点在几个点间晃）。已开文件调试开关
+  （`kt_capture_stderr`、`kt_head_dbg_path`）准备拉 `kt_head.dbg` 做逐段对比
+  （trunk/P1RAW/G1RAW/POL），设备随后掉线，待复测。
+- 待回答的关键问题：**V81 HTP 的 16 位激活数值是否与 CPU 一致**（V73 是 0.996，
+  V81/DSP 版本不同可能有差异）；以及 K90 上单次 trunk execute 曾出现 ~3.4s 的
+  异常慢（旧引擎日志 stage1/execute 计时异常，疑似 CPU 回退或重试），需用新引擎
+  的 `kt_timing.txt` 复核。
+
 另：K90 上本仓库 CLI 二进制 `gtp` 子命令会静默退出（`version` 正常），卡在 K90 的
 运行环境环境变量上，最终以 App 内复验为准。
 
