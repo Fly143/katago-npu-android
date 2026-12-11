@@ -84,6 +84,30 @@ void computeNNHead(
   float* ownership
 );
 
+// 计算头（tap 模式，对应原版 BadukAI/zhizi 的切法）。
+//
+// 与上面 computeNNHead 的区别：图不再输出主干特征图，而是输出头部第一层卷积之后的
+// 三个张量，主干末端的 norm/激活、conv1p、conv1g(+biasg norm)、value conv1 都已在
+// 图内算完。这样图边界张量的动态范围只有 ~10，int8 量化步长落在 0.08 级；若在主干
+// 原始输出处切图（量程上千），int8 步长会到 ~8，特征被整片压平。
+//
+//   p1Tap : (nnY*nnX*cP1) NHWC，conv1p 输出（还没加 gpbias、没过 bias2 norm）
+//   g1Tap : (nnY*nnX*cP1) NHWC，conv1g 输出且已在图内做过 biasg 的 (scale, bias)，
+//           还没过 MISH —— 所以这里只补 MISH + mask，不能再做一遍归一化
+//   v1Tap : (nnY*nnX*cV1) NHWC，value conv1 输出（还没过 bias1 norm）
+void computeNNHeadTaps(
+  const NNHeadWeights& w,
+  int nnX, int nnY,
+  const float* p1Tap,
+  const float* g1Tap,
+  const float* v1Tap,
+  const float* mask, float maskSum,
+  float* policy,
+  float* value,
+  float* score,
+  float* ownership
+);
+
 // 全局特征通路：out[oc] = Σ_i global[i] * gInputW[i*cTrunk + oc]
 // 导出的 .tflite 把主干开头的 initialMatMul 切成了外部输入，引擎必须自己算这个
 // 嵌入再喂回去，否则主干缺一整条通路（对应 eigenbackend 的 initialMatMul +

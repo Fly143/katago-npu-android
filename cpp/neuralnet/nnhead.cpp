@@ -1193,6 +1193,148 @@ void computeNNHead(
   (void)tk;
 }
 
+// 只补激活 + mask：tap 张量在图内已经做过各自的 norm（biasg 的 scale/bias 等），
+// 这里若再走一遍 bnRelu 就会重复归一化。
+static void actMask(std::vector<float>* v, int C, int nnX, int nnY, const float* mask, bool useMish) {
+  const size_t plane = (size_t)nnX * nnY;
+  for (int c = 0; c < C; c++) {
+    float* p = v->data() + (size_t)c * plane;
+    for (size_t i = 0; i < plane; i++) {
+      const float x = p[i];
+      p[i] = (mask[i] == 1.0f) ? (useMish ? mishScalar(x) : actFn(x)) : 0.0f;
+    }
+  }
+}
+
+void computeNNHeadTaps(
+  const NNHeadWeights& w,
+  int nnX, int nnY,
+  const float* p1Tap,
+  const float* g1Tap,
+  const float* v1Tap,
+  const float* mask, float maskSum,
+  float* policy,
+  float* value,
+  float* score,
+  float* ownership
+) {
+  const int area = nnX * nnY;
+  static thread_local std::vector<float> p1, g1, gp, g1Bias, v1, vp, v2, wScratch;
+  const bool ocFirst = weightOrderIsOCFirst();
+
+  // 图输出是 NHWC [y][x][C]，头内部统一 CHW。
+  auto toChw = [&](const float* src, int C, std::vector<float>* dst) {
+    dst->resize((size_t)area * (size_t)C);
+    for (int y = 0; y < nnY; y++) {
+      for (int x = 0; x < nnX; x++) {
+        const float* s = src + ((size_t)y * nnX + x) * (size_t)C;
+        for (int c = 0; c < C; c++)
+          (*dst)[(size_t)c * area + (size_t)y * nnX + x] = s[c];
+      }
+    }
+  };
+
+  toChw(p1Tap, w.cP1, &p1);
+  toChw(g1Tap, w.cP1, &g1);
+  toChw(v1Tap, w.cV1, &v1);
+
+  // 调试开关注解：KATAGO_HEAD_DBG=<file> 时，本函数把 tap 原始值（TAPP/TAPGRAW/TAPV）
+  // 与尾部中间量（G1M/GP/POL）依次追加到同一文件，块格式与 computeNNHead 的 dump 一致。
+  const char* dbg = getenv("KATAGO_HEAD_DBG");
+  if (dbg == nullptr) {
+    static char hdBuf2[512] = {0};
+    FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
+    if (hf != nullptr) {
+      if (fgets(hdBuf2, sizeof(hdBuf2), hf) != nullptr) {
+        char* nl = strchr(hdBuf2, '\n');
+        if (nl) *nl = 0;
+        if (hdBuf2[0]) dbg = hdBuf2;
+      }
+      fclose(hf);
+    }
+  }
+  // 只写第一次 eval：与首页 in_00000.bin 同一次前向，便于逐点比对。
+  static std::atomic<int> tapDumped{0};
+  const bool tapDoDump = (dbg != nullptr) && tapDumped.fetch_add(1, std::memory_order_relaxed) == 0;
+  auto tapPut = [&](const char* mode, const char* tag, const float* d, size_t n) {
+    if (!tapDoDump) return;
+    FILE* fp = fopen(dbg, mode);
+    if (fp == nullptr) return;
+    char hdr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    strncpy(hdr, tag, 7);
+    fwrite(hdr, 1, 8, fp);
+    int64_t nn = (int64_t)n;
+    fwrite(&nn, sizeof(int64_t), 1, fp);
+    if (n > 0) fwrite(d, sizeof(float), n, fp);
+    fclose(fp);
+  };
+  tapPut("wb", "TAPP", p1.data(), p1.size());
+  tapPut("ab", "TAPGRAW", g1.data(), g1.size());
+  tapPut("ab", "TAPV", v1.data(), v1.size());
+
+  // ---- policy head（g1 支路：图内已归一化，这里只补 MISH + mask）----
+  actMask(&g1, w.cP1, nnX, nnY, mask, w.useMish);
+  poolRowsGPool(g1, w.cP1, nnX, nnY, mask, maskSum, &gp);
+  matmulVec(gp, w.cP1 * 3, w.gpoolToBias, w.cP1, &g1Bias);
+  {
+    const size_t plane = (size_t)area;
+    for (int c = 0; c < w.cP1; c++) {
+      float* p = p1.data() + (size_t)c * plane;
+      const float b = g1Bias[(size_t)c];
+      for (size_t i = 0; i < plane; i++) p[i] += b;
+    }
+  }
+  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish);
+  {
+    static thread_local std::vector<float> pol, passLogit;
+    {
+      const std::vector<float>& p2src =
+          ocFirst ? transposeWeights(w.p2Conv, w.cP1, 2, &wScratch) : w.p2Conv;
+      conv1x1(p1.data(), w.cP1, nnX, nnY, p2src, 1, &pol);
+    }
+    for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
+    {
+      const size_t gsz = w.gpoolToPass.size();
+      const int gIn = w.cP1 * 3;
+      const int mpStride = (gIn > 0 && (gsz % (size_t)gIn) == 0) ? (int)(gsz / (size_t)gIn) : 1;
+      matmulVec(gp, gIn, w.gpoolToPass, 1, &passLogit, mpStride);
+    }
+    policy[area] = passLogit[0];
+  }
+
+  // ---- value head（tap 是 conv1 的输出，bias1 归一化还没做，走原 bnRelu）----
+  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish);
+  poolRowsValueHead(v1, w.cV1, nnX, nnY, maskSum, &vp);
+  matmulVec(vp, w.cV1 * 3, w.v2Mul, w.cV2, &v2);
+  for (int i = 0; i < w.cV2; i++) v2[(size_t)i] += w.v2Bias[(size_t)i];
+  for (int i = 0; i < w.cV2; i++)
+    v2[(size_t)i] = w.useMish ? mishScalar(v2[(size_t)i]) : actFn(v2[(size_t)i]);
+  {
+    static thread_local std::vector<float> val;
+    matmulVec(v2, w.cV2, w.v3Mul, w.numValue, &val);
+    for (int i = 0; i < w.numValue && i < 3; i++) value[i] = val[(size_t)i] + w.v3Bias[(size_t)i];
+  }
+  {
+    static thread_local std::vector<float> sv;
+    matmulVec(v2, w.cV2, w.sv3Mul, w.numScore, &sv);
+    for (int i = 0; i < 6; i++)
+      score[i] = (i < w.numScore) ? (sv[(size_t)i] + w.sv3Bias[(size_t)i]) : 0.0f;
+  }
+  {
+    static thread_local std::vector<float> own;
+    conv1x1(v1.data(), w.cV1, nnX, nnY,
+            ocFirst ? transposeWeights(w.vOwnershipConv, w.cV1, 1, &wScratch)
+                    : w.vOwnershipConv,
+            1, &own);
+    for (int i = 0; i < area; i++) ownership[i] = own[(size_t)i];
+  }
+
+  // 尾部中间量：g1 此刻已是图内 g1/mask 的对应物（actMask 就地完成），gp 是池化结果。
+  tapPut("ab", "G1M", g1.data(), g1.size());
+  tapPut("ab", "GP", gp.data(), gp.size());
+  tapPut("ab", "POL", policy, (size_t)area + 1);
+}
+
 std::string describeNNHead(const NNHeadWeights& w) {
   char buf[512];
   snprintf(buf, sizeof(buf),

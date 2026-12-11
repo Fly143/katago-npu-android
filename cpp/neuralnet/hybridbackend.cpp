@@ -437,8 +437,13 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
         }
       }
       // No suitable Eigen fallback found — report the original failure.
-      fprintf(stderr, "Fallback: no suitable Eigen CPU model found for %s\n", file.c_str());
-      return nullptr;
+      // Returning nullptr here used to hand a null model back to the engine,
+      // which then dereferenced it (SIGSEGV right after the friendly message,
+      // e.g. when SNPE's Build is rejected because a configured output layer
+      // does not exist). Fail loudly instead: the caller handles exceptions.
+      throw std::runtime_error(
+          "Neural net: " + file + " could not be loaded (" + reason +
+          "), and no Eigen CPU fallback model was found next to it");
     }
     default:
       throw std::runtime_error("Neural net: no backend compiled in for " + file + " (" + reason + ")");

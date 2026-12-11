@@ -52,6 +52,7 @@ static inline float snpeF16ToF32(uint16_t h) {
 #include <sstream>
 #include <string>
 #include <vector>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
@@ -796,6 +797,31 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
   // kata.bin.gz -> kata.dlc (strip ".bin.gz" suffix, append ".dlc")
   const std::string base = file.substr(0, file.size() - 7);
   model->dlcPath = base + ".dlc";
+
+  // Optional sibling "<dlc>.outl": one output-layer name per line. This is how a
+  // multi-output export (the split-export / tap cut has THREE outputs) declares
+  // its layers without the caller having to set KATAGO_SNPE_OUTPUT_LAYERS --
+  // the app cannot be expected to know them. Old single-output models simply
+  // have no .outl file and nothing changes. Comments ('#') and blanks ignored.
+  if (model->outputNames.empty()) {
+    std::ifstream outl(model->dlcPath + ".outl");
+    if (outl) {
+      std::string ln;
+      while (std::getline(outl, ln)) {
+        const size_t b = ln.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos || ln[b] == '#') continue;
+        const size_t e = ln.find_last_not_of(" \t\r\n");
+        model->outputNames.push_back(ln.substr(b, e - b + 1));
+      }
+      if (!model->outputNames.empty()) {
+        fprintf(stderr, "SNPE: output layers from %s.outl: %zu (",
+                model->dlcPath.c_str(), model->outputNames.size());
+        for (size_t i = 0; i < model->outputNames.size(); i++)
+          fprintf(stderr, "%s%s", i ? "," : "", model->outputNames[i].c_str());
+        fprintf(stderr, ")\n");
+      }
+    }
+  }
   model->numValueChannels = desc.numValueChannels;
   model->numScoreValueChannels = desc.numScoreValueChannels;
   model->numPolicyChannels = desc.numPolicyChannels;
@@ -1735,8 +1761,22 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       }
     if (const char* id = inDumpPath) {
       static std::atomic<int> inDumped{0};
-      if (inDumped.fetch_add(1) == 0) {
-        if (FILE* f = fopen(id, "wb")) {
+      const int dumpIdx = inDumped.fetch_add(1, std::memory_order_relaxed);
+      // 两种模式：
+      //   路径以 '/' 结尾 -> 目录模式，每次评估落一个 in_NNNNN.bin（标定集要的是
+      //     不同局面的分布；只落第一次会得到"同一个空盘的 396 份拷贝"，用这种
+      //     数据做 min-max 标定，激活量程会被单点分布撑坏，int8 直接失效）。
+      //   否则 -> 老的单文件模式，只落第一次（调试单个样本时用）。
+      const size_t idLen = strlen(id);
+      const bool dirMode = idLen > 0 && id[idLen - 1] == '/';
+      if (dirMode || dumpIdx == 0) {
+        char pathBuf[600];
+        const char* path = id;
+        if (dirMode) {
+          snprintf(pathBuf, sizeof(pathBuf), "%sin_%05d.bin", id, dumpIdx);
+          path = pathBuf;
+        }
+        if (FILE* f = fopen(path, "wb")) {
           auto put = [&](const char* tag, const std::vector<float>& v) {
             char t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             strncpy(t, tag, 7);
@@ -1764,6 +1804,75 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // 5 个头在 CPU 侧算（与 litertbackend 的 split 分支同一套 computeNNHead）。
     {
       // (headComputed 声明提升到外层作用域，Stage3 的门要用)
+      // tap 模式（原版 BadukAI/zhizi 的切法）：图输出三个张量，
+      //   [0] conv1p 输出 (area*cP1)  [1] conv1g 后 biasg (area*cP1)  [2] value conv1 (area*cV1)
+      // 主干末端的 norm/激活与头部第一层卷积都已在图内算完 —— 图边界量程只有 ~10，
+      // int8 步长 0.08 级；而在主干原始输出处切图时量程上千、步长 ~8，特征会被压平。
+      if (computeHandle->hasHead && computeHandle->outputTensors.size() == 3) {
+        const int areaS = computeHandle->nnXLen * computeHandle->nnYLen;
+        const size_t wantP = (size_t)areaS * (size_t)computeHandle->headWeights.cP1;
+        const size_t wantV = (size_t)areaS * (size_t)computeHandle->headWeights.cV1;
+        auto& ot = computeHandle->outputTensors;
+        // conv1p 与 conv1g 的通道数完全相同（都是 cP1），靠元素数区分不了；
+        // SNPE 的 GetOutputTensorNames 顺序也不保证等于我们传入的顺序，
+        // 一旦两支路换位，policy 会整体错而 value 正常 —— 必须按张量名认领。
+        //
+        // 实测（b18_taps）：传进去的是层名，但 SNPE 解析出来的是张量名，
+        //   model.policy_head.conv1p/918      <- p 支路
+        //   model.policy_head.biasg/bias/921  <- g 支路（converter 把 scale+bias 折进 conv，
+        //                                       张量名里没有 "conv1g"，只有 "biasg"）
+        //   model.value_head.conv1/944        <- v 支路
+        // 早期只认 "conv1g"，导致 idxG=-1 退回声明顺序，p/g 对调、policy 全错。
+        int idxP = -1, idxG = -1, idxV = -1;
+        const auto& ol = computeHandle->outputLayers;
+        for (size_t i = 0; i < ol.size() && i < ot.size(); i++) {
+          const std::string& nm = ol[i].name;
+          const bool isP = nm.find("OUTP1") != std::string::npos ||
+                           nm.find("conv1p") != std::string::npos;
+          const bool isG = nm.find("OUTG1") != std::string::npos ||
+                           nm.find("biasg") != std::string::npos ||
+                           nm.find("conv1g") != std::string::npos;
+          const bool isV = nm.find("OUTV1") != std::string::npos ||
+                           nm.find("value_head") != std::string::npos;
+          if (isP) idxP = (int)i;
+          else if (isG) idxG = (int)i;
+          else if (isV) idxV = (int)i;
+        }
+        if (idxP < 0 || idxG < 0 || idxV < 0) {
+          // 绝不静默退回声明顺序：那会把 p/g 对调，policy 全错却看不出报错。
+          static int errOnce = 0;
+          if (errOnce++ < 3) {
+            fprintf(stderr, "SNPE: TAP-ID-FAILED p=%d g=%d v=%d; outputs are:", idxP, idxG, idxV);
+            for (size_t i = 0; i < ol.size(); i++) fprintf(stderr, " [%zu]%s", i, ol[i].name.c_str());
+            fprintf(stderr, "\n");
+          }
+          throw std::runtime_error("SNPE: cannot identify the three tap outputs by name");
+        }
+        if (areaS > 0 && ot[idxP].size() == wantP && ot[idxG].size() == wantP && ot[idxV].size() == wantV) {
+          std::vector<float> mask((size_t)areaS, 1.0f);
+          if (computeHandle->maskBuf.size() == (size_t)areaS) mask = computeHandle->maskBuf;
+          float maskSum = 0.0f;
+          for (size_t i = 0; i < mask.size(); i++) maskSum += mask[i];
+          if (!(maskSum > 0.0f)) maskSum = (float)areaS;
+          computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
+          kago::computeNNHeadTaps(computeHandle->headWeights, computeHandle->nnXLen,
+                                  computeHandle->nnYLen,
+                                  ot[idxP].data(), ot[idxG].data(), ot[idxV].data(),
+                                  mask.data(), maskSum,
+                                  computeHandle->raw.data() + kPolicyOffset,
+                                  computeHandle->raw.data() + kValueOffset,
+                                  computeHandle->raw.data() + kScoreOffset,
+                                  computeHandle->raw.data() + kOwnershipOffset);
+          for (int i = 0; i < areaS + 1; i++)
+            computeHandle->raw[kOptimisticPolicyOffset + i] =
+                computeHandle->raw[kPolicyOffset + i];
+          headComputed = true;
+          static int loggedTaps = 0;
+          if (loggedTaps++ < 1)
+            fprintf(stderr, "SNPE: tap model, head computed on CPU (cP1=%d cV1=%d)\n",
+                    computeHandle->headWeights.cP1, computeHandle->headWeights.cV1);
+        }
+      }
       if (computeHandle->hasHead && computeHandle->outputTensors.size() == 1) {
         const int areaS = computeHandle->nnXLen * computeHandle->nnYLen;
         const size_t want = (size_t)areaS * (size_t)computeHandle->headWeights.cTrunk;
