@@ -247,6 +247,10 @@ struct ComputeHandle {
   AlignedBytes ioGlobalQ;   // the dlc's inputs are int8
   AlignedBytes ioMaskQ;
   AlignedBytes ioGEmbedQ;   // staging for the hoisted global-embedding input
+  AlignedBytes ioScalarQ;   // staging for the original app's 1-element inputs
+  AlignedBytes ioScalarQ2;  // (inv_mask_sum_hw / mask_sum_hw_sqrt) -- separate
+                            // stores: each input's user buffer wraps its own
+  std::vector<float> scalarBuf{0.0f, 0.0f};  // [0]=1/maskSum, [1]=sqrt(maskSum)
   std::vector<float> gEmbedBuf;  // float form of that embedding (persistent)
   std::vector<AlignedBytes> ioOutQ;  // raw int8 output codes
 };

@@ -1,0 +1,117 @@
+"""Rewrite spatial reductions in b18_taps.onnx as pooling ops (HTP-native).
+
+ReduceSum(x, axes=[2,3], keepdims=1)  ->  AveragePool(x, kernel=19x19) * 361
+ReduceMax(x, axes=[2,3], keepdims=1)  ->  MaxPool(x, kernel=19x19)
+
+Same transform as rewrite_reductions.py (verified for 20b) but pointed at the
+b18 tap-split graph and aware of the reduce_axes_hw initializer. Div-by-maskSum
+is left as-is (semantics unchanged). Output: b18_taps_pool.onnx.
+"""
+import numpy as np
+import onnx
+from onnx import helper, TensorProto, numpy_helper
+
+SRC = r"D:\DS\_tmp\b18_taps.onnx"
+DST = r"D:\DS\_tmp\b18_taps_pool.onnx"
+H = W = 19
+
+m = onnx.load(SRC)
+g = m.graph
+
+init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+prod = {}
+for n in g.node:
+    for o in n.output:
+        prod[o] = n
+
+def axes_of(node):
+    if len(node.input) >= 2 and node.input[1] in init:
+        return [int(v) for v in init[node.input[1]]]
+    for a in node.attribute:
+        if a.name == "axes":
+            return list(a.ints)
+    return None
+
+def keepdims_of(node):
+    for a in node.attribute:
+        if a.name == "keepdims":
+            return int(a.i)
+    return 1  # ONNX default
+
+replaced, skipped = [], []
+new_nodes = []
+for n in g.node:
+    if n.op_type in ("ReduceSum", "ReduceMax") and axes_of(n) == [2, 3] and keepdims_of(n) == 1:
+        x = n.input[0]
+        out = n.output[0]
+        pool_out = out + "/pool"
+        if n.op_type == "ReduceSum":
+            pool = helper.make_node(
+                "AveragePool", [x], [pool_out], name=n.name + "/avgpool",
+                kernel_shape=[H, W], strides=[1, 1], pads=[0, 0, 0, 0], ceil_mode=0)
+            k = helper.make_tensor(n.name + "/k", TensorProto.FLOAT, [], [float(H * W)])
+            g.initializer.append(k)
+            scale = helper.make_node("Mul", [pool_out, k.name], [out], name=n.name + "/scale")
+            new_nodes.extend([pool, scale])
+        else:
+            pool = helper.make_node(
+                "MaxPool", [x], [out], name=n.name + "/maxpool",
+                kernel_shape=[H, W], strides=[1, 1], pads=[0, 0, 0, 0], ceil_mode=0)
+            new_nodes.append(pool)
+        replaced.append((n.op_type, n.name))
+        continue
+    if n.op_type.startswith("Reduce"):
+        skipped.append((n.op_type, n.name, axes_of(n), keepdims_of(n)))
+    new_nodes.append(n)
+
+del g.node[:]
+g.node.extend(new_nodes)
+onnx.save(m, DST)
+print("replaced", len(replaced), "reduce nodes:")
+for r in replaced:
+    print("  ", r)
+print("skipped reduces:", skipped)
+
+# ---- verify against the original with ORT ----
+import onnxruntime as ort
+import glob, random
+
+def load_sess(path):
+    mm = onnx.load(path, load_external_data=False)
+    for i in mm.graph.input:
+        for d in i.type.tensor_type.shape.dim:
+            if d.dim_value == 0 and not d.dim_param:
+                d.dim_value = 1
+    tmp = path.replace(".onnx", "_ortfix.onnx")
+    onnx.save(mm, tmp)
+    return ort.InferenceSession(tmp, providers=["CPUExecutionProvider"])
+
+sa = load_sess(SRC)
+sb = load_sess(DST)
+outs = [o.name for o in sa.get_outputs()]
+assert [o.name for o in sb.get_outputs()] == outs
+
+files = sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw"))
+random.seed(7)
+picks = random.sample(files, 12) + files[:3]
+worst = 0.0
+for sp in picks:
+    gpath = sp.replace("spatial_", "gembed_")
+    mpath = sp.replace("spatial_", "mask_")
+    feed = {
+        "InputSpatial": np.fromfile(sp, dtype=np.float32).reshape(19, 19, 22).transpose(2, 0, 1)[None],
+        "ginputresult": np.fromfile(gpath, dtype=np.float32).reshape(1, 384, 1, 1),
+        "InputMask": np.fromfile(mpath, dtype=np.float32).reshape(1, 1, 19, 19),
+    }
+    ao = sa.run(outs, feed)
+    bo = sb.run(outs, feed)
+    for name, a, b in zip(outs, ao, bo):
+        a = np.asarray(a, dtype=np.float64)
+        b = np.asarray(b, dtype=np.float64)
+        d = np.abs(a - b).max()
+        scale = max(np.abs(a).max(), 1.0)
+        worst = max(worst, d / scale)
+        if d > 1e-4:
+            print(f"  DIFF {name}: max_abs={d:.3e} rel={d/scale:.3e}")
+print(f"worst rel diff over {len(picks)} samples: {worst:.3e}")
+print("OK" if worst < 1e-4 else "MISMATCH")

@@ -1439,12 +1439,29 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     // float sources are handle-owned (persistent); int8 inputs quantize into
     // handle-owned byte stores that the user buffers wrap. Refilled every
     // eval, wrapped only on the first.
+    //
+    // The original BadukAI engine's own export names its inputs differently:
+    //   transformed_bin_inputs [1,19,19,22] -> spatial features
+    //   ginputresult           [1,1,2,192]  -> hoisted global embedding
+    //   inv_mask_sum_hw        [1]          -> 1 / maskSum
+    //   mask_sum_hw_sqrt       [1]          -> sqrt(maskSum)
+    // so accept those too (the two scalars let the graph do the masked-pool
+    // normalization internally instead of on the CPU side).
     const bool built = computeHandle->ioBuilt;
+    // maskSum for the scalar inputs; cheap (361 adds) and also needed by the
+    // tap head further down, so compute once here.
+    float maskSumAll = 0.0f;
+    for (size_t i = 0; i < maskBuf.size(); i++) maskSumAll += maskBuf[i];
+    if (!(maskSumAll > 0.0f)) maskSumAll = (float)area;
+    computeHandle->scalarBuf[0] = 1.0f / maskSumAll;
+    computeHandle->scalarBuf[1] = std::sqrt(maskSumAll);
     for (const LayerInfo& li : computeHandle->layers) {
       const float* data = nullptr;
       size_t count = 0;
       AlignedBytes* qStore = nullptr;
-      if (li.name.find("Spatial") != std::string::npos) {
+      if (li.name.find("Spatial") != std::string::npos ||
+          li.name.find("transformed_bin_inputs") != std::string::npos ||
+          li.count == (size_t)area * (size_t)computeHandle->numSpatialFeatures) {
         data = spatialPtr;
         count = (size_t)area * (size_t)computeHandle->numSpatialFeatures;
         qStore = &computeHandle->ioSpatialQ;
@@ -1452,6 +1469,14 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         data = global.data();
         count = global.size();
         qStore = &computeHandle->ioGlobalQ;
+      } else if (li.name.find("inv_mask_sum") != std::string::npos) {
+        data = &computeHandle->scalarBuf[0];
+        count = 1;
+        qStore = &computeHandle->ioScalarQ;
+      } else if (li.name.find("mask_sum_hw_sqrt") != std::string::npos) {
+        data = &computeHandle->scalarBuf[1];
+        count = 1;
+        qStore = &computeHandle->ioScalarQ2;
       } else if (li.name.find("Mask") != std::string::npos) {
         data = maskBuf.data();
         count = maskBuf.size();
@@ -1850,13 +1875,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         const auto& ol = computeHandle->outputLayers;
         for (size_t i = 0; i < ol.size() && i < ot.size(); i++) {
           const std::string& nm = ol[i].name;
-          const bool isP = nm.find("OUTP1") != std::string::npos ||
-                           nm.find("conv1p") != std::string::npos;
+          // The original app's export names the taps PartitionedCall/OutputOp
+          // (conv1p, Conv2d 384->48), OutputOp_1 (g branch) and OutputOp_2
+          // (value conv1) -- match the suffixed names first so plain
+          // "OutputOp" does not claim all three.
           const bool isG = nm.find("OUTG1") != std::string::npos ||
                            nm.find("biasg") != std::string::npos ||
-                           nm.find("conv1g") != std::string::npos;
+                           nm.find("conv1g") != std::string::npos ||
+                           nm.find("OutputOp_1") != std::string::npos;
           const bool isV = nm.find("OUTV1") != std::string::npos ||
-                           nm.find("value_head") != std::string::npos;
+                           nm.find("value_head") != std::string::npos ||
+                           nm.find("OutputOp_2") != std::string::npos;
+          const bool isP = nm.find("OUTP1") != std::string::npos ||
+                           nm.find("conv1p") != std::string::npos ||
+                           (nm.find("OutputOp") != std::string::npos && !isG && !isV);
           if (isP) idxP = (int)i;
           else if (isG) idxG = (int)i;
           else if (isV) idxV = (int)i;
