@@ -760,6 +760,29 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
     desc.numOwnershipChannels = 1;
     fprintf(stderr, "SNPE: full-model sidecar (split mode): name=%s ver=%s inCh=%s globCh=%s\n",
             desc.name.c_str(), l2.c_str(), l3.c_str(), l4.c_str());
+    // tap 切分（3 个图内输出）需要把输出层名告诉 SNPE，但 App 只能加载
+    // bin.gz + dlc 两个文件，装不下 .outl 伴随文件。改由存根本身的尾部标记声明：
+    //   SNPE_OUTPUT_LAYERS=name1,name2,name3
+    // loadNNHeadWeights 解析到该行即停，不会把标记当权重段。
+    {
+      const size_t at = uncompressed.find("\nSNPE_OUTPUT_LAYERS=");
+      if (at != std::string::npos) {
+        const size_t v = at + 20;
+        const size_t e = uncompressed.find('\n', v);
+        const std::string tok = uncompressed.substr(v, e == std::string::npos
+                                                              ? std::string::npos
+                                                              : e - v);
+        size_t p = 0;
+        while (p < tok.size()) {
+          size_t c2 = tok.find(',', p);
+          if (c2 == std::string::npos) c2 = tok.size();
+          if (c2 > p) model->outputNames.emplace_back(tok.substr(p, c2 - p));
+          p = c2 + 1;
+        }
+        fprintf(stderr, "SNPE: output layers from stub tail: %zu (%s)\n",
+                model->outputNames.size(), tok.c_str());
+      }
+    }
   } else {
   std::istringstream stubIn(uncompressed);
   stubIn >> desc.name >> desc.modelVersion >> desc.numInputChannels

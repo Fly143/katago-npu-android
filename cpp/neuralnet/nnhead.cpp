@@ -327,6 +327,9 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     nm = nm.substr(b, q - b + 1);
     // nbt 层名 -> 标准层名（见 mapLayerName）
     nm = mapLayerName(nm);
+    // 存根尾部的 SNPE_OUTPUT_LAYERS=... 声明只给 SNPE 后端用（split/tap 切分的
+    // 输出层名），头部权重解析到这里就结束。
+    if (nm.rfind("SNPE_OUTPUT_LAYERS", 0) == 0) break;
     // ACTIVATION_MISH 是标记行（无参数），下面的分派会把它当普通标记跳过；
     // 这里先记下来，bnRelu 据此用 MISH 而不是 ReLU。
     if (nm == "ACTIVATION_MISH") out->useMish = true;
