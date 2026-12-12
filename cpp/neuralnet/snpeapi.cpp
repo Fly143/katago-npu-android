@@ -51,11 +51,16 @@ bool fileExists(const std::string& p) {
 // 目录，而 SNPE 的运行库常常只存在于 App 自己的目录里。
 void* openSnpeLib(std::string* pathOut, std::string* err) {
   const char* names[] = {"libSNPE.so", "libsnpe.so"};
+  const bool dbgDlopen = getenv("KATAGO_SNPE_DEBUG_DLOPEN") != nullptr;
   for (const char* name : names) {
     void* h = dlopen(name, RTLD_NOW | RTLD_LOCAL);
     if (h != nullptr) {
       *pathOut = name;
       return h;
+    }
+    if (dbgDlopen) {
+      const char* e = dlerror();
+      fprintf(stderr, "SNPE dlopen(%s): %s\n", name, e != nullptr ? e : "(no error text)");
     }
   }
   const std::vector<std::string> dirs = splitPathList(getenv("LD_LIBRARY_PATH"));
@@ -70,7 +75,15 @@ void* openSnpeLib(std::string* pathOut, std::string* err) {
         *pathOut = p;
         return h;
       }
-      if (err != nullptr && err->empty()) *err = dlerror() ? dlerror() : "dlopen failed";
+      // dlerror() 会清空错误状态：调用两次时第二次返回 nullptr，赋给
+      // std::string 会崩在 __strlen（实测 K90/Android17 的 tombstone:
+      // #00 __strlen -> basic_string::operator= -> call_once -> loadApi）。
+      // 只调用一次并先存下来。
+      const char* e = dlerror();
+      if (dbgDlopen) fprintf(stderr, "SNPE dlopen(%s): %s\n", p.c_str(), e != nullptr ? e : "(no error text)");
+      if (err != nullptr && err->empty()) {
+        *err = (e != nullptr) ? e : "dlopen failed (no dlerror text)";
+      }
     }
   }
   pathOut->clear();
