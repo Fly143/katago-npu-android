@@ -50,6 +50,26 @@ bool fileExists(const std::string& p) {
 // 当目录拼绝对路径。后者是必须的：dlopen 的裸名搜索只看调用方 RUNPATH 和默认
 // 目录，而 SNPE 的运行库常常只存在于 App 自己的目录里。
 void* openSnpeLib(std::string* pathOut, std::string* err) {
+  // App（K90/Android17）的 linker namespace 把 /vendor/lib64 放在
+  // /system/lib64 前面，libSNPE.so 的依赖会绑到 vendor 的旧版
+  // libbinder/libc++ 上而 dlopen 失败。这里和 main.cpp 的 pinSystemLibcxx
+  // 用同一手法：先用绝对路径把 system 版关键库以 RTLD_GLOBAL 预载，
+  // 后续按 soname 解析就会命中已加载的 system 版本。
+  {
+    const char* sysLibs[] = {
+      "/system/lib64/libc++.so",
+      "/system/lib64/libbinder.so",
+      "/system/lib64/libbinder_ndk.so",
+    };
+    for (const char* p : sysLibs) {
+      void* sh = dlopen(p, RTLD_LAZY | RTLD_GLOBAL);
+      if (sh == nullptr) {
+        const char* e = dlerror();
+        fprintf(stderr, "SNPE: preload %s failed: %s\n", p, e != nullptr ? e : "(no error text)");
+      }
+    }
+  }
+
   const char* names[] = {"libSNPE.so", "libsnpe.so"};
   const bool dbgDlopen = getenv("KATAGO_SNPE_DEBUG_DLOPEN") != nullptr;
   for (const char* name : names) {
@@ -58,7 +78,7 @@ void* openSnpeLib(std::string* pathOut, std::string* err) {
       *pathOut = name;
       return h;
     }
-    if (dbgDlopen) {
+    {
       const char* e = dlerror();
       fprintf(stderr, "SNPE dlopen(%s): %s\n", name, e != nullptr ? e : "(no error text)");
     }
@@ -80,7 +100,7 @@ void* openSnpeLib(std::string* pathOut, std::string* err) {
       // #00 __strlen -> basic_string::operator= -> call_once -> loadApi）。
       // 只调用一次并先存下来。
       const char* e = dlerror();
-      if (dbgDlopen) fprintf(stderr, "SNPE dlopen(%s): %s\n", p.c_str(), e != nullptr ? e : "(no error text)");
+      fprintf(stderr, "SNPE dlopen(%s): %s\n", p.c_str(), e != nullptr ? e : "(no error text)");
       if (err != nullptr && err->empty()) {
         *err = (e != nullptr) ? e : "dlopen failed (no dlerror text)";
       }
