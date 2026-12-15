@@ -1,6 +1,7 @@
 #include "../neuralnet/snpebackend.h"
 #include <chrono>
 #include <cstdint>
+#include <thread>
 
 // IEEE754 float32 <-> float16, for fp16 .dlc user buffers (the app's own
 // kata1-tf3 external models are Float_16; without this the engine cannot run
@@ -1654,32 +1655,50 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       throw std::runtime_error("Neural net: SNPE inference execution failed (" +
                                lastSnpeError() + ")");
     }
-    // Stale-output guard: occasionally Execute returns success but leaves the
-    // user-output buffers untouched -- every value channel then decodes to the
-    // tensor minimum (e.g. (-8.44,-8.44,-8.44), lead -126), which poisoned ~2%
-    // of evals and made the search's winrate/lead displays wander off (observed
-    // as ~95% winrates on an empty board). The unwritten signature is all-zero
-    // codes, so detect it on the value tensor (count==3) and re-Execute.
-    for (int staleAttempt = 0; staleAttempt < 3; staleAttempt++) {
+    // Stale-output guard: the FIRST ExecuteUserBuffers after model load can
+    // return success while leaving the output buffers all-zero (FastRPC skel
+    // load / graph finalization still in flight -- reproducible on V73 every
+    // cold start). The all-zero codes then decode to each tensor's minimum and
+    // poison the search (in-app winrate "瞬间波动"). Back-to-back immediate
+    // retries can still land inside the init window, so retry with a delay.
+    // The original guard only checked the 3-element full-graph value tensor,
+    // so tap-mode outputs (17328-element conv1p/conv1g/value taps) slipped
+    // through -- check every output tensor now.
+    {
       bool stale = false;
-      for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
-        const LayerInfo& li = computeHandle->outputLayers[i];
-        if (li.count != 3 || li.elementSize > 2 || computeHandle->ioOutQ[i].empty())
-          continue;
-        bool allZero = true;
-        for (uint8_t b : computeHandle->ioOutQ[i]) {
-          if (b != 0) { allZero = false; break; }
+      int staleAttempt = 0;
+      for (; staleAttempt < 10; staleAttempt++) {
+        stale = false;
+        for (size_t i = 0; i < computeHandle->outputLayers.size(); i++) {
+          const LayerInfo& li = computeHandle->outputLayers[i];
+          if (li.count < 3 || li.elementSize > 2 || computeHandle->ioOutQ[i].empty())
+            continue;
+          bool allZero = true;
+          for (uint8_t b : computeHandle->ioOutQ[i]) {
+            if (b != 0) { allZero = false; break; }
+          }
+          if (allZero) {
+            stale = true;
+            fprintf(stderr, "SNPE: stale output (all-zero codes) on '%s' count=%zu\n",
+                    li.name.c_str(), li.count);
+            break;
+          }
         }
-        if (allZero) { stale = true; break; }
+        if (!stale)
+          break;
+        fprintf(stderr, "SNPE: stale output detected, re-Execute #%d\n", staleAttempt + 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const int rc2 =
+            api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
+        if (rc2 != 0) {
+          throw std::runtime_error("Neural net: SNPE inference execution failed on stale retry (" +
+                                   lastSnpeError() + ")");
+        }
       }
-      if (!stale)
-        break;
-      fprintf(stderr, "SNPE: stale value output detected, re-Execute #%d\n", staleAttempt + 1);
-      const int rc2 =
-          api->SNPEExecuteUserBuffers(snpe, computeHandle->ioInMap, computeHandle->ioOutMap);
-      if (rc2 != 0) {
-        throw std::runtime_error("Neural net: SNPE inference execution failed on stale retry (" +
-                                 lastSnpeError() + ")");
+      if (stale) {
+        throw std::runtime_error(
+            "Neural net: SNPE output buffers stayed all-zero after " +
+            std::to_string(staleAttempt) + " re-Executes");
       }
     }
     tExecEnd = snpeClk::now();
