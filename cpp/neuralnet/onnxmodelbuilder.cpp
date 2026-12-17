@@ -822,7 +822,7 @@ struct Builder {
         for(int s = 0; s < seqLen; s++) {
           int tableIdx;
           if(learnableRope) {
-            int kvh = h * numKVHeads / numHeads;
+            int kvh = h * numKVHeads / heads;
             tableIdx = (kvh * ropeNumPairs + p) * seqLen + s;
           }
           else {

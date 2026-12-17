@@ -1,6 +1,8 @@
+#ifdef __ANDROID__
 #include <dlfcn.h>
 #include <cstdio>
 #include <unistd.h>
+#endif
 #include "main.h"
 
 #include "core/os.h"
