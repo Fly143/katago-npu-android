@@ -1142,6 +1142,7 @@ static void releaseSnpeIo(SnpeApi* api, ComputeHandle* h) {
 }
 
 void freeComputeHandle(ComputeHandle* computeHandle) {
+  if (computeHandle == nullptr) return;
   releaseSnpeIo(getApi(), computeHandle);
   delete computeHandle;
 }
@@ -1156,6 +1157,15 @@ bool isUsingFP16(const ComputeHandle* computeHandle) {
 bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
   (void)computeHandle; (void)isWarmup;
   return false;
+}
+
+// Startup warmup: the default (one query at batch size 1) is right for SNPE.
+// It doubles as the stale-output absorber: the first ExecuteUserBuffers after
+// model load can return all-zero buffers (skel load / graph finalisation race)
+// and the getOutput stale guard retries it before any search query is served.
+NeuralNet::WarmupConfig getWarmupConfig(const ComputeHandle* computeHandle) {
+  (void)computeHandle;
+  return NeuralNet::WarmupConfig();
 }
 
 InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {

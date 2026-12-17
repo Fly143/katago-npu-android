@@ -1384,6 +1384,13 @@ bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
   return false;
 }
 
+// Default warmup (one query at batch size 1): absorbs one-time runtime setup
+// before the handle serves search queries.
+NeuralNet::WarmupConfig getWarmupConfig(const ComputeHandle* computeHandle) {
+  (void)computeHandle;
+  return NeuralNet::WarmupConfig();
+}
+
 InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
   (void)loadedModel;
   (void)maxBatchSize;

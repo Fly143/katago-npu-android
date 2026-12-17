@@ -602,6 +602,22 @@ bool setIsWarmup(const ComputeHandle* computeHandle, bool isWarmup) {
   return false;
 }
 
+NeuralNet::WarmupConfig getWarmupConfig(const ComputeHandle* computeHandle) {
+  switch (computeHandle->kind) {
+    case BackendKind::Eigen:
+      return NeuralNetEigen::getWarmupConfig((ComputeHandleEigen*)computeHandle->impl);
+#ifdef USE_LITERT_BACKEND
+    case BackendKind::LiteRT:
+      return NeuralNetLiteRT::getWarmupConfig((NeuralNetLiteRT::ComputeHandle*)computeHandle->impl);
+#endif
+#ifdef USE_SNPE_BACKEND
+    case BackendKind::SNPE:
+      return NeuralNetSNPE::getWarmupConfig((NeuralNetSNPE::ComputeHandle*)computeHandle->impl);
+#endif
+  }
+  return NeuralNet::WarmupConfig();
+}
+
 InputBuffers* createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
   auto buffers = std::make_unique<InputBuffers>();
   buffers->kind = loadedModel->kind;

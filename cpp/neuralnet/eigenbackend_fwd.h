@@ -44,6 +44,7 @@ void freeComputeHandle(ComputeHandleEigen* computeHandle);
 
 bool isUsingFP16(const ComputeHandleEigen* computeHandle);
 bool setIsWarmup(const ComputeHandleEigen* computeHandle, bool isWarmup);
+NeuralNet::WarmupConfig getWarmupConfig(const ComputeHandleEigen* computeHandle);
 
 InputBuffersEigen* createInputBuffers(const LoadedModelEigen* loadedModel, int maxBatchSize, int nnXLen, int nnYLen);
 void freeInputBuffers(InputBuffersEigen* buffers);
