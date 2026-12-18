@@ -1202,18 +1202,24 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
 
   const int area = computeHandle->nnXLen * computeHandle->nnYLen;
   // App 注入不了 env：kt_raw_dump_path 文件里放目标路径即可开启 raw 落盘
+  // 调试开关只在启动时设置，探测一次即可；每次 eval 都 fopen 是纯浪费
+  //（App 里实测每 eval 2-3 次 fopen 是 pack 段可测的一部分）。
   const char* rawDumpPath = getenv("KATAGO_RAW_DUMP");
   if (rawDumpPath == nullptr) {
     static char rawPathBuf[512] = {0};
-    FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
-    if (rf0 != nullptr) {
-      if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
-        char* nl = strchr(rawPathBuf, '\n');
-        if (nl) *nl = 0;
-        if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
+    static bool probed = false;
+    if (!probed) {
+      probed = true;
+      FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
+      if (rf0 != nullptr) {
+        if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
+          char* nl = strchr(rawPathBuf, '\n');
+          if (nl) *nl = 0;
+        }
+        fclose(rf0);
       }
-      fclose(rf0);
     }
+    if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
   }
 
   // The .dlc is compiled for batch 1, so a multi-row request is served one row
@@ -1826,15 +1832,19 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       const char* inDumpPath = getenv("KATAGO_INPUT_DUMP");
       if (inDumpPath == nullptr) {
         static char inPathBuf[512] = {0};
-        FILE* pf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_input_dump_path", "r");
-        if (pf0 != nullptr) {
-          if (fgets(inPathBuf, sizeof(inPathBuf), pf0) != nullptr) {
-            char* nl = strchr(inPathBuf, '\n');
-            if (nl) *nl = 0;
-            if (inPathBuf[0]) inDumpPath = inPathBuf;
+        static bool probed = false;
+        if (!probed) {
+          probed = true;
+          FILE* pf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_input_dump_path", "r");
+          if (pf0 != nullptr) {
+            if (fgets(inPathBuf, sizeof(inPathBuf), pf0) != nullptr) {
+              char* nl = strchr(inPathBuf, '\n');
+              if (nl) *nl = 0;
+            }
+            fclose(pf0);
           }
-          fclose(pf0);
         }
+        if (inPathBuf[0]) inDumpPath = inPathBuf;
       }
     if (const char* id = inDumpPath) {
       static std::atomic<int> inDumped{0};
@@ -1990,16 +2000,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         // 头已经写进 raw，跳过下面按元素数识别输出的整图打包。
         // 但先落盘（与整网路径的 KATAGO_RAW_DUMP 同一格式），否则拆分拿不到对比样本。
       if (rawDumpPath == nullptr) {
-        FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
-        if (rf0 != nullptr) {
-          static char rawPathBuf[512];
-          if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
-            char* nl = strchr(rawPathBuf, '\n');
-            if (nl) *nl = 0;
-            if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
+        static char rawPathBuf[512];
+        static bool probed = false;
+        if (!probed) {
+          probed = true;
+          FILE* rf0 = fopen("/data/data/net.kir.baduk_ai/files/app/kt_raw_dump_path", "r");
+          if (rf0 != nullptr) {
+            if (fgets(rawPathBuf, sizeof(rawPathBuf), rf0) != nullptr) {
+              char* nl = strchr(rawPathBuf, '\n');
+              if (nl) *nl = 0;
+            }
+            fclose(rf0);
           }
-          fclose(rf0);
         }
+        if (rawPathBuf[0]) rawDumpPath = rawPathBuf;
       }
         if (const char* rd = rawDumpPath) {
           static std::atomic<int> rawDumped{0};

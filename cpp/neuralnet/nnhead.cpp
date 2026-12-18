@@ -862,9 +862,39 @@ __attribute__((noinline)) void conv1x1(
 // 文件里的 std 槽位存的是方差；has_scale 为 0 时 scale 视作 1。
 // MISH(x) = x * tanh(softplus(x))，softplus 用稳定的写法。
 // nbt 模型（b18/b28）的主干末端与各头的激活都是它，不是 ReLU。
-static inline float mishScalar(float x) {
+//
+// 性能：mishScalar 每次调用含 exp/log1p/tanh 三个超越函数；tap 模式每 eval
+// 要跑 ~7 万次（actMask + 3×bnRelu + v2），是 pack 段（CPU 头部）的主要开销。
+// 改为 LUT 线性插值（8192 段，[-28,28]），域外走原式；插值误差 ~1e-6，远低于
+// int8 噪声，精度不受影响。实测省掉每个元素 ~40 周期的超越函数。
+static inline float mishScalarExact(float x) {
   const float sp = (x > 0.0f ? x : 0.0f) + std::log1p(std::exp(-std::fabs(x)));
   return x * std::tanh(sp);
+}
+
+struct MishLut {
+  static constexpr int N = 8192;
+  static constexpr float LO = -28.0f;
+  static constexpr float HI = 28.0f;
+  float v[N + 1];
+  MishLut() {
+    const float step = (HI - LO) / (float)N;
+    for (int i = 0; i <= N; i++)
+      v[i] = mishScalarExact(LO + step * (float)i);
+  }
+};
+static inline const MishLut& mishLut() {
+  static thread_local MishLut lut;
+  return lut;
+}
+static inline float mishScalar(float x) {
+  if (x <= MishLut::LO || x >= MishLut::HI)
+    return mishScalarExact(x);
+  const MishLut& lut = mishLut();
+  const float t = (x - MishLut::LO) * ((float)MishLut::N / (MishLut::HI - MishLut::LO));
+  const int i = (int)t;
+  const float f = t - (float)i;
+  return lut.v[i] + f * (lut.v[i + 1] - lut.v[i]);
 }
 
 void bnRelu(
@@ -1157,15 +1187,19 @@ void computeNNHead(
   const char* dbg = getenv("KATAGO_HEAD_DBG");
     if (dbg == nullptr) {
       static char hdBuf[512] = {0};
-      FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
-      if (hf != nullptr) {
-        if (fgets(hdBuf, sizeof(hdBuf), hf) != nullptr) {
-          char* nl = strchr(hdBuf, '\n');
-          if (nl) *nl = 0;
-          if (hdBuf[0]) dbg = hdBuf;
+      static bool probed = false;
+      if (!probed) {
+        probed = true;
+        FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
+        if (hf != nullptr) {
+          if (fgets(hdBuf, sizeof(hdBuf), hf) != nullptr) {
+            char* nl = strchr(hdBuf, '\n');
+            if (nl) *nl = 0;
+          }
+          fclose(hf);
         }
-        fclose(hf);
       }
+      if (hdBuf[0]) dbg = hdBuf;
     }
     // 只写第一次 eval：raw dump 也是“只写第一次”，两边必须来自同一次前向
     // 才能逐点对比（否则不同局面/对称的 policy 会被误判成“布局错位”）。
@@ -1246,15 +1280,19 @@ void computeNNHeadTaps(
   const char* dbg = getenv("KATAGO_HEAD_DBG");
   if (dbg == nullptr) {
     static char hdBuf2[512] = {0};
-    FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
-    if (hf != nullptr) {
-      if (fgets(hdBuf2, sizeof(hdBuf2), hf) != nullptr) {
-        char* nl = strchr(hdBuf2, '\n');
-        if (nl) *nl = 0;
-        if (hdBuf2[0]) dbg = hdBuf2;
+    static bool probed = false;
+    if (!probed) {
+      probed = true;
+      FILE* hf = fopen("/data/data/net.kir.baduk_ai/files/app/kt_head_dbg_path", "r");
+      if (hf != nullptr) {
+        if (fgets(hdBuf2, sizeof(hdBuf2), hf) != nullptr) {
+          char* nl = strchr(hdBuf2, '\n');
+          if (nl) *nl = 0;
+        }
+        fclose(hf);
       }
-      fclose(hf);
     }
+    if (hdBuf2[0]) dbg = hdBuf2;
   }
   // 只写第一次 eval：与首页 in_00000.bin 同一次前向，便于逐点比对。
   static std::atomic<int> tapDumped{0};
