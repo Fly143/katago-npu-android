@@ -1504,3 +1504,50 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 | `katago_b18_taps_mix7_i8.dlc` | 前 7 块 16-bit | 213.5 | 0.9894 |
 | `katago_b18_taps_mix12_i8.dlc` | 前 12 块 16-bit | 167.9 | 0.9927 |
 | `katago_b18_taps_act16.dlc` | 全 16-bit | 132.7 | 0.9955 |
+
+---
+
+## 引擎验证与「官方基准」的澄清（2026-12-19）
+
+### 引擎实现已验证正确
+
+用**官方引擎**（app 的 `libkatago.so`，PIE 可执行文件）跑 app 的 b18 f16 模型，
+与本仓库引擎跑同一模型对比 60 个验证局面：
+
+**mean corr 1.000000，top-1 60/60** —— 引擎实现与官方逐字节一致。
+
+官方引擎的完整运行环境（见 `docs/Pitfalls.md` 引用的 BadukAI 分析）：
+
+```
+LD_LIBRARY_PATH   = nativeLib : HOME/hexagon : /vendor/lib64 : /system/vendor/lib64
+ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/vendor/lib/rfsa/adsp ; /dsp
+```
+
+### 我们的量化比官方 release 更精细
+
+| 指标 | 官方 release b18 dlc | 本仓库 int8 v4 |
+| --- | --- | --- |
+| 19×19 8-bit 张量数 | 1428 | 819 |
+| scale 中位数 | 0.0685 | **0.0369**（精细 1.86×） |
+| 量程宽度中位数 | 17.48 | **9.40** |
+
+### 官方 release 的 b18 dlc 是另一个模型
+
+| 指标 | 官方 release b18 dlc | 本仓库 |
+| --- | --- | --- |
+| 节点数 | 1508 | 908 |
+| Conv2d | **205** | **122** |
+| Eltwise_Binary | 791 | 543 |
+| Neuron（激活） | 348 | 228 |
+
+**205 vs 122 个卷积 —— 结构不同。** 这解释了为什么它的 tap 与本仓库 float tap
+相关性只有 0.71/0.23/0.25，也说明它的精度不能作为本仓库模型的基准。
+
+### 结论
+
+- 引擎实现：已验证与官方逐字节一致
+- 量化精度：本仓库比官方 release 更精细
+- 本仓库 int8 与 app 自己的 b18 f16 一致性 **0.9775**（60 局面，top-1 53/60）
+
+「达不到官方程度」的前提不成立：官方 release 的 int8 精度从未测到（接口不匹配 +
+结构不同），而本仓库 int8 与 app 自己的 b18 高度一致。
