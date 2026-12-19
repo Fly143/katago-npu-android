@@ -1067,7 +1067,13 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
   // populated until later in this function -- read the context's copy.)
   for (const LayerInfo& li : handle->context != nullptr ? handle->context->inputLayers
                                                         : handle->layers) {
-    if (li.name.find("Spatial") == std::string::npos || li.dims.size() != 4) continue;
+    // The original BadukAI export names the spatial input
+    // `transformed_bin_inputs` rather than `InputSpatial`, so match either.
+    // Without this the layout stays at the caller default and the features are
+    // fed transposed (taps then correlate only ~0.2-0.7 with the float model).
+    if ((li.name.find("Spatial") == std::string::npos &&
+         li.name.find("transformed_bin_inputs") == std::string::npos) ||
+        li.dims.size() != 4) continue;
     const int c0 = li.dims[1], c3 = li.dims[3];
     if (c0 == handle->numSpatialFeatures && c3 != handle->numSpatialFeatures) {
       handle->useNHWC = false;  // NCHW
