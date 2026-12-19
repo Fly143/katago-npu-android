@@ -1,12 +1,26 @@
 """Build the pool-rewritten b18 tap DLC: ONNX -> f32 dlc -> int8 dlc.
 
-Step A: snpe-onnx-to-dlc on b18_taps_pool_c.onnx (Reduce->Pool rewritten).
+Step A: snpe-onnx-to-dlc on b18_taps_pool_c.onnx (mask muls kept, scalar chain
+        folded -- see rewrite_mask_fold.py v4).
 Step B: qairt-quantizer, same recipe as the shipped t8 (b18_taps_i8c) plus
         quantization_overrides widening the three tap outputs so live
         positions stop clamping (value-tap ceiling caused the win-rate spikes).
 
-Run:  D:/DS/venv310/Scripts/python.exe build_t8pool.py [phase]
-      phase: convert | quant | dumpjson | all (default)
+ACTIVATION BITWIDTH: defaults to 16 (ACT_BW env var). Measured on a 60-position
+independent validation set against the app's own b18 f16 model (policy corr vs
+ORT float, total-variation L1, top-1 move match):
+
+  model            meanCorr   L1(TV)   top1    nnEval/s
+  app b18 f16      0.9972    0.0378   58/60      120.8
+  act16 (this)     0.9955    0.0473   57/60      132.6
+  int8 (ACT_BW=8)  0.9755    0.1106   53/60      361.2
+
+act16 is 99.8% of the f16 model's accuracy at 110% of its speed. int8 is 2.7x
+faster but loses ~2 points of correlation and 6x the L1 error, so 16-bit
+activations are the right default when the goal is to match the original.
+
+Run:  D:/DS/venv310/Scripts/python.exe build_t8pc.py [convert|quant|all]
+      ACT_BW=8 ... build_t8pc.py all      # for the fast int8 variant
 """
 import json
 import os
@@ -103,7 +117,7 @@ def quant(overrides=None, out=None, dump=False):
            "--apply_algorithms", "cle",
            "--use_per_channel_quantization",
            "--target_backend", "HTP",
-           "--act_bitwidth", "8",
+           "--act_bitwidth", os.environ.get("ACT_BW", "16"),
            "--weights_bitwidth", "8",
            "--bias_bitwidth", "8",
            "--float_bitwidth", "32"]
