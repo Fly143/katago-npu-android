@@ -31,6 +31,11 @@ struct NNHeadWeights {
   // nbt（b18/b28）的头部/主干激活是 MISH 而不是 ReLU；sidecar 里的
   // ACTIVATION_MISH 标记会置起它，bnRelu 据此切换。
   bool useMish = false;
+  // Taps are already activated in-graph (official b18 design: the g/v tap
+  // tensors carry post-mish values). The CPU tail then only normalises+masks
+  // them instead of applying the activation a second time. Declared by the
+  // stub marker line TAP_POST_ACT.
+  bool tapPostAct = false;
   std::vector<float> trunkMean, trunkStd, trunkBeta;
 
   // policy head

@@ -333,6 +333,9 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     // ACTIVATION_MISH 是标记行（无参数），下面的分派会把它当普通标记跳过；
     // 这里先记下来，bnRelu 据此用 MISH 而不是 ReLU。
     if (nm == "ACTIVATION_MISH") out->useMish = true;
+    // TAP_POST_ACT: the tap tensors are already activated in-graph, so the tail
+    // must not apply the activation again (see NNHeadWeights::tapPostAct).
+    if (nm == "TAP_POST_ACT") out->tapPostAct = true;
     const size_t afterName = c.p;
 
     // 参数行
@@ -904,7 +907,8 @@ void bnRelu(
   const std::vector<float>& beta,
   const float* mask,
   float epsilon,
-  bool mish = false
+  bool mish = false,
+  bool noAct = false
 ) {
   // 每 eval 调 3 次；原来每次都 new 两个 vector（malloc + 清零），实测占头部
   // 时间的可观测一截。改常驻缓冲，只重算系数，不分配。
@@ -923,6 +927,21 @@ void bnRelu(
     const float32x4_t vs = vdupq_n_f32(s);
     const float32x4_t vb = vdupq_n_f32(b);
     const float32x4_t zero = vdupq_n_f32(0.0f);
+    if (noAct) {
+      // Tap already activated in-graph: normalise + mask only.
+      for (; i + 4 <= plane; i += 4) {
+        float32x4_t x = vld1q_f32(p + i);
+        x = vmlaq_f32(vb, x, vs);
+        float32x4_t m = vld1q_f32(mask + i);
+        x = vmulq_f32(x, m);
+        vst1q_f32(p + i, x);
+      }
+      for (; i < plane; i++) {
+        float x = p[i] * s + b;
+        p[i] = (mask[i] == 1.0f) ? x : 0.0f;
+      }
+      continue;
+    }
     if (mish) {
       // 先保证正确：MISH 逐元素走标量（NEON 版 exp/tanh 后面再做）。
       for (; i + 4 <= plane; i += 4) {
@@ -1232,13 +1251,16 @@ void computeNNHead(
 
 // 只补激活 + mask：tap 张量在图内已经做过各自的 norm（biasg 的 scale/bias 等），
 // 这里若再走一遍 bnRelu 就会重复归一化。
-static void actMask(std::vector<float>* v, int C, int nnX, int nnY, const float* mask, bool useMish) {
+static void actMask(std::vector<float>* v, int C, int nnX, int nnY, const float* mask, bool useMish,
+                    bool noAct = false) {
   const size_t plane = (size_t)nnX * nnY;
   for (int c = 0; c < C; c++) {
     float* p = v->data() + (size_t)c * plane;
     for (size_t i = 0; i < plane; i++) {
       const float x = p[i];
-      p[i] = (mask[i] == 1.0f) ? (useMish ? mishScalar(x) : actFn(x)) : 0.0f;
+      // noAct: the tap is already activated in-graph (official b18 design), so
+      // only the mask is applied here.
+      p[i] = (mask[i] == 1.0f) ? (noAct ? x : (useMish ? mishScalar(x) : actFn(x))) : 0.0f;
     }
   }
 }
@@ -1314,7 +1336,7 @@ void computeNNHeadTaps(
   tapPut("ab", "TAPV", v1.data(), v1.size());
 
   // ---- policy head（g1 支路：图内已归一化，这里只补 MISH + mask）----
-  actMask(&g1, w.cP1, nnX, nnY, mask, w.useMish);
+  actMask(&g1, w.cP1, nnX, nnY, mask, w.useMish, w.tapPostAct);
   poolRowsGPool(g1, w.cP1, nnX, nnY, mask, maskSum, &gp);
   matmulVec(gp, w.cP1 * 3, w.gpoolToBias, w.cP1, &g1Bias);
   {
@@ -1325,7 +1347,7 @@ void computeNNHeadTaps(
       for (size_t i = 0; i < plane; i++) p[i] += b;
     }
   }
-  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish);
+  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish, w.tapPostAct);
   {
     static thread_local std::vector<float> pol, passLogit;
     {
@@ -1344,7 +1366,7 @@ void computeNNHeadTaps(
   }
 
   // ---- value head（tap 是 conv1 的输出，bias1 归一化还没做，走原 bnRelu）----
-  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish);
+  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish, w.tapPostAct);
   poolRowsValueHead(v1, w.cV1, nnX, nnY, maskSum, &vp);
   matmulVec(vp, w.cV1 * 3, w.v2Mul, w.cV2, &v2);
   for (int i = 0; i < w.cV2; i++) v2[(size_t)i] += w.v2Bias[(size_t)i];
