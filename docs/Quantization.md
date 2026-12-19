@@ -211,6 +211,86 @@ python scripts/validate_positions.py --dumps ./val_mid \
 | `scripts/quantize_dlc.py` / `quantize_dlc_int8.py` | 通用 dlc 量化 |
 | `scripts/verify_int8.py` | int8 与 float 的一致性抽查 |
 
+## 换尺寸：b18 方案对 b28 / b11 的适配（2026-12-19 实测）
+
+**框架完全通用**——同一套 5 步流程（dumponnx → 切 tap → 池化改写 → mask 折叠 → 量化），
+但每换一个尺寸有 **4 处必须改**，其中第 4 处是最贵的坑。
+
+### 必须改的 4 处
+
+| # | 项 | b18 | b28 | 不改的后果 |
+| --- | --- | --- | --- | --- |
+| 1 | trunk 节点名 | `model.blocks.0..17` | `model.blocks.0..27` | 切图找不到 tap |
+| 2 | tap 通道数 | 48 | **64 / 64 / 128** | 输出形状错，转换器 layout 推错 |
+| 3 | `ginputresult` 维度 | 384 | **512** | 引擎报维度不匹配 |
+| 4 | **stub 输出层名** | `conv1p,conv1g,conv1` | 同左 | **SNPE 204：Output Op doesn't exist** |
+
+### 第 4 处：onnx 名 ≠ dlc 算子名
+
+`cut_taps.py` 写在 onnx 输出上的名字是：
+
+```
+model.policy_head.conv1p/1792
+model.policy_head.biasg/bias/1795
+model.value_head.conv1/1829
+```
+
+但 `qairt-onnx-to-dlc` 转换后，dlc 里的**算子名**变成了：
+
+```
+model.policy_head.conv1p
+model.policy_head.conv1g      ← 注意是 conv1g，不是 biasg
+model.value_head.conv1
+```
+
+stub 的 `SNPE_OUTPUT_LAYERS=` 必须写**算子名**。写 onnx 名（带 `/1792`）会报
+`Output Op [...] doesn't exist`；写 zhizi 原始的 `PartitionedCall/OutputOp*`
+同样报 204。
+
+**查实际算子名的方法**：
+
+```bash
+qairt-dlc-to-json -i model.dlc -o model.json
+python -c "import json; print([k for k in json.load(open('model.json'))['graph']['nodes'] if 'policy_head' in k])"
+```
+
+### b28 实测（60 局面独立验证集）
+
+| 指标 | b18 gpsum16 | b28 int8 |
+| --- | --- | --- |
+| meanCorr | 0.9767 | 0.9713 |
+| top1 | 51/60 | 43/60 |
+| L1(TV) | 0.1084 | **0.0762** |
+| 最差局面 | 0.8808 | **0.9451** |
+| nnEval/s（5 线程） | 400.3 | 178.8 |
+| 模型大小 | 28.5 MB | 77.1 MB |
+
+b28 的 meanCorr 略低，但 **L1 低 30%、最差局面高 0.064**——policy 分布更均匀，
+尾部更稳。代价是速度慢 2.2 倍（28 blocks vs 18）、模型大 2.7 倍。
+
+### mask 链的差异
+
+b28 的 mask 链比 b18 多一段 quad：
+
+```
+centershift → centersquare → quadmul → quad
+```
+
+折叠后的常量是 **10.79**（b18 是 0.5）：
+
+```python
+c14 = float(np.asarray(init["InputMask/c14/7"]).reshape(-1)[0])
+qw  = float(np.asarray(init["InputMask/quadW/10"]).reshape(-1)[0])
+qb  = float(np.asarray(init["InputMask/quadB/4"]).reshape(-1)[0])
+quad_val = (SQRT - c14) ** 2 * qw + qb      # = 10.79
+```
+
+### b11 / b40 等其他尺寸
+
+convnet 系列（b11c768 / b40c768）同样 4 处，流程不变。
+**transformer 系列（tf2-b10 / tf3-b11）不适用**——它们的 head 结构不同
+（rope/qkv 而不是 conv1p/biasg），tap 切点要单独分析。
+
 ### mask 乘：既保精度又保速度的关键（v4 → v6，2026-12-19）
 
 **这是本项目最重要的一个发现。** 图里有 114 个 `Mul(x, InputMask)`（mask 乘），
