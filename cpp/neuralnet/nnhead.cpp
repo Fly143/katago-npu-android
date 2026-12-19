@@ -343,6 +343,9 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
       if (v.find('p') != std::string::npos) out->tapPPostAct = true;
       if (v.find('g') != std::string::npos) out->tapGPostAct = true;
       if (v.find('v') != std::string::npos) out->tapVPostAct = true;
+      fprintf(stderr, "SNPE: TAP_POST_ACT parsed '%s' -> p=%d g=%d v=%d\n",
+              v.c_str(), (int)out->tapPPostAct, (int)out->tapGPostAct,
+              (int)out->tapVPostAct);
     }
     const size_t afterName = c.p;
 

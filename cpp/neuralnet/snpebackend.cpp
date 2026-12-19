@@ -1074,6 +1074,13 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     if ((li.name.find("Spatial") == std::string::npos &&
          li.name.find("transformed_bin_inputs") == std::string::npos) ||
         li.dims.size() != 4) continue;
+    // Debug escape hatch: KATAGO_FORCE_NHWC=0/1 overrides the detected layout.
+    if (const char* forceNhwc = getenv("KATAGO_FORCE_NHWC")) {
+      handle->useNHWC = (atoi(forceNhwc) != 0);
+      fprintf(stderr, "SNPE: input layout FORCED to %s by KATAGO_FORCE_NHWC\n",
+              handle->useNHWC ? "NHWC" : "NCHW");
+      break;
+    }
     const int c0 = li.dims[1], c3 = li.dims[3];
     if (c0 == handle->numSpatialFeatures && c3 != handle->numSpatialFeatures) {
       handle->useNHWC = false;  // NCHW
