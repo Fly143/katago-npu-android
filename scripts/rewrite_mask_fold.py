@@ -1,16 +1,36 @@
-"""Portability fix v3: constant-fold the mask-derived scalar chain; drop mask muls.
+"""Portability fix v4: constant-fold the mask-derived scalar chain, KEEP the mask muls.
 
 On 19x19 full boards (the app: "Initializing neural net buffer to be size
-19 * 19 exactly") the mask is all-ones, hence:
-  - maskSum = 361 (constant), inv = 1/361, sqrt = 19
-  - InputMask/scale = 19*scaleW + scaleB (constant, 0.5 for this model)
-  - Mul(x, InputMask) = Identity
-So all of it folds to constants: no 1-element ops, no scalar inputs, no mask
-multiplies. This is both the portability fix (k20p rejects 1x1 elementwise)
-and a precision/speed win (60+ fewer int8 requantization points).
+19 * 19 exactly") the mask is all-ones, hence the derived scalars are constants:
+  maskSum = 361, inv = 1/361, sqrt = 19, InputMask/scale = 19*scaleW + scaleB = 0.5
 
-Semantics identical whenever mask is all-ones; verified with ORT against the
-pool graph fed a full mask.
+v3 (commit 2efc7c7c) also dropped the 114 `Mul(x, InputMask)` nodes and the
+InputMask input. That is numerically identical in float (ORT 9.3e-7) but it
+REGRESSED int8 accuracy badly on device: policy corr vs float fell 0.9146 ->
+0.8105 (worst position 0.542). Root cause: the mask mul is a real broadcast Mul
+whose output tensor carries its own int8 encoding -- a materialisation /
+requantisation boundary. With it removed the SNPE converter eliminates the
+Identity and feeds the mish output straight into the following Conv, so the mish
+tensor loses its calibrated encoding and the HTP fuses the pair; the fused path
+is measurably less accurate.
+
+So v4 keeps the mask muls (and the InputMask input) and folds ONLY the scalar
+chain. Still k20p-portable: the 1-element ops (AveragePool/ReduceSum on
+InputMask) are gone, and the remaining mask muls are full-size
+[1,C,19,19] x [1,1,19,19] broadcasts.
+
+Measured (k20p, 7-position sweep, policy corr vs float):
+  t8p   (3-input, chain kept)      0.9146
+  v3    (mask muls dropped)        0.8105
+  v4    (this script)              0.9324   <- best, and portable
+Speed unchanged (361 vs 356 nnEval/s on k20p).
+
+NOTE on quantiser input order: the DLC orders its inputs by first use in the
+graph, not by ONNX order. With the mask chain folded, InputMask is first used
+late, so the DLC input order becomes [InputSpatial, ginputresult, InputMask] --
+different from the 3-input t8p order [InputMask, InputSpatial, ginputresult].
+The quantiser's --input_list maps columns positionally, so build_t8pc.py writes
+the list in that order.
 
 Output: b18_taps_pool_c.onnx
 """
@@ -41,12 +61,11 @@ def add_const(name, val):
 
 add_const("fold/inv361", INV)
 add_const("fold/scale", scale_val)
-add_const("fold/one", 1.0)
 
 drop = {"InputMask/sum/avgpool", "InputMask/sum/scale", "InputMask/width",
         "InputMask/scalemul", "InputMask/scale"}
 new_nodes = []
-dropped_mask_muls = 0
+kept_mask_muls = 0
 for n in g.node:
     if n.name in drop:
         continue
@@ -59,32 +78,19 @@ for n in g.node:
         other = n.input[0] if n.input[1] == "InputMask/scale/6" else n.input[1]
         new_nodes.append(helper.make_node("Mul", [other, "fold/scale"], n.output, name=n.name))
         continue
-    # Mul(x, InputMask) -> Identity
+    # KEEP Mul(x, InputMask) and Add(x, InputMask) untouched: they are the
+    # requantisation boundary that preserves int8 accuracy (see module docstring).
     if n.op_type == "Mul" and (n.input[0] == "InputMask" or n.input[1] == "InputMask"):
-        other = n.input[1] if n.input[0] == "InputMask" else n.input[0]
-        new_nodes.append(helper.make_node("Identity", [other], n.output, name=n.name + "/nomask"))
-        dropped_mask_muls += 1
-        continue
-    # Add(x, InputMask) -> Add(x, 1.0)   (gpmaskshift)
-    if n.op_type == "Add" and (n.input[0] == "InputMask" or n.input[1] == "InputMask"):
-        other = n.input[1] if n.input[0] == "InputMask" else n.input[0]
-        new_nodes.append(helper.make_node("Add", [other, "fold/one"], n.output, name=n.name))
-        continue
+        kept_mask_muls += 1
     new_nodes.append(n)
 
-print("mask muls dropped:", dropped_mask_muls)
+print("mask muls kept:", kept_mask_muls)
 
-# drop the InputMask input entirely if unused
+# InputMask stays an input (the mask muls need it).
 used = set()
 for n in new_nodes:
     used.update(n.input)
-if "InputMask" not in used:
-    kept = [i for i in g.input if i.name != "InputMask"]
-    while len(g.input):
-        g.input.pop()
-    for i in kept:
-        g.input.extend([i])
-    print("InputMask input removed")
+print("InputMask still used:", "InputMask" in used)
 
 del g.node[:]
 g.node.extend(new_nodes)
@@ -119,7 +125,7 @@ for sp in random.sample(files, 8):
         "ginputresult": np.fromfile(gp, dtype=np.float32).reshape(1, 384, 1, 1),
         "InputMask": np.ones((1, 1, 19, 19), dtype=np.float32),
     }
-    feed_b = {k: v for k, v in feed_a.items() if k != "InputMask"}
+    feed_b = dict(feed_a)   # InputMask is still an input in v4
     ao = sa.run(outs, feed_a)
     bo = sb.run(outs, feed_b)
     for name, a, b in zip(outs, ao, bo):

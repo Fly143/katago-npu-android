@@ -19,7 +19,7 @@ BIN = SDK + r"\bin\x86_64-windows-msvc"
 ONNX = r"D:\DS\_tmp\b18_taps_pool_c.onnx"
 F32 = r"D:\DS\_tmp\b18_taps_c_f32.dlc"
 I8 = r"D:\DS\_tmp\b18_taps_c_i8c.dlc"
-IL = r"D:\DS\_tmp\calib_set\input_list2.txt"
+IL = r"D:\DS\_tmp\calib_set\input_list_c.txt"
 OVR = r"D:\DS\_tmp\tap_override.json"
 ENCJSON = r"D:\DS\_tmp\tap_enc_dump.json"
 
@@ -78,6 +78,7 @@ def convert(overrides=None):
             "--input_network", ONNX,
             "--output_path", F32,
             "-d", "InputSpatial", "1,22,19,19",
+            "-d", "InputMask", "1,1,19,19",
             "-d", "ginputresult", "1,384,1,1"]
     for t in TAPS:
         args += ["--out_name", t]
@@ -124,16 +125,34 @@ def quant(overrides=None, out=None, dump=False):
             break
 
 
+def make_input_list(path=IL):
+    """Write the quantiser --input_list in the DLC's input order.
+
+    The DLC orders inputs by first use in the graph, not by ONNX order. With the
+    mask chain folded (rewrite_mask_fold.py v4) InputMask is first used late, so
+    the order is [InputSpatial, ginputresult, InputMask] -- the mask column must
+    come LAST. Columns map positionally, so getting this wrong feeds the mask
+    file into InputSpatial and the quantiser aborts with "populateInputTensor
+    FromFiles failed".
+    """
+    import glob
+    rows = []
+    for sp in sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw")):
+        gp = sp.replace("spatial_", "gembed_")
+        mk = sp.replace("spatial_", "mask_")
+        rows.append(f"{sp} {gp} {mk}")
+    with open(path, "w") as f:
+        f.write("\n".join(rows) + "\n")
+    print(f"wrote {path} ({len(rows)} rows, order: InputSpatial ginputresult InputMask)")
+
+
 def main():
     phase = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if phase == "dumpjson":
-        # calibration only, to see the tool's own encoding schema/ranges
-        quant(overrides=None, out=I8, dump=True)
-        return
     if phase in ("convert", "all"):
         make_override(OVR, RANGES)
         convert(overrides=OVR)
     if phase in ("quant", "all"):
+        make_input_list()
         quant(overrides=None, out=I8, dump=True)
 
 
