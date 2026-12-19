@@ -138,6 +138,102 @@ QNN/SNPE 初始化之前跑。注意 **Android 不允许从 App 私有数据目�
 
 ---
 
+## 量化相关踩坑（2026-12-19）
+
+这一组是 tap-split int8 量化（`scripts/rewrite_mask_fold.py` + `scripts/build_t8pc.py`）
+从头到尾踩过的坑，按"会不会让人白干一天"排序。
+
+### 1. 删掉 mask 乘 = 精度直接崩到 0.81（最贵的一个坑）
+
+v3 为了提速，把图里 114 个 `Mul(x, InputMask)` 全删了，想着"mask 恒为 1，乘了也白乘"。
+结果 60 局面 meanCorr 从 **0.9746 掉到 0.8105**。
+
+根因：`Mul` 的输出张量在量化图里是**独立编码的物化边界**。删掉它之后 SNPE 会把
+`Identity` 消掉、mish 张量失去自己的 int8 编码、被 HTP 融进相邻算子，
+激活量程重新标定 —— 精度就崩了。**它不是冗余计算，是量化边界。**
+
+正确做法不是删，而是把 broadcast 换成逐张量常量：
+
+```python
+# Mul(x, InputMask) -> Mul(x, const 1.0)
+# 保留量化边界，去掉 [1,1,19,19] broadcast
+if n.op_type == "Mul" and (n.input[0] == "InputMask" or n.input[1] == "InputMask"):
+    other = n.input[1] if n.input[0] == "InputMask" else n.input[0]
+    new_nodes.append(helper.make_node("Mul", [other, "fold/one_c"], n.output,
+                                      name=n.name + "/cmul"))
+```
+
+三种写法实测（同一验证集）：
+
+| 写法 | meanCorr | nnEval/s |
+| --- | --- | --- |
+| v3 删掉 mask 乘 | 0.8105 | 455.3 |
+| v4 保留 broadcast mask 乘 | 0.9755 | 361.6 |
+| **v6 换成 `Mul(x, const 1.0)`** | **0.9755** | **420.6** |
+
+v6 精度与 v4 **逐字节相同**，速度 +16%。注意 `InputMask` **不能**从图输入删掉 ——
+还有 10 个 `Add(x, InputMask)`（gpmaskshift）在引用它。
+
+### 2. `SetOutputLayers` 接受算子名，不接受张量名
+
+SNPE 的 `SetOutputLayers` 传张量名（如 `conv1p`）不会报错，而是**静默返回该张量的输入**，
+于是你读到的是 mish 之前的值，精度凭空掉几个点。必须传**算子名**。
+
+同理，KataGo 的原始名（`model.policy_head.conv1p`）在官方 release dlc 里不存在，
+要用 `PartitionedCall/OutputOp*` 这类图内名。
+
+### 3. DLC 输入顺序按"图内首次使用"排序，不是 ONNX 顺序
+
+`snpe-onnx-to-dlc` 重排了输入。`--input_list` 的列序必须按 DLC 实际顺序写，
+否则数据喂错通道、精度莫名掉。用 `snpe-dlc-info` 打印实际顺序再对齐。
+
+### 4. 保留的输入必须显式声明形状
+
+折叠脚本里如果保留某个输入却不给形状，转换器会按默认形状推断，
+导致后面 `Add(x, InputMask)` 广播错位。保留几个输入，就显式声明几个。
+
+### 5. DLC 缓存与 HTP 固件版本绑定
+
+设备重启后**所有**模型突然报 error 3110，包括之前跑得好的。
+原因是 `<dlc>.cache` 是上一次固件编译的产物。修法：
+
+```bash
+rm -f <model>.dlc.cache
+```
+
+### 6. HTP skel 路径重启后会失效
+
+重启后 app 自带的 hexagon skel 与固件不匹配，`ADSP_LIBRARY_PATH` 必须补系统路径：
+
+```
+ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/vendor/lib/rfsa/adsp ; /dsp
+```
+
+### 7. 这些量化方向实测无收益，不要重试
+
+| 方向 | 结果 |
+| --- | --- |
+| CLE 开/关 | 逐字节相同，对该图无作用 |
+| 对称激活 schema | 量化器直接失败 |
+| 逐通道 tap 编码 | 量化器报 `Invalid bitwidth: 0` |
+| bias_bitwidth 32 | 更差（0.8966） |
+| weights_bitwidth 16 | HTP 报 3110；避开后仍更差（0.9849） |
+| act 校准 mse / percentile | 更差（0.8729 / 0.8152） |
+| 扩大标定集（660 / 1761 局面） | 更差（0.9547 / 0.9414） |
+| post-mish tap | SNPE 把输出名解析成该层输入，取不到激活后张量 |
+
+### 8. 精度损失的分解
+
+| 阶段 | meanCorr |
+| --- | --- |
+| ORT float32（基准） | 1.0000 |
+| 官方 app b18 f16 | 0.9972 |
+| 本仓库 int8 v6 | 0.9755 |
+
+即：int8 相对 float 的损失约 2.5 个点，其中 f16→int8 占 2.2 个点。
+靠混合精度（前 12 块 16-bit）可以把 0.9755 拉到 0.9927，代价是速度从 420 降到 168。
+
+
 ## 待办（2026-11-28 记录，按用户指令）
 
    **fp16 速度攻关的变量排除记录（2026-11-29 上午，b11，h2h11 协议，同引擎同机）**：

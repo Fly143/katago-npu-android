@@ -199,8 +199,8 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 | 文档 | 内容 |
 | --- | --- |
 | `README.md`（本文） | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
-| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：int8/fp16 路线、真实局面校准、转换与量化工具链、`.dlc`/`.tflite` 产出、精度与速度实测 |
-| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、性能定位方法、fp16 速度攻关记录 |
+| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：int8/fp16 路线、真实局面校准、转换与量化工具链、`.dlc`/`.tflite` 产出、精度与速度实测。含 tap-split int8 v6（0.9755 / 420.6 nnEval/s，官方 105%）的 mask 乘写法与混合精度取舍 |
+| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、性能定位方法、fp16 速度攻关记录、量化踩坑 8 条（mask 乘删不得、输出层名、输入顺序、缓存失效等） |
 | [`docs/architecture.md`](docs/architecture.md) | 引擎与被测 App 的进程/后端架构 |
 | [`docs/building.md`](docs/building.md) | 构建细节 |
 | [`docs/NetworkArchitectures.md`](docs/NetworkArchitectures.md) | 各 b* 网络架构 |

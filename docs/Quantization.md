@@ -45,6 +45,231 @@
   真实校准看起来比合成校准更差（实测过一次：policy KL 0.36→1.36），纯粹是
   测试输入出了校准分布。
 
+## tap-split int8：完整可复现方法（2026-12-19 固化）
+
+本节是**方法本体**，把 b18 tap-split int8 从"切点选择"到"验证口径"的完整链条
+固定下来。后续换 b28 / b11 只改维度常量，流程不变。
+
+### 0. 结论
+
+| 项 | 值 |
+| --- | --- |
+| 图内输出 | 3 个 tap，各 `[1,19,19,48]`（NHWC） |
+| 图外 | CPU 补完头尾部（`computeNNHeadTaps`） |
+| 量化 | min-max / asymmetric / CLE / per-channel / HTP |
+| 位宽 | 激活 8（可升 16）、权重 8、bias 8 |
+| 精度 | 60 局面 meanCorr **0.9755**、top-1 **53/60**、L1(TV) 0.1106 |
+| 速度 | **420.6 nnEval/s**（官方 398.9 的 **105%**） |
+| 产物 | `katago_b18_taps_v6_i8.dlc`（28,515,128 B） |
+
+### 1. 切点决定能不能纯 int8
+
+切点不是随便选的。同一份权重，切在不同位置，int8 量程差两个数量级：
+
+| 切法 | int8 量程 | 步长 | 结论 |
+| --- | --- | --- | --- |
+| trunk 末尾（`model.blocks.17/911`） | [-1243.2, 763.2] | 7.87 | 不可用 |
+| **头部第一层卷积之后（本版）** | policy [-21.4, 11.5] / g [-0.30, 19.1] / value [-0.21, 53.3] | 0.13 / 0.08 / 0.21 | 纯 int8 可用 |
+
+**能跑纯 int8 靠的是切点，不是位宽。** 三个切点与原版（zhizi b28）的
+`OutputOp` / `OutputOp_1` / `OutputOp_2` 一致。
+
+### 2. 三个 tap 的语义
+
+| tap | 节点 | 通道 | 图内已做什么 | CPU 侧补什么 |
+| --- | --- | --- | --- | --- |
+| policy 局部 | `model.policy_head.conv1p/918` | 48 | 无（pre gpbias） | MISH + mask + 全局偏置 + bnRelu + 1x1 卷积 |
+| policy 全局 | `model.policy_head.biasg/bias/921` | 48 | conv1g + 归一化（pre MISH） | MISH + mask + gpool + 1x1 投影 |
+| value | `model.value_head.conv1/944` | 48 | conv1 + 归一化 + 激活 | mask + gpool + 两层全连接 |
+
+`TAP_POST_ACT` 用来声明哪些 tap 已在图内激活（官方 b18 的 g / v 支路）。
+不设则三个 tap 都按"未激活"处理，CPU 侧补 `bnRelu`。
+
+### 3. 图改写链条（5 步，全部可复现）
+
+| # | 脚本 | 输入 → 输出 | 做了什么 |
+| --- | --- | --- | --- |
+| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_full.onnx` | 官方导出全图，**必须** `-skip-scale8` |
+| 2 | （trunk 改接） | `b18_full.onnx` → `b18_gembed.onnx` | 去掉 `InputGlobal`，改喂 CPU 算好的 `ginputresult`（全局嵌入） |
+| 3 | `_tmp/cut_taps.py` | `b18_gembed.onnx` + `b18_full.onnx` → `b18_taps.onnx` | 从 trunk 末尾前向 BFS 到 3 个 tap，把头部第一层卷积嫁接进图，输出设为 3 个 tap |
+| 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)`（HTP 原生） |
+| 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | 折叠 mask 标量链；**保留** mask 乘并换成 `Mul(x, const 1.0)`（见下节） |
+
+第 3 步的两个坑：
+
+- **输出形状必须写死**。留 `None` 会让转换器的 layout 变换把通道维推成错的 48。
+- **节点必须按全图原始下标排序**。DFS 收集顺序是任意的，而转换器要求生产者先于消费者。
+
+### 4. 量化配方
+
+```bash
+qairt-quantizer \
+  --input_dlc b18_taps_c_f32.dlc --output_dlc b18_taps_c_i8c.dlc \
+  --input_list calib_set/input_list_c.txt \
+  --act_quantizer_calibration min-max --act_quantizer_schema asymmetric \
+  --param_quantizer_calibration min-max --param_quantizer_schema asymmetric \
+  --apply_algorithms cle --use_per_channel_quantization \
+  --target_backend HTP \
+  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
+```
+
+三个 tap 的输出量程用 `--quantization_overrides` 显式加宽（标定集 min-max 在
+真实对局会撞顶，value tap 撞顶曾导致胜率尖峰）：
+
+| tap | 标定 min-max | override 后 |
+| --- | --- | --- |
+| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** |
+| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** |
+| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** |
+
+`--act_bitwidth 16` 即得到混合精度/全 16-bit 变体（见下节）。
+
+### 5. 校准数据
+
+- **来源**：真实对局局面，不是合成随机数。引擎的 `KATAGO_DUMP_INPUTS` 把每次
+  推理真正喂给 dlc 的输入原样转储（`spatial_*.raw` / `gembed_*.raw` / `mask_*.raw`）。
+- **标定集**：660 局面（SGF seed 11）。
+- **验证集**：60 局面（SGF seed 99），**与标定集不重叠**。
+- **`--input_list` 列序 = DLC 输入序**：`InputSpatial ginputresult InputMask`
+  （按图内首次使用排序，`InputMask` 最晚）。列序错了量化器会报
+  `populateInputTensor FromFiles failed`。
+
+### 6. CPU 头尾部
+
+`computeNNHeadTaps`（`cpp/neuralnet/nnhead.cpp`）负责图外部分：
+
+- 图输出是 NHWC `[y][x][C]`，头内部统一转 CHW。
+- policy：g 支路补 MISH + mask + gpool → 1x1 投影得全局偏置；p 支路补 MISH + mask +
+  bnRelu + 1x1 卷积得 361 个点位 logit；pass 由 gpool 投影得到。
+- value：补 mask + gpool → 两层全连接（v2 → v3 / sv3）。
+- 权重布局由 `weightOrderIsOCFirst()` 决定，必要时转置。
+
+### 7. 验证口径（三个指标，缺一不可）
+
+| 指标 | 定义 | 本版 |
+| --- | --- | --- |
+| meanCorr | 60 局面 policy 分布与 ORT float 的皮尔逊相关均值 | 0.9755 |
+| top-1 | argmax 选点与 float 一致的局面数 | 53/60 |
+| L1(TV) | 总变差距离 `0.5·Σ|p−q|` | 0.1106 |
+
+**只看 top-1 会被误导**：7 局面集上 `mid` 变体 0.9413 最好，换到 60 局面只有
+0.9547。任何"更优"结论必须先在 60 局面上复现。
+
+### 8. 复现命令
+
+```bash
+# 1) 导出全图（-skip-scale8 必加）
+katago dumponnx -model b18.bin.gz -out b18_full.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
+
+# 2) 切图（3 个 tap）
+python scripts/cut_taps.py
+
+# 3) 池化改写 + mask 折叠（v6）
+python scripts/rewrite_b18_pool.py
+python scripts/rewrite_mask_fold.py
+
+# 4) 转 f32 dlc + 量化（ACT_BW=16 即混合精度）
+python scripts/build_t8pc.py all
+ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
+
+# 5) 设备端验证（60 局面）
+#    用 kata-raw-nn 逐局面输出 policy，再与 ORT float 的参考结果算三个指标。
+#    注意：脚本内路径为当前实验环境的绝对路径，换环境时改脚本头部常量。
+```
+
+### mask 乘：既保精度又保速度的关键（v4 → v6，2026-12-19）
+
+**这是本项目最重要的一个发现。** 图里有 114 个 `Mul(x, InputMask)`（mask 乘），
+数值上恒等于 1（19×19 满盘 mask 全 1），所以看起来可以随便删。**删了会同时
+毁掉精度和速度**，而换成合适的写法可以两者兼得。
+
+#### 三种写法，三种结果（60 局面独立验证集，policy corr vs float）
+
+| 版本 | mask 乘的写法 | meanCorr | top1 | L1(TV) | nnEval/s | 相对官方 398.9 |
+| --- | --- | --- | --- | --- | --- | --- |
+| v3 | 删除（换 Identity） | **0.8105** | 3/7 | — | 455.3 | 114% |
+| v4 | 保留 `Mul(x, InputMask[1,1,19,19])` | 0.9746 | 3/7 | — | 356.5 | 89% |
+| **v6** | **`Mul(x, const 1.0)`（逐张量常量）** | **0.9755** | 3/7 | **0.1106** | **420.6** | **105%** |
+
+（v4 的数字随批次略有浮动，0.9746–0.9755；v6 与 v4 **逐字节一致**，corr 1.00000000。）
+
+#### 为什么删掉 mask 乘会毁精度
+
+mask 乘的输出张量带**自己的 int8 编码**，也就是一个**量化/物化边界**。删掉后
+SNPE converter 会把 `Identity` 直接消除，把 mish 输出张量喂给后面的 Conv，
+mish 张量失去校准过的编码，HTP 把两者融合——融合路径精度明显更差。
+
+实测：v3 的 TAPP/TAPGRAW/TAPV 与 t8p 的 corr 只有 0.968/0.901/0.961，
+48 个通道全部 <0.99。
+
+#### 为什么换成逐张量常量乘就两全
+
+`Mul(x, const 1.0)` 同样产生一个量化边界（保住精度），但没有
+`[1,1,19,19]` 的 broadcast 开销（省下 16% 时间）。
+
+#### 结论
+
+**不要删 mask 乘，也不要用 broadcast 写法。** 用逐张量常量乘：
+
+```python
+# Mul(x, InputMask)  ->  Mul(x, const 1.0)
+new_nodes.append(helper.make_node("Mul", [other, "fold/one_c"], n.output,
+                                  name=n.name + "/cmul"))
+```
+
+#### 附带：InputMask 输入仍然需要
+
+mask 乘换成常量乘后，`InputMask` 仍被 10 个 `Add(x, InputMask)`（gpmaskshift，
+图内归一化的偏置）引用，所以**不能**从图输入里删掉。
+DLC 仍是 3 输入，但顺序是 **`[InputSpatial, ginputresult, InputMask]`**
+（按图内首次使用排序，`InputMask` 被 gpmaskshift 的 `Add` 用到，位置最晚）。
+量化器的 `--input_list` 列序必须与之对齐，否则报
+`populateInputTensor FromFiles failed`。
+
+（如果将来把 gpmaskshift 也折叠成常量，`InputMask` 就可以删掉，
+DLC 变成 2 输入；注意 DLC 输入顺序按图内首次使用排序，删掉后顺序会变，
+量化器的 `--input_list` 列序要跟着改。）
+
+### 混合精度：精度/速度连续可调（2026-12-19）
+
+16-bit 激活只给**前 N 个 trunk block**，可在精度与速度之间连续取舍。
+60 局面独立验证集（policy corr vs ORT float、top-1 选点命中、总变差 L1）：
+
+| 模型 | meanCorr | top1 | L1(TV) | nnEval/s | 相对官方 398.9 |
+| --- | --- | --- | --- | --- | --- |
+| int8 v6（全 8-bit） | 0.9755 | 53/60 | 0.1106 | **420.6** | **105%** |
+| b0_4（前 5 块 16-bit） | 0.9838 | 52/60 | 0.0840 | 240.1 | 60.2% |
+| b0_6（前 7 块） | 0.9894 | 55/60 | 0.0742 | 213.5 | 53.5% |
+| first9（前 9 块） | 0.9894 | 53/60 | 0.0681 | 192.4 | 48.2% |
+| **b0_11（前 12 块）** | **0.9927** | **57/60** | 0.0613 | 167.9 | 42.1% |
+| act16（全 16-bit） | 0.9955 | 57/60 | 0.0473 | 132.7 | 33.3% |
+| app b18 f16（对照） | 0.9972 | 58/60 | 0.0378 | 120.9 | 30.3% |
+
+**误差主要在浅层累积**：只给后 3 块 16-bit 完全无效（0.9738），
+给前 5 块就 +0.8 个点，前 12 块达 0.9927（app b18 的 99.5%）。
+
+### 已验证无收益的方向（不要重试）
+
+| 方向 | 结果 |
+| --- | --- |
+| CLE 开/关 | **逐字节相同**（0.9755），对该图无作用 |
+| 对称激活 schema | 量化器直接失败 |
+| 逐通道 tap 编码 | 量化器报 `Invalid bitwidth: 0`，覆盖格式不支持 |
+| bias_bitwidth 32 | 更差（0.8966） |
+| weights_bitwidth 16 | HTP 对 `conv_spatial` 报 3110；避开后仍更差（0.9849） |
+| act 校准 mse / percentile | 更差（0.8729 / 0.8152） |
+| 扩大标定集（660 / 1761 局面） | 更差（0.9547 / 0.9414），min-max 下量程被拉宽 |
+| 图内 mish（post-mish tap） | SNPE 把输出名解析成该层的**输入**，无法取到激活后的张量 |
+
+### 产物
+
+| 文件 | 配置 | nnEval/s | meanCorr |
+| --- | --- | --- | --- |
+| `katago_b18_taps_v6_i8.dlc` | 全 8-bit（推荐） | 420.6 | 0.9755 |
+| `katago_b18_taps_mix12_i8.dlc` | 前 12 块 16-bit | 167.9 | 0.9927 |
+| `katago_b18_taps_act16.dlc` | 全 16-bit | 132.7 | 0.9955 |
+
+
 ### 量化模型的三个适用边界（都实测过，不是猜的）
 
 固定形状 + 定范围量化必然会带来一些"这条模型只在这个范围里有效"的限制。三个
@@ -1461,49 +1686,6 @@ tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
 两个标量 shape 都是 `[1]`，形状分不开——引擎按**量化 scale** 区分（`sqrt(Σ)` 量级 ~19、`1/Σ` ~0.003，
 标定出的 scale 差几个数量级），float32 图才退回节点名。
 
-
----
-
-## 混合精度：精度/速度连续可调（2026-12-19 实测）
-
-16-bit 激活只给**前 N 个 trunk block**，可在精度与速度之间连续取舍。
-60 局面独立验证集（policy corr vs ORT float、top-1 选点命中、总变差 L1），
-对照 app 自带 b18 f16 模型：
-
-| 模型 | meanCorr | top1 | L1(TV) | nnEval/s | 相对官方 399/s |
-| --- | --- | --- | --- | --- | --- |
-| int8 v4（全 8-bit） | 0.9755 | 53/60 | 0.1106 | 361.0 | **90.5%** |
-| b0_4（前 5 块 16-bit） | 0.9838 | 52/60 | 0.0840 | 240.1 | 60.2% |
-| b0_6（前 7 块） | 0.9894 | 55/60 | 0.0742 | 213.5 | 53.5% |
-| first9（前 9 块） | 0.9894 | 53/60 | 0.0681 | 192.4 | 48.2% |
-| **b0_11（前 12 块）** | **0.9927** | **57/60** | 0.0613 | 167.9 | 42.1% |
-| act16（全 16-bit） | 0.9955 | 57/60 | 0.0473 | 132.7 | 33.3% |
-| app b18 f16（对照） | 0.9972 | 58/60 | 0.0378 | 120.9 | 30.3% |
-
-**误差主要在浅层累积**：只给后 3 块 16-bit 完全无效（0.9738），
-给前 5 块就 +0.8 个点，前 12 块达 0.9927（app b18 的 99.5%）。
-
-### 已验证无收益的方向（不要重试）
-
-| 方向 | 结果 |
-| --- | --- |
-| CLE 开/关 | **逐字节相同**（0.9755），对该图无作用 |
-| 对称激活 schema | 量化器直接失败 |
-| 逐通道 tap 编码 | 量化器报 `Invalid bitwidth: 0`，覆盖格式不支持 |
-| bias_bitwidth 32 | 更差（0.8966） |
-| weights_bitwidth 16 | HTP 对 `conv_spatial` 报 3110；避开后仍更差（0.9849） |
-| act 校准 mse / percentile | 更差（0.8729 / 0.8152） |
-| 扩大标定集（660 / 1761 局面） | 更差（0.9547 / 0.9414），min-max 下量程被拉宽 |
-| 图内 mish（post-mish tap） | SNPE 把输出名解析成该层的**输入**，无法取到激活后的张量 |
-
-### 产物
-
-| 文件 | 配置 | nnEval/s | meanCorr |
-| --- | --- | --- | --- |
-| `katago_b18_taps_v4_i8.dlc` | 全 8-bit | 361.0 | 0.9755 |
-| `katago_b18_taps_mix7_i8.dlc` | 前 7 块 16-bit | 213.5 | 0.9894 |
-| `katago_b18_taps_mix12_i8.dlc` | 前 12 块 16-bit | 167.9 | 0.9927 |
-| `katago_b18_taps_act16.dlc` | 全 16-bit | 132.7 | 0.9955 |
 
 ---
 
