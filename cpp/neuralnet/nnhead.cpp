@@ -336,6 +336,14 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
     // TAP_POST_ACT: the tap tensors are already activated in-graph, so the tail
     // must not apply the activation again (see NNHeadWeights::tapPostAct).
     if (nm == "TAP_POST_ACT") out->tapPostAct = true;
+    // TAP_POST_ACT=p,g,v -- per-tap variant (official b18 activates g and v
+    // in-graph but leaves p pre-activation).
+    if (nm.rfind("TAP_POST_ACT=", 0) == 0) {
+      const std::string v = nm.substr(13);
+      if (v.find('p') != std::string::npos) out->tapPPostAct = true;
+      if (v.find('g') != std::string::npos) out->tapGPostAct = true;
+      if (v.find('v') != std::string::npos) out->tapVPostAct = true;
+    }
     const size_t afterName = c.p;
 
     // 参数行
@@ -1336,7 +1344,7 @@ void computeNNHeadTaps(
   tapPut("ab", "TAPV", v1.data(), v1.size());
 
   // ---- policy head（g1 支路：图内已归一化，这里只补 MISH + mask）----
-  actMask(&g1, w.cP1, nnX, nnY, mask, w.useMish, w.tapPostAct);
+  actMask(&g1, w.cP1, nnX, nnY, mask, w.useMish, w.tapPostAct || w.tapGPostAct);
   poolRowsGPool(g1, w.cP1, nnX, nnY, mask, maskSum, &gp);
   matmulVec(gp, w.cP1 * 3, w.gpoolToBias, w.cP1, &g1Bias);
   {
@@ -1347,7 +1355,7 @@ void computeNNHeadTaps(
       for (size_t i = 0; i < plane; i++) p[i] += b;
     }
   }
-  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish, w.tapPostAct);
+  bnRelu(&p1, w.cP1, nnX, nnY, w.p1Mean, w.p1Std, w.p1Beta, mask, w.epsilon, w.useMish, w.tapPostAct || w.tapPPostAct);
   {
     static thread_local std::vector<float> pol, passLogit;
     {
@@ -1366,7 +1374,13 @@ void computeNNHeadTaps(
   }
 
   // ---- value head（tap 是 conv1 的输出，bias1 归一化还没做，走原 bnRelu）----
-  bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish, w.tapPostAct);
+  if (w.tapPostAct || w.tapVPostAct) {
+    // Official b18 design: the value tap already carries norm+activation from
+    // the graph, so only the mask is applied here.
+    actMask(&v1, w.cV1, nnX, nnY, mask, w.useMish, true);
+  } else {
+    bnRelu(&v1, w.cV1, nnX, nnY, w.v1Mean, w.v1Std, w.v1Beta, mask, w.epsilon, w.useMish);
+  }
   poolRowsValueHead(v1, w.cV1, nnX, nnY, maskSum, &vp);
   matmulVec(vp, w.cV1 * 3, w.v2Mul, w.cV2, &v2);
   for (int i = 0; i < w.cV2; i++) v2[(size_t)i] += w.v2Bias[(size_t)i];

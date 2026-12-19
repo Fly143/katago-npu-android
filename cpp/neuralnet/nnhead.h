@@ -36,6 +36,12 @@ struct NNHeadWeights {
   // them instead of applying the activation a second time. Declared by the
   // stub marker line TAP_POST_ACT.
   bool tapPostAct = false;
+  // Per-tap variants of the above (TAP_POST_ACT=p,g,v). The official b18 model
+  // activates g and v in-graph but leaves p pre-activation, so the tail needs
+  // per-tap control rather than one global flag.
+  bool tapPPostAct = false;
+  bool tapGPostAct = false;
+  bool tapVPostAct = false;
   std::vector<float> trunkMean, trunkStd, trunkBeta;
 
   // policy head
