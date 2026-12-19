@@ -1934,6 +1934,8 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           const bool isG = nm.find("OUTG1") != std::string::npos ||
                            nm.find("biasg") != std::string::npos ||
                            nm.find("conv1g") != std::string::npos ||
+                           nm.find("actg") != std::string::npos ||
+                           nm.find("gmish") != std::string::npos ||
                            nm.find("OutputOp_1") != std::string::npos;
           const bool isV = nm.find("OUTV1") != std::string::npos ||
                            nm.find("value_head") != std::string::npos ||
