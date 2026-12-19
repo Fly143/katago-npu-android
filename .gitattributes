@@ -1,1 +1,2 @@
 cpp/external/mozilla-cacerts/cacert.pem binary
+*.sh text eol=lf

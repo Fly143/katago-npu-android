@@ -51,7 +51,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 | `cpp/neuralnet/hybridbackend.{h,cpp}` | **新增**：三后端分派层，提供 `NeuralNet::` |
 | `docs/` | 设计与构建文档 |
 | `docs/upstream/` | 上游原始文档快照 |
-| `scripts/` | 交叉编译与真机验证脚本 |
+| `scripts/` | 交叉编译、模型转换/量化、校准采集与真机验证脚本（量化链路见 `docs/Quantization.md` 的「脚本清单」） |
 
 ## 构建
 

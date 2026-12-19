@@ -122,7 +122,10 @@ qairt-quantizer \
 | biasg | [-9.8, 9.4] | **[-12.0, 11.0]** |
 | value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** |
 
-`--act_bitwidth 16` 即得到混合精度/全 16-bit 变体（见下节）。
+`--act_bitwidth 8` 是纯 int8，`--act_bitwidth 16` 是**全** 16-bit。
+「只给前 N 个 trunk block 用 16-bit」的混合精度要另走一步：
+`scripts/build_tap_blk16.py <tag> <block1,block2,...>`，它读 baseline 的
+`*_encoding.json`，按 block 号把指定层的激活改成 16-bit 再重新量化（见下节）。
 
 ### 5. 校准数据
 
@@ -172,10 +175,36 @@ python scripts/rewrite_mask_fold.py
 python scripts/build_t8pc.py all
 ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
 
-# 5) 设备端验证（60 局面）
-#    用 kata-raw-nn 逐局面输出 policy，再与 ORT float 的参考结果算三个指标。
-#    注意：脚本内路径为当前实验环境的绝对路径，换环境时改脚本头部常量。
+# 5) 设备端采集真实局面（root 运行）
+adb push scripts/collect_calib.sh /data/local/tmp/
+adb shell su 0 sh /data/local/tmp/collect_calib.sh \
+    /data/local/tmp/libkatago.so /data/local/tmp/b18.bin.gz \
+    /sdcard/ktcli/calib.gtp /sdcard/calib
+adb pull /sdcard/calib ./calib
+
+# 6) 60 局面验证（三个指标一起出）
+python scripts/validate_positions.py --dumps ./val_mid \
+    --sweep ./val_mid_out.txt --onnx ./b18_full.onnx --limit 60
+
+# 注意：脚本内路径为当前实验环境的绝对路径，换环境时改脚本头部常量
+# （或用 KATAGO_TMP / QAIRT_SDK / KATAGO_PY 环境变量覆盖）。
 ```
+
+### 脚本清单（量化链路全部已入库）
+
+| 脚本 | 用途 |
+| --- | --- |
+| `scripts/cut_taps.py` | 把 3 个 tap 嫁接进 trunk 图 |
+| `scripts/rewrite_b18_pool.py` | `ReduceSum/Max` → `AveragePool/MaxPool` |
+| `scripts/rewrite_mask_fold.py` | 折叠 mask 标量链 + mask 乘改常量乘（v6） |
+| `scripts/build_t8pc.py` | f32 dlc → int8/16-bit dlc（`ACT_BW` 控制激活位宽） |
+| `scripts/build_tap_blk16.py` | 指定 trunk block 用 16-bit 激活（混合精度） |
+| `scripts/build_tap_exp.py` | 参数化试量化（校准算法 / bias 位宽 / 额外开关） |
+| `scripts/make_calib_gtp.py` | SGF → GTP 回放脚本 |
+| `scripts/collect_calib.sh` | 设备端采集真实局面（root） |
+| `scripts/validate_positions.py` | 60 局面验证（meanCorr / top1 / L1） |
+| `scripts/quantize_dlc.py` / `quantize_dlc_int8.py` | 通用 dlc 量化 |
+| `scripts/verify_int8.py` | int8 与 float 的一致性抽查 |
 
 ### mask 乘：既保精度又保速度的关键（v4 → v6，2026-12-19）
 
