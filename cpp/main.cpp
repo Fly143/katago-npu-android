@@ -248,6 +248,10 @@ __attribute__((constructor)) static void pinSystemLibcxx() {
 #endif
 
 int main(int argc, const char* const* argv) {
+  // stderr must be unbuffered: the SNPE backend reports load failures through
+  // fprintf(stderr, ...) and then exits, so a fully-buffered stderr redirected
+  // to a file loses the diagnostic entirely (observed as a 0-byte log).
+  setvbuf(stderr, nullptr, _IONBF, 0);
   vector<string> args = MainArgs::getCommandLineArgsUTF8(argc,argv);
   MainArgs::makeCoutAndCerrAcceptUTF8();
 

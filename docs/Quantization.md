@@ -6,9 +6,10 @@
 ### 最终路线：**int8 + 真实局面校准**（本条为结论，展开见后文）
 
 > **定案版本：`exp_gpsum16_i8c.dlc`**（tap-split int8 + 10 个 gpsum 16-bit，
-> 0.9767 / 420.6 nnEval/s）。发布包与 md5 见 `_tmp/deliver/RELEASE.md`。
+> 0.9767 / 420.6 nnEval/s；SM8850 实测 688 nnEval/s）。
 > 它 = v6 基线 + `build_tap_sel16.py gpsum16 gpsum`，精度 +0.12、速度不变、
 > 最差局面 0.8369 → 0.8808。
+> **完整复现步骤见下文「gpsum16 固化」一节。**
 
 模型与精度已经定案，不再分叉：
 
@@ -178,7 +179,11 @@ python scripts/rewrite_mask_fold.py
 
 # 4) 转 f32 dlc + 量化（ACT_BW=16 即混合精度）
 python scripts/build_t8pc.py all
-ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
+ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8（= v6 基线）
+
+# 4b) 【定案】v6 基线 + 10 个 gpsum 张量升 16-bit
+#     读上一步 dump 的 encoding json，只把名字含 gpsum 的张量改成 16-bit 再重量化
+python scripts/build_tap_sel16.py gpsum16 gpsum
 
 # 5) 设备端采集真实局面（root 运行）
 adb push scripts/collect_calib.sh /data/local/tmp/
@@ -203,6 +208,7 @@ python scripts/validate_positions.py --dumps ./val_mid \
 | `scripts/rewrite_b18_pool.py` | `ReduceSum/Max` → `AveragePool/MaxPool` |
 | `scripts/rewrite_mask_fold.py` | 折叠 mask 标量链 + mask 乘改常量乘（v6） |
 | `scripts/build_t8pc.py` | f32 dlc → int8/16-bit dlc（`ACT_BW` 控制激活位宽） |
+| `scripts/build_tap_sel16.py` | 按张量子串选 16-bit（`gpsum16 gpsum` = 定案方案） |
 | `scripts/build_tap_blk16.py` | 指定 trunk block 用 16-bit 激活（混合精度） |
 | `scripts/build_tap_exp.py` | 参数化试量化（校准算法 / bias 位宽 / 额外开关） |
 | `scripts/make_calib_gtp.py` | SGF → GTP 回放脚本 |
@@ -394,6 +400,49 @@ v6 之后继续做了 6 组实验，目标是"不牺牲速度的前提下再提�
    加上之前试过的 mse（0.8729）/ percentile（0.8152），五种算法里 min-max 最好。
    原因是本图的激活分布尾部很长（gpsum 的 p99.9 是 3021 而 std 只有 511），
    任何按分位数裁剪的方法都会切掉真实信号。
+
+### gpsum16 固化（定案方案的完整复现）
+
+v6 之后唯一被采纳的精度改动。**方法固定如下，换模型只改张量子串。**
+
+**原理**：`gpsum` 是 `AveragePool(19x19) * 361` 的输出（全局池化求和），量程极宽
+（block 11 达 [-97, 3079]），8-bit 步长 12.45。图内 `/361` 之后误差落在 0.0173，
+与 gpool 输出自身的 8-bit 步长（0.0345）同量级——gpsum 的量化噪声主导了 gpool 路径。
+升到 16-bit 后误差降到 6.7e-5（比 gpool 步长小 514 倍）。
+
+**步骤**（接在 v6 之后，只多这一步）：
+
+```bash
+# 前置：v6 基线必须已生成 encoding json
+ACT_BW=8 python scripts/build_t8pc.py all      # 产出 b18_taps_c_i8c_encoding.json
+
+# 定案：把名字含 gpsum 的张量升 16-bit，其余保持 8-bit，重新量化
+python scripts/build_tap_sel16.py gpsum16 gpsum
+```
+
+**`build_tap_sel16.py` 做了什么**：
+
+1. 读 `b18_taps_c_i8c_encoding.json`（上一步 dump 的逐张量编码）
+2. 把名字含 `gpsum` 的张量 `bitwidth` 改成 16，其余不动
+3. 用同一份校准集重量化，输出 `<tag>.dlc`
+
+**注意**：tap 的 RANGES override 会强制 `bitwidth=8`，所以**不能**用
+`gpsum,tap` 一起传——tap 升 16-bit 实测与 gpsum16 逐位相同（见上文发现 2）。
+
+**产物与指标**（60 局面独立验证集，seed 99）：
+
+| 指标 | gpsum16 | v6 | 差异 |
+| --- | --- | --- | --- |
+| meanCorr | **0.9767** | 0.9755 | +0.12 |
+| top1 | 51/60 | 53/60 | -2（60 样本下的噪声） |
+| L1(TV) | **0.1084** | 0.1106 | -2.0% |
+| 最差局面 | **0.8808** | 0.8369 | +0.044 |
+| nnEvals/s | 420.6 | 420.6 | 0 |
+
+SM8850 实测：**688 nnEvals/s**（4 线程），是原版 398.9 的 1.73 倍。
+
+**部署**：`<name>.dlc` 与 `<name>.bin.gz` 必须同名成对放在同一目录；
+只放一个会回落到 Eigen CPU。
 
 ### 三个档位（按用途选，不要混用）
 
