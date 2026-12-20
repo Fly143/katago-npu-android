@@ -4,15 +4,18 @@ Windows 主机 + NDK 交叉编译出 Android `arm64-v8a` 产物。
 
 ## 1. 工具链（一次性）
 
+> 下文 `<TOOLS_DIR>` 是工具链安装目录（如 `D:/tools`），`<TMP_DIR>` 是临时目录。
+> 按实际环境替换。
+
 ```bash
 # CMake + Ninja（pip 的 cmake wheel 自带 ninja）
 python -m pip install cmake ninja -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 # NDK r27c（约 745 MB 压缩包，解压 2.3 GB）
-mkdir -p D:/DS/tools && cd D:/DS/tools
+mkdir -p <TOOLS_DIR> && cd <TOOLS_DIR>
 curl -L --retry 3 -o android-ndk-r27c-windows.zip \
   https://dl.google.com/android/repository/android-ndk-r27c-windows.zip
-unzip -q android-ndk-r27c-windows.zip -d D:/DS/tools/
+unzip -q android-ndk-r27c-windows.zip -d <TOOLS_DIR>/
 
 # Eigen3（header-only；CMake 的 find_package 在 Windows 上必失败，手动指）
 curl -sL -o eigen.tar.gz https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz
@@ -22,9 +25,9 @@ tar -xzf eigen.tar.gz
 确认四件东西都在：
 
 ```bash
-ls D:/DS/tools/android-ndk-r27c/build/cmake/android.toolchain.cmake
-ls D:/DS/tools/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++
-ls D:/DS/tools/eigen-3.4.0/Eigen/Core
+ls <TOOLS_DIR>/android-ndk-r27c/build/cmake/android.toolchain.cmake
+ls <TOOLS_DIR>/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++
+ls <TOOLS_DIR>/eigen-3.4.0/Eigen/Core
 ls ~/AppData/Local/Programs/Python/Python311/Scripts/{cmake,ninja}.exe
 ```
 

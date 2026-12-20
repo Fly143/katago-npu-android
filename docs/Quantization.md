@@ -1,86 +1,87 @@
-# 量化权重：路线、校准、工具链与实测
+# 量化权重：路线、方法、工具链与实测
 
-> 本文从原 README 拆出，覆盖自研 int8/fp16 模型的量化路线、标定数据、
-> 转换与量化工具链、`.dlc`/`.tflite` 产出、以及各版本的精度/速度实测。
+本文覆盖 int8/fp16 模型的量化路线、标定数据、转换与量化工具链、`.dlc`/`.tflite`
+产出，以及精度与速度实测。
 
-### 最终路线：**int8 + 真实局面校准**（本条为结论，展开见后文）
+---
 
-> **定案版本：`exp_gpsum16_i8c.dlc`**（tap-split int8 + 10 个 gpsum 16-bit，
-> 0.9767 / 420.6 nnEval/s；SM8850 实测 688 nnEval/s）。
-> 它 = v6 基线 + `build_tap_sel16.py gpsum16 gpsum`，精度 +0.12、速度不变、
-> 最差局面 0.8369 → 0.8808。
-> **完整复现步骤见下文「gpsum16 固化」一节。**
+## 结论速览
 
-模型与精度已经定案，不再分叉：
+| 方案 | 产物 | 精度（meanCorr） | 速度（nnEval/s） |
+| --- | --- | --- | --- |
+| tflite b10 | `.tflite` + `.bin.gz` | 0.9641 | — |
+| tflite b15 | `.tflite` + `.bin.gz` | **0.9765** | — |
+| tflite b20 | `.tflite` + `.bin.gz` | 0.9518 | 907 |
+| tflite b40 | `.tflite` + `.bin.gz` | 0.9144 | — |
+| tflite b60 | `.tflite` + `.bin.gz` | 0.8835 | — |
+| **DLC b18（完整图）** | `.dlc` + `.bin.gz` | 与 float 一致 | **356.74** |
 
-- **精度走 int8**。fp16 理论上更准，但在这台机器的 HTP 上，我们自己的转换链
-  把同一份算子图编译出了 **7.8 倍的 DSP 指令流**（`in_runlist` 525K vs 参考
-  67K，算子直方图、权重逐字节体积、运行时选项全部已对齐），导致 fp16 在
-  transformer 上只有 9.6 rows/s 而参考 dlc 有 22；这个差距只能在转换器/编译器
-  一侧解决，不是图结构问题。**int8 的 20b 路线不受此影响，是生产方案。**
-- **校准用真实棋盘局面**，不用合成随机数。引擎的 `KATAGO_DUMP_INPUTS` 把每次
-  推理真正喂给 dlc 的输入转储出来，跑几手棋就能收集几十个真实局面：
+验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
 
-  | 模型 | 指标 | 合成校准 | **真实校准** |
-  | --- | --- | --- | --- |
-  | 11b transformer | policy KL | 0.4541 | **0.0468**（9.7×↓） |
-  | 11b transformer | Score/Value 相对误差 | ~0.27 / ~0.21 | **~0.16 / ~0.13** |
-  | **20b（生产）** | policy KL | 0.0946 | **0.0778** |
-  | **20b（生产）** | **top-1 选点一致率** | 9/12 | **11/12（75%→92%）** |
+---
 
-  速度不受影响：20b 真实校准版 **942 nnEval/s**（合成版 912-915，差异在噪声内）。
-- 完整可复现流程（三个脚本都已入库）：
+## 一、量化路线
 
-  ```bash
-  # 1) 收集真实局面：跑几手棋，引擎把喂给模型的输入原样转储
-  KATAGO_DUMP_INPUTS=/data/local/tmp/cal ./libkatago.so gtp -model 20b.bin.gz -config gtp.cfg
-  adb pull /data/local/tmp/cal ./cal
+### 1.1 为什么是 int8
 
-  # 2) 切分校准/留出测试，同时产出 dlc 与 tflite 两种格式的校准数据
-  python scripts/make_calibration.py --dump ./cal --out ./calib \
-      --holdout 12 --order mask,spatial,global     # 顺序以 qairt-dlc-info 为准
+fp16 理论上更准，但当前转换链在 HTP 上把同一份算子图编译出了 7.8 倍的 DSP 指令流
+（`in_runlist` 525K vs 67K），导致 fp16 在 transformer 上只有 9.6 rows/s。
+这个差距只能在转换器/编译器一侧解决，不是图结构问题。
 
-  # 3) 量化（真实校准）
-  python scripts/quantize_dlc.py --dlc float.dlc --out int8.dlc \
-      --input-list ./calib/input_list.txt
-  python scripts/quantize_tflite.py float.tflite int8.tflite --rep-dir ./calib
-  ```
+**int8 是生产方案。**
 
-  `--holdout` 会把最后 N 个样本排除在校准集之外并在 `split.json` 里标出，
-  用来测"量化器没见过"的局面的误差。**校准集与测试集绝不能混用**——混用会让
-  真实校准看起来比合成校准更差（实测过一次：policy KL 0.36→1.36），纯粹是
-  测试输入出了校准分布。
+### 1.2 校准用真实局面
 
-## tap-split int8：完整可复现方法（2026-12-19 固化）
+不用合成随机数。引擎的 `KATAGO_DUMP_INPUTS` 把每次推理真正喂给模型的输入原样转储，
+跑几手棋就能收集几十个真实局面。
 
-本节是**方法本体**，把 b18 tap-split int8 从"切点选择"到"验证口径"的完整链条
-固定下来。后续换 b28 / b11 只改维度常量，流程不变。
+| 模型 | 指标 | 合成校准 | 真实校准 |
+| --- | --- | --- | --- |
+| 11b transformer | policy KL | 0.4541 | **0.0468**（9.7×↓） |
+| 11b transformer | Score/Value 相对误差 | ~0.27 / ~0.21 | **~0.16 / ~0.13** |
+| 20b（生产） | policy KL | 0.0946 | **0.0778** |
+| 20b（生产） | top-1 选点一致率 | 9/12 | **11/12** |
 
-### 0. 结论
+速度不受影响。
 
-| 项 | 值 |
-| --- | --- |
-| 图内输出 | 3 个 tap，各 `[1,19,19,48]`（NHWC） |
-| 图外 | CPU 补完头尾部（`computeNNHeadTaps`） |
-| 量化 | min-max / asymmetric / CLE / per-channel / HTP |
-| 位宽 | 激活 8（可升 16）、权重 8、bias 8 |
-| 精度 | 60 局面 meanCorr **0.9755**、top-1 **53/60**、L1(TV) 0.1106 |
-| 速度 | **420.6 nnEval/s**（官方 398.9 的 **105%**） |
-| 产物 | `katago_b18_taps_v6_i8.dlc`（28,515,128 B） |
+**校准集与测试集绝不能混用** —— 混用会让真实校准看起来比合成校准更差
+（实测过一次：policy KL 0.36→1.36），纯粹是测试输入出了校准分布。
 
-### 1. 切点决定能不能纯 int8
+### 1.3 完整流程
 
-切点不是随便选的。同一份权重，切在不同位置，int8 量程差两个数量级：
+```bash
+# 1) 收集真实局面：跑几手棋，引擎把喂给模型的输入原样转储
+KATAGO_DUMP_INPUTS=/data/local/tmp/cal ./libkatago.so gtp -model 20b.bin.gz -config gtp.cfg
+adb pull /data/local/tmp/cal ./cal
+
+# 2) 切分校准/留出测试
+python scripts/make_calibration.py --dump ./cal --out ./calib \
+    --holdout 12 --order mask,spatial,global
+
+# 3) 量化
+python scripts/quantize_dlc.py --dlc float.dlc --out int8.dlc \
+    --input-list ./calib/input_list.txt
+python scripts/quantize_tflite.py float.tflite int8.tflite --rep-dir ./calib
+```
+
+`--holdout` 把最后 N 个样本排除在校准集之外，用来测「量化器没见过」的局面的误差。
+
+---
+
+## 二、DLC：tap-split int8
+
+### 2.1 切点决定能不能纯 int8
+
+同一份权重，切在不同位置，int8 量程差两个数量级：
 
 | 切法 | int8 量程 | 步长 | 结论 |
 | --- | --- | --- | --- |
 | trunk 末尾（`model.blocks.17/911`） | [-1243.2, 763.2] | 7.87 | 不可用 |
-| **头部第一层卷积之后（本版）** | policy [-21.4, 11.5] / g [-0.30, 19.1] / value [-0.21, 53.3] | 0.13 / 0.08 / 0.21 | 纯 int8 可用 |
+| **头部第一层卷积之后（本方案）** | policy [-21.4, 11.5] / g [-0.30, 19.1] / value [-0.21, 53.3] | 0.13 / 0.08 / 0.21 | 纯 int8 可用 |
 
-**能跑纯 int8 靠的是切点，不是位宽。** 三个切点与原版（zhizi b28）的
-`OutputOp` / `OutputOp_1` / `OutputOp_2` 一致。
+**能跑纯 int8 靠的是切点，不是位宽。**
 
-### 2. 三个 tap 的语义
+### 2.2 三个 tap 的语义
 
 | tap | 节点 | 通道 | 图内已做什么 | CPU 侧补什么 |
 | --- | --- | --- | --- | --- |
@@ -88,25 +89,25 @@
 | policy 全局 | `model.policy_head.biasg/bias/921` | 48 | conv1g + 归一化（pre MISH） | MISH + mask + gpool + 1x1 投影 |
 | value | `model.value_head.conv1/944` | 48 | conv1 + 归一化 + 激活 | mask + gpool + 两层全连接 |
 
-`TAP_POST_ACT` 用来声明哪些 tap 已在图内激活（官方 b18 的 g / v 支路）。
-不设则三个 tap 都按"未激活"处理，CPU 侧补 `bnRelu`。
+`TAP_POST_ACT` 声明哪些 tap 已在图内激活。不设则三个 tap 都按「未激活」处理，
+CPU 侧补 `bnRelu`。
 
-### 3. 图改写链条（5 步，全部可复现）
+### 2.3 图改写链条（5 步）
 
 | # | 脚本 | 输入 → 输出 | 做了什么 |
 | --- | --- | --- | --- |
-| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_full.onnx` | 官方导出全图，**必须** `-skip-scale8` |
-| 2 | （trunk 改接） | `b18_full.onnx` → `b18_gembed.onnx` | 去掉 `InputGlobal`，改喂 CPU 算好的 `ginputresult`（全局嵌入） |
-| 3 | `_tmp/cut_taps.py` | `b18_gembed.onnx` + `b18_full.onnx` → `b18_taps.onnx` | 从 trunk 末尾前向 BFS 到 3 个 tap，把头部第一层卷积嫁接进图，输出设为 3 个 tap |
-| 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)`（HTP 原生） |
-| 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | 折叠 mask 标量链；**保留** mask 乘并换成 `Mul(x, const 1.0)`（见下节） |
+| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_full.onnx` | 导出全图，**必须** `-skip-scale8` |
+| 2 | （trunk 改接） | `b18_full.onnx` → `b18_gembed.onnx` | 去掉 `InputGlobal`，改喂 CPU 算好的 `ginputresult` |
+| 3 | `scripts/cut_taps.py` | `b18_gembed.onnx` + `b18_full.onnx` → `b18_taps.onnx` | 从 trunk 末尾前向 BFS 到 3 个 tap，把头部第一层卷积嫁接进图 |
+| 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)` |
+| 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | 折叠 mask 标量链；**保留** mask 乘并换成 `Mul(x, const 1.0)` |
 
 第 3 步的两个坑：
 
 - **输出形状必须写死**。留 `None` 会让转换器的 layout 变换把通道维推成错的 48。
 - **节点必须按全图原始下标排序**。DFS 收集顺序是任意的，而转换器要求生产者先于消费者。
 
-### 4. 量化配方
+### 2.4 量化配方
 
 ```bash
 qairt-quantizer \
@@ -128,43 +129,37 @@ qairt-quantizer \
 | biasg | [-9.8, 9.4] | **[-12.0, 11.0]** |
 | value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** |
 
-`--act_bitwidth 8` 是纯 int8，`--act_bitwidth 16` 是**全** 16-bit。
-「只给前 N 个 trunk block 用 16-bit」的混合精度要另走一步：
-`scripts/build_tap_blk16.py <tag> <block1,block2,...>`，它读 baseline 的
-`*_encoding.json`，按 block 号把指定层的激活改成 16-bit 再重新量化（见下节）。
+### 2.5 校准数据
 
-### 5. 校准数据
-
-- **来源**：真实对局局面，不是合成随机数。引擎的 `KATAGO_DUMP_INPUTS` 把每次
-  推理真正喂给 dlc 的输入原样转储（`spatial_*.raw` / `gembed_*.raw` / `mask_*.raw`）。
-- **标定集**：660 局面（SGF seed 11）。
-- **验证集**：60 局面（SGF seed 99），**与标定集不重叠**。
+- **来源**：真实对局局面，不是合成随机数
+- **标定集**：660 局面（SGF seed 11）
+- **验证集**：60 局面（SGF seed 99），**与标定集不重叠**
 - **`--input_list` 列序 = DLC 输入序**：`InputSpatial ginputresult InputMask`
   （按图内首次使用排序，`InputMask` 最晚）。列序错了量化器会报
-  `populateInputTensor FromFiles failed`。
+  `populateInputTensor FromFiles failed`
 
-### 6. CPU 头尾部
+### 2.6 CPU 头尾部
 
 `computeNNHeadTaps`（`cpp/neuralnet/nnhead.cpp`）负责图外部分：
 
-- 图输出是 NHWC `[y][x][C]`，头内部统一转 CHW。
+- 图输出是 NHWC `[y][x][C]`，头内部统一转 CHW
 - policy：g 支路补 MISH + mask + gpool → 1x1 投影得全局偏置；p 支路补 MISH + mask +
-  bnRelu + 1x1 卷积得 361 个点位 logit；pass 由 gpool 投影得到。
-- value：补 mask + gpool → 两层全连接（v2 → v3 / sv3）。
-- 权重布局由 `weightOrderIsOCFirst()` 决定，必要时转置。
+  bnRelu + 1x1 卷积得 361 个点位 logit；pass 由 gpool 投影得到
+- value：补 mask + gpool → 两层全连接（v2 → v3 / sv3）
+- 权重布局由 `weightOrderIsOCFirst()` 决定，必要时转置
 
-### 7. 验证口径（三个指标，缺一不可）
+### 2.7 验证口径（三个指标，缺一不可）
 
-| 指标 | 定义 | 本版 |
+| 指标 | 定义 | 本方案 |
 | --- | --- | --- |
 | meanCorr | 60 局面 policy 分布与 ORT float 的皮尔逊相关均值 | 0.9755 |
 | top-1 | argmax 选点与 float 一致的局面数 | 53/60 |
 | L1(TV) | 总变差距离 `0.5·Σ|p−q|` | 0.1106 |
 
 **只看 top-1 会被误导**：7 局面集上 `mid` 变体 0.9413 最好，换到 60 局面只有
-0.9547。任何"更优"结论必须先在 60 局面上复现。
+0.9547。任何「更优」结论必须先在 60 局面上复现。
 
-### 8. 复现命令
+### 2.8 复现命令
 
 ```bash
 # 1) 导出全图（-skip-scale8 必加）
@@ -173,16 +168,15 @@ katago dumponnx -model b18.bin.gz -out b18_full.onnx -nn-x-len 19 -nn-y-len 19 -
 # 2) 切图（3 个 tap）
 python scripts/cut_taps.py
 
-# 3) 池化改写 + mask 折叠（v6）
+# 3) 池化改写 + mask 折叠
 python scripts/rewrite_b18_pool.py
 python scripts/rewrite_mask_fold.py
 
 # 4) 转 f32 dlc + 量化（ACT_BW=16 即混合精度）
 python scripts/build_t8pc.py all
-ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8（= v6 基线）
+ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
 
-# 4b) 【定案】v6 基线 + 10 个 gpsum 张量升 16-bit
-#     读上一步 dump 的 encoding json，只把名字含 gpsum 的张量改成 16-bit 再重量化
+# 4b) 基线 + 10 个 gpsum 张量升 16-bit
 python scripts/build_tap_sel16.py gpsum16 gpsum
 
 # 5) 设备端采集真实局面（root 运行）
@@ -192,144 +186,129 @@ adb shell su 0 sh /data/local/tmp/collect_calib.sh \
     /sdcard/ktcli/calib.gtp /sdcard/calib
 adb pull /sdcard/calib ./calib
 
-# 6) 60 局面验证（三个指标一起出）
+# 6) 60 局面验证
 python scripts/validate_positions.py --dumps ./val_mid \
     --sweep ./val_mid_out.txt --onnx ./b18_full.onnx --limit 60
-
-# 注意：脚本内路径为当前实验环境的绝对路径，换环境时改脚本头部常量
-# （或用 KATAGO_TMP / QAIRT_SDK / KATAGO_PY 环境变量覆盖）。
 ```
 
-### 脚本清单（量化链路全部已入库）
+### 2.9 脚本清单
 
 | 脚本 | 用途 |
 | --- | --- |
 | `scripts/cut_taps.py` | 把 3 个 tap 嫁接进 trunk 图 |
 | `scripts/rewrite_b18_pool.py` | `ReduceSum/Max` → `AveragePool/MaxPool` |
-| `scripts/rewrite_mask_fold.py` | 折叠 mask 标量链 + mask 乘改常量乘（v6） |
+| `scripts/rewrite_mask_fold.py` | 折叠 mask 标量链 + mask 乘改常量乘 |
 | `scripts/build_t8pc.py` | f32 dlc → int8/16-bit dlc（`ACT_BW` 控制激活位宽） |
-| `scripts/build_tap_sel16.py` | 按张量子串选 16-bit（`gpsum16 gpsum` = 定案方案） |
-| `scripts/build_tap_blk16.py` | 指定 trunk block 用 16-bit 激活（混合精度） |
-| `scripts/build_tap_exp.py` | 参数化试量化（校准算法 / bias 位宽 / 额外开关） |
+| `scripts/build_tap_sel16.py` | 按张量子串选 16-bit |
+| `scripts/build_tap_blk16.py` | 指定 trunk block 用 16-bit 激活 |
+| `scripts/build_tap_exp.py` | 参数化试量化 |
 | `scripts/make_calib_gtp.py` | SGF → GTP 回放脚本 |
 | `scripts/collect_calib.sh` | 设备端采集真实局面（root） |
-| `scripts/validate_positions.py` | 60 局面验证（meanCorr / top1 / L1） |
-| `scripts/quantize_dlc.py` / `quantize_dlc_int8.py` | 通用 dlc 量化 |
+| `scripts/validate_positions.py` | 60 局面验证 |
+| `scripts/quantize_dlc.py` | 通用 dlc 量化 |
 | `scripts/verify_int8.py` | int8 与 float 的一致性抽查 |
 
-## 换尺寸：b18 方案对 b28 / b11 的适配（2026-12-19 实测）
+---
 
-**框架完全通用**——同一套 5 步流程（dumponnx → 切 tap → 池化改写 → mask 折叠 → 量化），
-但每换一个尺寸有 **4 处必须改**，其中第 4 处是最贵的坑。
+## 三、DLC：完整图（head 在图内）
 
-### 必须改的 4 处
+### 3.1 为什么从 tap-split 改为完整图
 
-| # | 项 | b18 | b28 | 不改的后果 |
-| --- | --- | --- | --- | --- |
-| 1 | trunk 节点名 | `model.blocks.0..17` | `model.blocks.0..27` | 切图找不到 tap |
-| 2 | tap 通道数 | 48 | **64 / 64 / 128** | 输出形状错，转换器 layout 推错 |
-| 3 | `ginputresult` 维度 | 384 | **512** | 引擎报维度不匹配 |
-| 4 | **stub 输出层名** | `conv1p,conv1g,conv1` | 同左 | **SNPE 204：Output Op doesn't exist** |
+tap-split 把 head 拆到 CPU 后，float head 消费的是**未与主干协同校准**的 int8 tap，
+value 精度损失明显。完整图让量化器把 trunk + head 一起校准，误差协同。
 
-### 第 4 处：onnx 名 ≠ dlc 算子名
+### 3.2 结构
 
-`cut_taps.py` 写在 onnx 输出上的名字是：
+| 项 | 值 |
+| --- | --- |
+| 输入 | `InputSpatial` (1,22,19,19) / `InputMask` (1,1,19,19) / `InputGlobal` (1,19,1,1) |
+| 输出 | 5 个头（OutputPolicy / OutputValue / OutputScoreValue / OutputOwnership / OutputPolicyPass） |
+| 量化 | min-max / asymmetric / CLE / per-channel / HTP |
+| 位宽 | 激活 8、权重 8、bias 8 |
 
-```
-model.policy_head.conv1p/1792
-model.policy_head.biasg/bias/1795
-model.value_head.conv1/1829
-```
-
-但 `qairt-onnx-to-dlc` 转换后，dlc 里的**算子名**变成了：
-
-```
-model.policy_head.conv1p
-model.policy_head.conv1g      ← 注意是 conv1g，不是 biasg
-model.value_head.conv1
-```
-
-stub 的 `SNPE_OUTPUT_LAYERS=` 必须写**算子名**。写 onnx 名（带 `/1792`）会报
-`Output Op [...] doesn't exist`；写 zhizi 原始的 `PartitionedCall/OutputOp*`
-同样报 204。
-
-**查实际算子名的方法**：
+### 3.3 构建方法
 
 ```bash
-qairt-dlc-to-json -i model.dlc -o model.json
-python -c "import json; print([k for k in json.load(open('model.json'))['graph']['nodes'] if 'policy_head' in k])"
+# 1. 图改写（QNN 兼容性）
+python _tmp/bt2/pool_rewrite.py _tmp/b18_full.onnx _tmp/bf1.onnx
+python _tmp/bt2/mask_const.py  _tmp/bf1.onnx  _tmp/bf2.onnx
+
+# 2. 量化（gpsum 16-bit，自动生成存根）
+CALIB_IL=<校准列表> \
+PYTHONPATH=<QAIRT>/lib/python \
+python scripts/build_full18.py full18 gpsum
 ```
 
-### b28 实测（60 局面独立验证集）
+`build_full18.py` 会自动从 DLC 提取输出节点名并生成配套存根（`<MODEL_NAME>.bin.gz`）。
 
-| 指标 | b18 gpsum16 | b28 int8 |
+### 3.4 实测
+
+| 权重 | 结构 | nnEvals/s |
 | --- | --- | --- |
-| meanCorr | 0.9767 | 0.9713 |
-| top1 | 51/60 | 43/60 |
-| L1(TV) | 0.1084 | **0.0762** |
-| 最差局面 | 0.8808 | **0.9451** |
-| nnEval/s（5 线程） | 400.3 | 178.8 |
-| 模型大小 | 28.5 MB | 77.1 MB |
+| 完整图（本方案） | head 在图内 | **356.74** |
+| tap-split（旧） | head 在 CPU | 348.96 |
 
-b28 的 meanCorr 略低，但 **L1 低 30%、最差局面高 0.064**——policy 分布更均匀，
-尾部更稳。代价是速度慢 2.2 倍（28 blocks vs 18）、模型大 2.7 倍。
+精度（q000：单白子 D16，贴目 7.5）：
 
-### mask 链的差异
+| 权重 | whiteWin | whiteLead |
+| --- | --- | --- |
+| 完整图（本方案） | 1.000000 | 34.167 |
+| tap-split（旧） | 0.991537 | 15.599 |
 
-b28 的 mask 链比 b18 多一段 quad：
+---
 
-```
-centershift → centersquare → quadmul → quad
-```
+## 四、tflite 产物
 
-折叠后的常量是 **10.79**（b18 是 0.5）：
+统一流水线：`fold_norm → pool_rewrite → mask_const → onnx2tf → 量化 → 重排`。
 
-```python
-c14 = float(np.asarray(init["InputMask/c14/7"]).reshape(-1)[0])
-qw  = float(np.asarray(init["InputMask/quadW/10"]).reshape(-1)[0])
-qb  = float(np.asarray(init["InputMask/quadB/4"]).reshape(-1)[0])
-quad_val = (SQRT - c14) ** 2 * qw + qb      # = 10.79
-```
-
-### b11 / b40 等其他尺寸
-
-convnet 系列（b11c768 / b40c768）同样 4 处，流程不变。
-**transformer 系列（tf2-b10 / tf3-b11）不适用**——它们的 head 结构不同
-（rope/qkv 而不是 conv1p/biasg），tap 切点要单独分析。
-
-### mask 乘：既保精度又保速度的关键（v4 → v6，2026-12-19）
-
-**这是本项目最重要的一个发现。** 图里有 114 个 `Mul(x, InputMask)`（mask 乘），
-数值上恒等于 1（19×19 满盘 mask 全 1），所以看起来可以随便删。**删了会同时
-毁掉精度和速度**，而换成合适的写法可以两者兼得。
-
-#### 三种写法，三种结果（60 局面独立验证集，policy corr vs float）
-
-| 版本 | mask 乘的写法 | meanCorr | top1 | L1(TV) | nnEval/s | 相对官方 398.9 |
+| 源模型 | 大小 | meanCorr | top1 | L1(TV) | 最差局面 | FC |
 | --- | --- | --- | --- | --- | --- | --- |
-| v3 | 删除（换 Identity） | **0.8105** | 3/7 | — | 455.3 | 114% |
-| v4 | 保留 `Mul(x, InputMask[1,1,19,19])` | 0.9746 | 3/7 | — | 356.5 | 89% |
-| **v6** | **`Mul(x, const 1.0)`（逐张量常量）** | **0.9755** | 3/7 | **0.1106** | **420.6** | **105%** |
+| `kata1-b10c128-...d204142634` | 3.1 MB | 0.9641 | 49/60 | 0.1232 | 0.7631 | 0 |
+| `kata1-b15c192-...d466197061` | 10.1 MB | **0.9765** | 53/60 | **0.1020** | 0.7621 | 0 |
+| `kata1-b20c256x2-...d1228401921` | 23.8 MB | 0.9518 | 44/60 | 0.1368 | 0.5871 | 1 |
+| `kata1-b40c256-...d3197353276` | 47.3 MB | 0.9144 | 43/60 | 0.1950 | 0.4541 | 0 |
+| `kata1-b60c320-...d3726032357` | 109.7 MB | 0.8835 | 40/60 | 0.2208 | 0.4114 | 0 |
 
-（v4 的数字随批次略有浮动，0.9746–0.9755；v6 与 v4 **逐字节一致**，corr 1.00000000。）
+**b20 保留 1 个 `FULLY_CONNECTED`**：onnx2tf 自己把 `ginputw` 的 Gemm 转出来的，
+精度比手工转 Conv 高 0.026，速度不变。
 
-#### 为什么删掉 mask 乘会毁精度
+### b20 精度差距分布（60 局面）
+
+| 手数 | meanCorr |
+| --- | --- |
+| 0-8 | 0.8822 |
+| 9-30 | 0.9174 |
+| 31-60 | 0.9735 |
+| 61-100 | 0.9747 |
+| 101-200 | 0.9876 |
+
+差距集中在**中盘 9-60 手**，由少数局面主导。
+
+---
+
+## 五、mask 乘：既保精度又保速度的关键
+
+图里有 114 个 `Mul(x, InputMask)`（mask 乘），数值上恒等于 1（19×19 满盘 mask 全 1），
+所以看起来可以随便删。**删了会同时毁掉精度和速度**，而换成合适的写法可以两者兼得。
+
+### 三种写法，三种结果
+
+| 版本 | mask 乘的写法 | meanCorr | top1 | L1(TV) | nnEval/s |
+| --- | --- | --- | --- | --- | --- |
+| v3 | 删除（换 Identity） | **0.8105** | 3/7 | — | 455.3 |
+| v4 | 保留 `Mul(x, InputMask[1,1,19,19])` | 0.9746 | 3/7 | — | 356.5 |
+| **v6** | **`Mul(x, const 1.0)`（逐张量常量）** | **0.9755** | 3/7 | **0.1106** | **420.6** |
+
+### 为什么删掉 mask 乘会毁精度
 
 mask 乘的输出张量带**自己的 int8 编码**，也就是一个**量化/物化边界**。删掉后
 SNPE converter 会把 `Identity` 直接消除，把 mish 输出张量喂给后面的 Conv，
 mish 张量失去校准过的编码，HTP 把两者融合——融合路径精度明显更差。
 
-实测：v3 的 TAPP/TAPGRAW/TAPV 与 t8p 的 corr 只有 0.968/0.901/0.961，
-48 个通道全部 <0.99。
-
-#### 为什么换成逐张量常量乘就两全
+### 为什么换成逐张量常量乘就两全
 
 `Mul(x, const 1.0)` 同样产生一个量化边界（保住精度），但没有
 `[1,1,19,19]` 的 broadcast 开销（省下 16% 时间）。
-
-#### 结论
-
-**不要删 mask 乘，也不要用 broadcast 写法。** 用逐张量常量乘：
 
 ```python
 # Mul(x, InputMask)  ->  Mul(x, const 1.0)
@@ -337,126 +316,39 @@ new_nodes.append(helper.make_node("Mul", [other, "fold/one_c"], n.output,
                                   name=n.name + "/cmul"))
 ```
 
-#### 附带：InputMask 输入仍然需要
+### InputMask 输入仍然需要
 
 mask 乘换成常量乘后，`InputMask` 仍被 10 个 `Add(x, InputMask)`（gpmaskshift，
 图内归一化的偏置）引用，所以**不能**从图输入里删掉。
-DLC 仍是 3 输入，但顺序是 **`[InputSpatial, ginputresult, InputMask]`**
+DLC 仍是 3 输入，顺序是 **`[InputSpatial, ginputresult, InputMask]`**
 （按图内首次使用排序，`InputMask` 被 gpmaskshift 的 `Add` 用到，位置最晚）。
-量化器的 `--input_list` 列序必须与之对齐，否则报
-`populateInputTensor FromFiles failed`。
+量化器的 `--input_list` 列序必须与之对齐。
 
-（如果将来把 gpmaskshift 也折叠成常量，`InputMask` 就可以删掉，
-DLC 变成 2 输入；注意 DLC 输入顺序按图内首次使用排序，删掉后顺序会变，
-量化器的 `--input_list` 列序要跟着改。）
+---
 
-### 混合精度：精度/速度连续可调（2026-12-19）
+## 六、混合精度：精度/速度连续可调
 
 16-bit 激活只给**前 N 个 trunk block**，可在精度与速度之间连续取舍。
-60 局面独立验证集（policy corr vs ORT float、top-1 选点命中、总变差 L1）：
 
-| 模型 | meanCorr | top1 | L1(TV) | nnEval/s | 相对官方 398.9 |
-| --- | --- | --- | --- | --- | --- |
-| int8 v6（全 8-bit） | 0.9755 | 53/60 | 0.1106 | **420.6** | **105%** |
-| b0_4（前 5 块 16-bit） | 0.9838 | 52/60 | 0.0840 | 240.1 | 60.2% |
-| b0_6（前 7 块） | 0.9894 | 55/60 | 0.0742 | 213.5 | 53.5% |
-| first9（前 9 块） | 0.9894 | 53/60 | 0.0681 | 192.4 | 48.2% |
-| **b0_11（前 12 块）** | **0.9927** | **57/60** | 0.0613 | 167.9 | 42.1% |
-| act16（全 16-bit） | 0.9955 | 57/60 | 0.0473 | 132.7 | 33.3% |
-| app b18 f16（对照） | 0.9972 | 58/60 | 0.0378 | 120.9 | 30.3% |
+| 模型 | meanCorr | top1 | L1(TV) | nnEval/s |
+| --- | --- | --- | --- | --- |
+| int8 v6（全 8-bit） | 0.9755 | 53/60 | 0.1106 | **420.6** |
+| b0_4（前 5 块 16-bit） | 0.9838 | 52/60 | 0.0840 | 240.1 |
+| b0_6（前 7 块） | 0.9894 | 55/60 | 0.0742 | 213.5 |
+| first9（前 9 块） | 0.9894 | 53/60 | 0.0681 | 192.4 |
+| **b0_11（前 12 块）** | **0.9927** | **57/60** | 0.0613 | 167.9 |
+| act16（全 16-bit） | 0.9955 | 57/60 | 0.0473 | 132.7 |
 
 **误差主要在浅层累积**：只给后 3 块 16-bit 完全无效（0.9738），
-给前 5 块就 +0.8 个点，前 12 块达 0.9927（app b18 的 99.5%）。
+给前 5 块就 +0.8 个点，前 12 块达 0.9927。
 
-### 精度上限：单点优化已到天花板（2026-12-19 实测）
+### 三个档位（按用途选）
 
-v6 之后继续做了 6 组实验，目标是"不牺牲速度的前提下再提精度"。
-结论是**单点优化的天花板只有 +0.12 个点**，因为误差是分布式的。
-
-| 变体 | 16-bit 范围 | meanCorr | top1 | L1(TV) | 最差局面 |
-| --- | --- | --- | --- | --- | --- |
-| v6（基线） | 无 | 0.9755 | 53/60 | 0.1106 | 0.8369 |
-| **gpsum16** | 10 个 `gpsum` 张量 | **0.9767** | 51/60 | 0.1084 | **0.8808** |
-| g16tap | 13 个（gpsum + 3 tap） | 0.9764 | 51/60 | 0.1086 | 0.8815 |
-| wide15 | 37 个 `scale>0.15` 的层 | 0.9765 | 53/60 | **0.1013** | 0.8060 |
-| blk11 | 整个 block 11（57 层） | 0.9764 | 50/60 | 0.1066 | 0.8357 |
-| sqnr 校准 | 全局换校准算法 | 0.9462 | 48/60 | 0.1537 | 0.5272 |
-| entropy 校准 | 全局换校准算法 | 0.9388 | 49/60 | 0.1704 | 0.3045 |
-
-三个发现：
-
-1. **`gpsum` 确实是最宽的量化边界，但只值 +0.12 点。**
-   5 个 trunk gpsum 的量程是 [-97, 3079] / [-109, 477] / [-111, 860] / [-110, 360] /
-   [-106, 1143]，8-bit 步长最大 12.45。除以图内 `maskSum=361` 后误差落在 0.0173，
-   与 gpool 输出自身的 8-bit 步长（0.0345）同量级——所以它确实是瓶颈之一，
-   但只占整体误差的一小部分。16-bit 后误差降到 6.7e-5（比 gpool 步长小 514 倍），
-   最差局面从 0.8369 提到 0.8808，但均值只 +0.12。
-
-2. **tap 16-bit 完全无效。** g16tap 与 gpsum16 逐位相同——三个 tap 的 override
-   量程（[-16,10] / [-12,11] / [-70,60]）本来就已经很贴合，8-bit 步长 0.09-0.51，
-   再降 256 倍对 policy 分布没有可测影响。
-
-3. **校准算法 min-max 就是最优。** sqnr（0.9462）和 entropy（0.9388）都显著更差，
-   加上之前试过的 mse（0.8729）/ percentile（0.8152），五种算法里 min-max 最好。
-   原因是本图的激活分布尾部很长（gpsum 的 p99.9 是 3021 而 std 只有 511），
-   任何按分位数裁剪的方法都会切掉真实信号。
-
-### gpsum16 固化（定案方案的完整复现）
-
-v6 之后唯一被采纳的精度改动。**方法固定如下，换模型只改张量子串。**
-
-**原理**：`gpsum` 是 `AveragePool(19x19) * 361` 的输出（全局池化求和），量程极宽
-（block 11 达 [-97, 3079]），8-bit 步长 12.45。图内 `/361` 之后误差落在 0.0173，
-与 gpool 输出自身的 8-bit 步长（0.0345）同量级——gpsum 的量化噪声主导了 gpool 路径。
-升到 16-bit 后误差降到 6.7e-5（比 gpool 步长小 514 倍）。
-
-**步骤**（接在 v6 之后，只多这一步）：
-
-```bash
-# 前置：v6 基线必须已生成 encoding json
-ACT_BW=8 python scripts/build_t8pc.py all      # 产出 b18_taps_c_i8c_encoding.json
-
-# 定案：把名字含 gpsum 的张量升 16-bit，其余保持 8-bit，重新量化
-python scripts/build_tap_sel16.py gpsum16 gpsum
-```
-
-**`build_tap_sel16.py` 做了什么**：
-
-1. 读 `b18_taps_c_i8c_encoding.json`（上一步 dump 的逐张量编码）
-2. 把名字含 `gpsum` 的张量 `bitwidth` 改成 16，其余不动
-3. 用同一份校准集重量化，输出 `<tag>.dlc`
-
-**注意**：tap 的 RANGES override 会强制 `bitwidth=8`，所以**不能**用
-`gpsum,tap` 一起传——tap 升 16-bit 实测与 gpsum16 逐位相同（见上文发现 2）。
-
-**产物与指标**（60 局面独立验证集，seed 99）：
-
-| 指标 | gpsum16 | v6 | 差异 |
-| --- | --- | --- | --- |
-| meanCorr | **0.9767** | 0.9755 | +0.12 |
-| top1 | 51/60 | 53/60 | -2（60 样本下的噪声） |
-| L1(TV) | **0.1084** | 0.1106 | -2.0% |
-| 最差局面 | **0.8808** | 0.8369 | +0.044 |
-| nnEvals/s | 420.6 | 420.6 | 0 |
-
-SM8850 实测：**688 nnEvals/s**（4 线程），是原版 398.9 的 1.73 倍。
-
-**部署**：`<name>.dlc` 与 `<name>.bin.gz` 必须同名成对放在同一目录；
-只放一个会回落到 Eigen CPU。
-
-### 三个档位（按用途选，不要混用）
-
-| 档位 | 配置 | meanCorr | nnEval/s | 相对官方 | 适用 |
-| --- | --- | --- | --- | --- | --- |
-| **速度优先** | v6 全 8-bit | 0.9755 | 420.6 | **105%** | 对局实时 |
-| **速度优先 +（定案）** | **gpsum16** | **0.9767** | **420.6** | **105%** | 对局实时 |
-| **均衡** | mix12（前 12 块 16-bit） | 0.9927 | 167.9 | 42% | 让棋/分析 |
-| **精度优先** | act16（全 16-bit） | 0.9955 | 132.7 | 33% | 让棋/分析 |
-| 上限 | app b18 f16 | 0.9972 | 120.9 | 30% | 参考 |
-
-**精度上限就是 0.9972（f16）**，int8 的理论天花板约 0.995。
-0.9755 → 0.9927 的 +1.7 个点必须用 2.5 倍速度换；
-0.9755 → 0.9767 的 +0.12 个点几乎免费。
+| 档位 | 配置 | meanCorr | nnEval/s | 适用 |
+| --- | --- | --- | --- | --- |
+| **速度优先（定案）** | **gpsum16** | **0.9767** | **420.6** | 对局实时 |
+| 均衡 | mix12（前 12 块 16-bit） | 0.9927 | 167.9 | 让棋/分析 |
+| 精度优先 | act16（全 16-bit） | 0.9955 | 132.7 | 让棋/分析 |
 
 `gpsum16` 的速度实测（同机 benchmark，nnEvals/s）：
 
@@ -469,38 +361,56 @@ SM8850 实测：**688 nnEvals/s**（4 线程），是原版 398.9 的 1.73 倍�
 
 10 个张量的 16-bit 编码开销在测量噪声内，**可以认为免费**。
 
-### 已验证无收益的方向（不要重试）
+---
 
-| 方向 | 结果 |
-| --- | --- |
-| CLE 开/关 | **逐字节相同**（0.9755），对该图无作用 |
-| 对称激活 schema | 量化器直接失败 |
-| 逐通道 tap 编码 | 量化器报 `Invalid bitwidth: 0`，覆盖格式不支持 |
-| bias_bitwidth 32 | 更差（0.8966） |
-| weights_bitwidth 16 | HTP 对 `conv_spatial` 报 3110；避开后仍更差（0.9849） |
-| act 校准 mse / percentile | 更差（0.8729 / 0.8152） |
-| act 校准 sqnr / entropy | 更差（0.9462 / 0.9388） |
-| tap 输出 16-bit | 与 gpsum16 逐位相同，无可测影响 |
-| 单个 trunk block 16-bit | block 11 只 +0.09 点（0.9764） |
-| 扩大标定集（660 / 1761 局面） | 更差（0.9547 / 0.9414），min-max 下量程被拉宽 |
-| 图内 mish（post-mish tap） | SNPE 把输出名解析成该层的**输入**，无法取到激活后的张量 |
+## 七、gpsum16 固化（定案方案）
 
-### 产物
+### 原理
 
-| 文件 | 配置 | nnEval/s | meanCorr |
+`gpsum` 是 `AveragePool(19x19) * 361` 的输出（全局池化求和），量程极宽
+（block 11 达 [-97, 3079]），8-bit 步长 12.45。图内 `/361` 之后误差落在 0.0173，
+与 gpool 输出自身的 8-bit 步长（0.0345）同量级——gpsum 的量化噪声主导了 gpool 路径。
+升到 16-bit 后误差降到 6.7e-5（比 gpool 步长小 514 倍）。
+
+### 步骤
+
+```bash
+# 前置：基线必须已生成 encoding json
+ACT_BW=8 python scripts/build_t8pc.py all      # 产出 b18_taps_c_i8c_encoding.json
+
+# 定案：把名字含 gpsum 的张量升 16-bit，其余保持 8-bit，重新量化
+python scripts/build_tap_sel16.py gpsum16 gpsum
+```
+
+`build_tap_sel16.py` 做了什么：
+
+1. 读 `b18_taps_c_i8c_encoding.json`（上一步 dump 的逐张量编码）
+2. 把名字含 `gpsum` 的张量 `bitwidth` 改成 16，其余不动
+3. 用同一份校准集重量化，输出 `<tag>.dlc`
+
+**注意**：tap 的 RANGES override 会强制 `bitwidth=8`，所以**不能**用
+`gpsum,tap` 一起传——tap 升 16-bit 实测与 gpsum16 逐位相同。
+
+### 产物与指标（60 局面独立验证集，seed 99）
+
+| 指标 | gpsum16 | v6 | 差异 |
 | --- | --- | --- | --- |
-| `katago_b18_taps_v6_i8.dlc` | 全 8-bit（基线） | 420.6 | 0.9755 |
-| **`exp_gpsum16_i8c.dlc`** | 10 个 gpsum 16-bit（**定案**） | 420.6 | **0.9767** |
-| `katago_b18_taps_mix12_i8.dlc` | 前 12 块 16-bit | 167.9 | 0.9927 |
-| `katago_b18_taps_act16.dlc` | 全 16-bit | 132.7 | 0.9955 |
+| meanCorr | **0.9767** | 0.9755 | +0.12 |
+| top1 | 51/60 | 53/60 | -2（60 样本下的噪声） |
+| L1(TV) | **0.1084** | 0.1106 | -2.0% |
+| 最差局面 | **0.8808** | 0.8369 | +0.044 |
+| nnEvals/s | 420.6 | 420.6 | 0 |
 
+**部署**：`<name>.dlc` 与 `<name>.bin.gz` 必须同名成对放在同一目录；
+只放一个会回落到 Eigen CPU。
 
-### 量化模型的三个适用边界（都实测过，不是猜的）
+---
 
-固定形状 + 定范围量化必然会带来一些"这条模型只在这个范围里有效"的限制。三个
-边界、成因和结论如下。
+## 八、量化模型的三个适用边界
 
-**1. 小棋盘：不是量化的锅，缺一个配置项**
+固定形状 + 定范围量化必然会带来一些「这条模型只在这个范围里有效」的限制。
+
+### 8.1 小棋盘：不是量化的锅，缺一个配置项
 
 `.dlc` / `.tflite` 是**固定 19×19 的图**（输入 `[1,22,19,19]`，内部 reshape 全是
 361）。而 GTP 默认 `nnXLen = boardXSize`，所以 `boardsize 13` 时引擎按 13×13=169
@@ -510,21 +420,21 @@ SM8850 实测：**688 nnEvals/s**（4 线程），是原版 398.9 的 1.73 倍�
 Neural net: SNPE input 'InputMask' expects 361 elements, engine has 169
 ```
 
-**修法是上游自带的 config 项，不用改代码、不用重新导出**：
+**修法是上游自带的 config 项**：
 
 ```ini
 gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘 padding 到 19×19
 ```
 
-实测：加上后 13×13 正常落子（C13 / B13）；`requireExactNNLen` 同时被置 false，
-即允许"棋盘比图小"。KataGo 用 spatial 的 mask（棋盘外的点置 0）表达棋盘大小，
-全局特征里**没有**棋盘尺寸字段，所以 19×19 的图服务小棋盘是设计内行为。
+实测：加上后 13×13 正常落子；`requireExactNNLen` 同时被置 false。
+KataGo 用 spatial 的 mask（棋盘外的点置 0）表达棋盘大小，全局特征里**没有**
+棋盘尺寸字段，所以 19×19 的图服务小棋盘是设计内行为。
 
-**2. 超大棋盘：当前构建是编译期上限 19**
+### 8.2 超大棋盘：当前构建是编译期上限 19
 
 `cpp/game/board.h` 的 `COMPILE_MAX_BOARD_LEN` 默认 19，`Board::MAX_LEN` 取它，
 `NNPos::MAX_BOARD_LEN` 和 `MAX_NN_POLICY_SIZE`（= 面积+1）都从它派生——**全部是
-编译期常量，运行时改不了**。我们的 `build-android.sh` 没有覆盖，所以：
+编译期常量，运行时改不了**。
 
 ```
 ? unacceptable size (Board::MAX_LEN is 19, consider increasing and recompiling)
@@ -532,21 +442,19 @@ gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘
 
 上游为此提供了两个档（`cpp/CMakeLists.txt`）：
 
-| 选项 | 上限 | 官方备注 |
+| 选项 | 上限 | 备注 |
 | --- | --- | --- |
 | 默认 | 19 | — |
-| `-DUSE_BIGGER_BOARDS_EXPENSIVE=1` | **50** | *"will use more memory and slow down KataGo, even when playing on boards of size 19"* |
-| `-DCOMPILE_MAX_BOARD_LEN=N` | N | 手写值，`Board::MAX_LEN` 直接用 |
+| `-DUSE_BIGGER_BOARDS_EXPENSIVE=1` | **50** | 19 路也一起变慢、内存变大 |
+| `-DCOMPILE_MAX_BOARD_LEN=N` | N | 手写值 |
 
-**所以"支持 50 路"的代价是 19 路也一起变慢、内存变大**——这正是它名字里
-`EXPENSIVE` 的意思。实践上应该**编译两份引擎**（19 路标准版 + 50 路大棋盘版），
-按场景选，而不是只出一份 50 路版。
+**所以「支持 50 路」的代价是 19 路也一起变慢、内存变大。** 实践上应该**编译两份引擎**
+（19 路标准版 + 50 路大棋盘版），按场景选。
 
 而且引擎支持 ≠ 能用：大棋盘还需要**对应尺寸的加速图**（19×19 的固定 dlc 装不下
-25×25 的 buffer），以及**针对大棋盘训练的模型**（官方说明：官方网络未为大棋盘
-训练，`should work fine for mildly larger sizes (21,23,25)`）。
+25×25 的 buffer），以及**针对大棋盘训练的模型**。
 
-**棋盘尺寸实测矩阵**（部署的固定 19×19 int8 图 + `20b`）：
+**棋盘尺寸实测矩阵**（固定 19×19 int8 图 + `20b`）：
 
 | boardsize | 无 `gtpForceMaxNNSize` | 加该配置 |
 | --- | --- | --- |
@@ -558,7 +466,7 @@ gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘
 
 即：**任意 ≤19×19 共用一个模型**（padding 进 19×19），>19 才需要重编引擎+重导图。
 
-**3. komi：tap-split 方案下不单独量化（旧方案的 InputGlobal 限制已不适用）**
+### 8.3 komi：tap-split 方案下不单独量化
 
 komi 是归一化输入：`rowGlobal[5] = selfKomi/20`（`fillRowV7`，version 40017 起用
 /20；V3-V6 用 /15），`selfKomi` 先 clamp 到 `±(棋盘面积+1)`。
@@ -602,1480 +510,35 @@ tap-split **没有 `InputGlobal` 输入**，所以旧方案那套「InputGlobal 
 量化台阶 0.011428，最敏感分量 `|W[:,5]| = 3.83` → **1 个台阶 = 0.0596 目**。
 komi 分辨率约 0.06 目，比输入侧的 0.5 目（半整数约束）小一个数量级。
 
-**旧方案的遗留说明**（仅当回到完整图方案时才需要）：InputGlobal 直接量化时，
-量化区间就是 komi 的可用范围，实测 komi ±10 以内可信、超出会饱和；修法是
-`make_calibration.py --global-fill 20`，代价是 komi 分辨率退化到 0.156 目
-（覆盖 ±200 时更差：komi=7.5 会被量化成 7.84，误差 0.34 目）。
-**tap-split 不需要这一步。**
-
 **顺带说明 spatial 侧**：InputSpatial/InputMask 的量化区间是 `0..1`（特征本身
 就归一到这个范围），不受棋盘大小或 komi 影响；小棋盘的差异只体现在 mask 的 0
 更多，仍在区间内。
 
-**旧方案（完整图 / InputGlobal 直接量化）的 komi 范围 ↔ 精度权衡**
-（8 bit 线性量化，255 级，`rowGlobal[5] = komi/20`）。
-**tap-split 不走这条路**，下表仅作历史参考：
-
-| 覆盖范围 | InputGlobal 区间 | 一级代表 | komi 分辨率 | komi=7.5 会被量化成 |
-| --- | --- | --- | --- | --- |
-| komi ±10 | ±0.5 | 0.0039 | 0.078 目 | ≈7.50 |
-| **komi ±20（当前部署）** | ±1.0 | 0.0078 | **0.156 目** | ≈7.50 |
-| komi ±50 | ±2.5 | 0.0196 | 0.39 目 | ≈7.45 |
-| komi ±200 | ±10.0 | 0.0784 | **1.57 目** | **≈7.84（误差 0.34 目）** |
-| komi ±362（引擎 clamp 上限）| ±18.1 | 0.142 | 2.84 目 | ≈6.8~8.5 |
-
-**旧方案结论：覆盖极端 komi 会连带牺牲常规 komi 的精度**——因为量化区间是整条曲线
-共用的，撑到 ±200 时 komi=7.5 会有约 0.34 目的量化误差。所以旧方案下「一份权重通吃」
-不是好方案，应该按用途分：
-
-- **常规对局权重**：`--global-fill 20`（komi 分辨率 0.156 目，几乎无损）；
-- **极端 komi 权重**：`--global-fill 200`（分辨率 1.57 目）——但极端 komi 下胜负
-  早已悬殊，1.57 目的分辨率对决策影响可以忽略；
-- 若两份都嫌麻烦且极端场景要求高精度，该场景直接用**非量化**模型（fp16/float32
-  或 Eigen），int8 本来就是拿精度换速度。
-
-#### 「一份 ±200 的权重日常下 7.5 贴目」实测：会明显变弱，但**不是因为 komi**这个组合值得单独测，因为直觉上"komi 只是差 0.34 目"应该无关紧要，实测却不是：
-
-同一批 12 个留出真实局面（komi 全是 ±7.5），三个 dlc 对比（policy 张量）：
-
-| 权重 | policy KL | max\|Δ\| | **top-1 选点一致** |
-| --- | --- | --- | --- |
-| float32（基准） | — | — | — |
-| **int8，校准 ±20** | 0.0926 | 1.60 | **10/12（83%）** |
-| **int8，校准 ±200** | 0.2975 | 3.24 | **7/12（58%）** |
-
-变差很显著。但隔离实验证明**根因不是 komi 的量化误差**：拿 float32 模型跑同一批
-局面，只把 komi 输入从 7.50 改成 7.84（±200 编码下 7.5 会被量化成的值，误差
-0.34 目），输出几乎不变——**policy KL=0.00028、top-1 一致 12/12**。
-
-真正的原因是**极值校准样本污染了内部激活的量化范围**。为了让 rowGlobal[5] 覆盖
-±10，校准集里那两行"komi=±200"的样本会把网络**下游**激活值撑大一个量级
-（`k200` vs `k20` 的编码跨度比）：
-
-| 张量 | ±20 权重跨度 | ±200 权重跨度 | 比值 |
-| --- | --- | --- | --- |
-| `rconv1/pre/mask` / `rconv1/actv1` | 3.117 | **40.758** | **13.1×** |
-| `rconv2/actv1` | 3.463 | 34.693 | 10.0× |
-| `sv3/b/324` | 2.864 | 23.238 | 8.1× |
-| `valuehead/v/gpsum` | 2225.8 | 15449.3 | 6.9× |
-
-跨度涨 7-13 倍 = 那些张量的量化分辨率掉 7-13 倍，整个网络精度跟着掉。
-
-**所以「一份权重通吃」在 int8 上做不到无损**，两个可行方向：
-
-1. **分两份权重**（推荐）：常规 ±20、极端 ±200，按 komi 切换。两份都 22.6MB，
-   切换成本很低。
-2. **只扩输入、不扩内部**：需要让量化器对输入用指定编码、内部仍自动优化。`snpe-dlc-quant`
-   做不到（`regular` 严格取 min/max 会被极值污染，`enhanced` 又会把极值当噪声裁掉，
-   实测极值只剩内部张量的影响而输入仍停在 ±0.5）；官方路径是
-   `qairt-converter --quantization_overrides` 在**转换阶段**写入输入编码，再配
-   `snpe-dlc-quant --override_params` 保留，需要从 ONNX 重转一遍。
-
-（komi 分辨率=1.57 目时，常规 komi 的 0.34 目误差主要影响**形势判断的绝对值**，
-对**着法选择**影响较小——搜索会用胜率反馈部分抵消，但不如专用权重干净。）
-
-#### 那「只按 7.5 校准」会不会更准？—— 压不下去，而且**朴素真实校准就是最优**
-
-一个自然的想法是"我日常就下 7.5，把窗口收到 ±7.5 应该更准"。**做不到，而且不需要**：
-
-InputGlobal 是 **19 维共用一个量化参数**，而决定窗口宽度的不是 komi 那一维，是
-**索引 18 的 komi parity wave**（`fillRowV7` 里 `rowGlobal[18] = wave`）。实测 62 个
-真实局面逐维统计：
-
-| 维度 | 特征 | min | max |
-| --- | --- | --- | --- |
-| 5 | komi/20 | -0.375 | 0.375 |
-| **18** | **komi parity wave** | **-0.500** | **0.500** |
-| 其余 17 维 | pass/规则/encore 等标志 | 0 | 0 |
-
-wave 是 komi 奇偶性的三角波，komi=7.5（奇棋盘不可和）正好取到 ±0.5。所以：
-
-- `--global-fill 7.5` 实测产出的窗口**仍是 ±0.5**（被 wave 顶住，fill 值比它小，无效）；
-- 强行压到 ±0.375 会**截断 wave**——62/62 个真实样本的元素 18 全部被 clip。
-
-三个窗口在 komi ±7.5 真实局面上的实测（12 个留出样本，policy）：
-
-| InputGlobal 窗口 | komi 覆盖 | komi 分辨率 | policy KL | top-1 一致 |
-| --- | --- | --- | --- | --- |
-| **±0.5（朴素真实校准，不加 `--global-fill`）** | **±10** | **0.078 目** | **0.0778** | **11/12** |
-| ±1.0（`--global-fill 20`）| ±20 | 0.157 目 | 0.0926 | 10/12 |
-| ±10（`--global-fill 200`）| ±200 | 1.57 目 | 0.2975 | 7/12 |
-
-**结论：不加 `--global-fill` 的朴素真实校准就已经是精度最优的日常配置**（窗口被
-wave 自然定在 ±0.5 = komi ±10，分辨率 0.078 目）；加 fill 只是用精度换 komi 范围。
-所以权重的正确分层是：
-
-| 用途 | 做法 | komi 覆盖 | 分辨率 |
-| --- | --- | --- | --- |
-| **日常（推荐默认）** | 真实校准，**不加** `--global-fill` | ±10 | 0.078 目 |
-| 需要稍大 komi | `--global-fill 20` | ±20 | 0.157 目 |
-| 极端 komi | `--global-fill 200` | ±200 | 1.57 目（且内部激活被撑大，见上）|
-
-日常这份**不需要额外动作**，就是 `scripts/quantize_dlc.py --input-list <真实校准>` 的
-输出；我们此前部署的 `20b_int8_k20`（±20）反而是次优的，日常场景应换回朴素真实校准版。
-
-#### 混合精度能同时解决「极端 komi」和「精度」——代价是速度
-
-前面说"一份权重通吃做不到无损"，那是指**纯 int8**。换成**混合精度**就没有这个矛盾了：
-`snpe-dlc-quant` 本身支持 8/16 位（`--act_bitwidth` / `--weights_bitwidth`），实测
-
-```bash
-snpe-dlc-quant --input_dlc 20b_full.dlc --output_dlc 20b_act16.dlc \
-    --input_list <含 komi±200 极值行的校准> --act_bitwidth 16
-```
-
-产出 **权重 int8 + 激活 uFxp_16**，dlc 仍是 22.6MB（权重没变大），而 InputGlobal 变成：
-
-```
-InputGlobal  uFxp_16  min -10.0002  max 9.9998  scale 0.000305
-                     -> komi ±200，分辨率 0.0061 目
-```
-
-**一套权重同时拿到 ±200 的范围和 0.006 目的分辨率** —— 比纯 int8 覆盖 ±200 时的
-1.57 目好 **257 倍**，甚至比纯 int8 覆盖 ±10 时的 0.078 目还好 13 倍。
-
-精度实测（12 个留出真实局面，policy，float32 为基准）：
-
-| 权重 | policy KL | top-1 一致 |
-| --- | --- | --- |
-| 纯 int8，±10 | 0.0778 | 11/12 |
-| 纯 int8，±200 | 0.2975 | 7/12 |
-| **混合：权重 int8 + 激活 uFxp_16（±200）** | **0.0437** | 10/12 |
-
-混合精度不仅解决了 komi 范围，**整体精度还比纯 int8 更好**（KL 0.0437 最低）。
-
-**代价是速度**：同一 20b 权重，**520 nnEval/s**（纯 int8 是 944），即 **-45%**。16 位激活
-在 HTP 上就是更贵。所以合理的用法是按场景选：
-
-| 场景 | 权重 | 速度 | komi |
-| --- | --- | --- | --- |
-| 日常对局 | 纯 int8，朴素真实校准 | 944 | ±10 |
-| **需要极端 komi，可接受较慢** | **混合 act16** | 520 | **±200 @0.006 目** |
-| 极端 komi 且要快 | 纯 int8 + `--global-fill 200` | 944 | ±200 @1.57 目 |
-
-**引擎侧已支持**（`cpp/neuralnet/snpebackend.cpp`）：`uFxp_16` 的编码类型是 TF16（type=11），
-和 fp16 一样是 `elemSize==2`，靠 **`step>0` 区分**——`step>0` 是 16 位定点（`TfN(stepFor0,
-step, 16)`，码空间 0..65535），`step==0` 才是 fp16（`FloatN(16)`）。实测 `stepFor0`
-推导正确（InputGlobal 得 32768、output 得 61901/65535），5 输出绑定正常、落子合理
-（第一手 C19 与 float32 一致）。
-
-**可以直接覆盖 ±362**（引擎自身的 komi clamp 上限 = 棋盘面积+1）：用
-`--global-fill 362` + `--act_bitwidth 16`，得到
-
-```
-InputGlobal  uFxp_16  komi ±362, resolution 0.011 目
-实测 policy KL=0.0433, top-1 10/12   （与 ±200 的 0.0437 持平）
-```
-
-也就是说 **16 位定点一次就能覆盖引擎允许的全部 komi 范围，且精度几乎不损失**
-（0.011 目 vs 只覆盖 ±20 时纯 int8 的 0.156 目还好 14 倍）。速度仍是 520 nnEval/s。
-
-#### 20b 上 tflite/QNN 其实更快——但它的 komi 量化范围有坑
-
-同样 20b，两条后端的历史实测是 **tflite/QNN 1098 nnEval/s > SNPE 944**，所以
-`tflite` 才是 20b 的主力路径。但检查量化参数时发现现有 tflite 模型的
-`InputGlobal` 是 **per-tensor** 单 scale，范围只有：
-
-| 模型 | InputGlobal 量化范围 | 等效 komi |
-| --- | --- | --- |
-| `20b_int8.tflite`（1098 那个）| 0.0 .. 2.00 | **0 .. +40，负 komi 全被截断** |
-| `pool_int8_asym.tflite` | -0.029 .. 1.79 | -0.6 .. +36 |
-
-komi 是 `selfKomi/20` 而 `selfKomi` 是**当前行棋方视角**，白方为负——所以现有
-tflite 模型在白方评估时把 komi 一律截成 0，等价于系统性偏差半个 komi。这是
-速度测试看不出来的（`nnEval/s` 与它无关），必须查量化参数才会暴露。
-
-已试过用真实校准（`--rep-dir` 指向含 komi±362 极值行的 npy）重新量化 20b tflite，
-结果范围仍是 0..2.2 —— 和 SNPE 侧的 `--use_enhanced_quantizer` 同样的毛病：
-**量化器把极值当离群值裁掉了**。所以 tflite 路径要拿到宽 komi 范围，需要
-（a）关掉/绕开那套范围优化，或（b）改用 TFLite 的 **16x8 量化**（16 位激活 +
-8 位权重，官方支持的混合精度方案）。这两条都还没验证，是 tflite 侧的待办。
-
-#### 关键：App 自己的 20b.tflite 用的是「float32 I/O + int8 内部」
-
-沿着 komi 范围问题去查 App 自带的模型，发现它根本不是 int8 I/O：
-
-```
-D:\DS\go\20b.tflite（App 内置，25.4MB）
-  tensor dtypes: INT8×245, INT32×57, FLOAT32×5
-  inputs : swa_model/BiasAdd, swa_model/Reshape_3,
-           swa_model/mask_sum_hw_sqrt, swa_model/inv_mask_sum_hw   ← 全是 FLOAT32
-  output : swa_model/add_93                                        ← FLOAT32
-```
-
-**float32 进、float32 出、中间 int8** —— 这是 TFLite 标准的「全整数量化 + float I/O」。
-对照我们自产的模型（`pool_int8_asym` 输入是 `INT8`）和参考 dlc（4961 个张量全
-`Float_16`、零量化编码，即纯 fp16）：
-
-| 模型 | I/O 精度 | 内部 | komi 范围 |
-| --- | --- | --- | --- |
-| App 内置 `20b.tflite` | **float32** | int8 | **不受限**（根本没量化 I/O）|
-| 我们自产 tflite | int8 | int8 | ±40 且负值被截断 |
-| 参考 `kata1-tf3-*.dlc` | Float_16 | Float_16（纯 fp16）| 不受限 |
-
-**所以 komi 被限制住是我们自己选的 int8-I/O 造成的，不是量化的必然。**
-正确做法是照 App 的样子做 **float32 I/O + int8 内部**：
-
-- komi **完全不受限**（不用 `--global-fill`，也不用 16 位定点）
-- 只在图的入口/出口各做一次 float↔int8 转换，内部仍全 int8，速度基本不损
-- **引擎无需改动**：float I/O 走的就是 `wrapAndAdd` 里 `elemSize==4` 的现成分支
-
-这也说明前面那条 act16（520 nnEval/s、±362）其实是绕远路——正确的解法在
-I/O 类型上，不在激活位宽上。**待办：把 tflite 量化流程改成 float32 I/O**，
-届时一份权重即可覆盖任意 komi 且保持 int8 速度。
-
-**原版 b28 的做法（2026-12-08，直接分析 aki65 v1.23.1 release 的 `kata1-zhizi-b28c512nbt-muonfd2.dlc`）**：
-它是纯 int8（`uFxp_8`），但图里**没有 `InputGlobal`**，输入是
-`transformed_bin_inputs`（空间特征）、`ginputresult`（全局投影结果）、
-`inv_mask_sum_hw` / `mask_sum_hw_sqrt`（mask 标量）。即 `ginputw` 和 mask 归约都在
-**图外**用 float 算好再喂进去，komi 从不进入 8 位量化图。
-
-我们照做了（提交 `14024ca7`：SNPE 后端识别 cTrunk 大小的非标准输入，CPU float 算
-`computeGlobalEmbedding` 再按该层编码量化）。trunk 用 `ginputresult` 输入、头部权重
-从存根读，测试机实测：
-
-| trunk 配置 | HTP vs CPU trunk 相关（komi 7.5）| komi 361 |
-| --- | --- | --- |
-| int8 激活 + ginputresult | 0.75 | 0.72 |
-| **16 位激活 + ginputresult** | **0.996** | **0.998** |
-
-HTP/CPU 的 std 也一致（1.37 vs 1.38），komi 变化两边反应一致。交付里
-`_d16g`（16 位激活）和 `_i8g`（纯 int8，更快但 0.75）就是这一族；存根里注入了
-`ginputw` 权重（nbt 官方文件本身不含这一块）。
-
-**SNPE 侧同样可以做 float I/O（2026-12-07 实验，未定稿）**：
-
-```bash
-qairt-quantizer -i b18_trunk_f32.dlc -o b18_trunk_fio_i8.dlc \
-    -l calmix_dlc.txt --preserve_io_datatype
-```
-
-产物 `snpe-dlc-info` 显示 3 个输入和 trunk 输出都是 `Float_32`、内部 int8
-（多出 Convert 层），komi 从结构上就不受 int8 输入窗口限制。但 V73 测试机上 HTP 与
-CPU 的 trunk 输出相关性仍然很差（komi 7.5 时 corr 0.10，std 3.8 vs 1.4），还不能作为
-交付默认；需要先在 K90 上复测再定。
-
-**16 位激活（`--act_bitwidth 16`）是 V73 上数值对齐的钥匙（2026-12-07 实测）**：
-
-| trunk dlc（V73 HTP vs CPU trunk corr，komi 7.5）| corr | 说明 |
-| --- | --- | --- |
-| int8 默认（`b18_trunk_i8`）| **0.09** | 崩溃 |
-| int8 + mse/cle（`i8b/i8c`）| **0.81 / 0.89** | 有改善但不够 |
-| **16 位激活（`a16`）** | **0.99** | 对齐（max\|diff\| 1.75）|
-| 16 位激活 + fill362（`a16f`，有子局面）| **0.41** | fill 把内部激活撑大、精度掉下来 |
-
-`a16f` 的 InputGlobal 编码 `-18.1..18.1`（komi ±362、分辨率 0.011 目），HTP execute
-9ms，但精度明显低于 `a16`（输出 step 0.06 vs 0.002，差 30 倍）：实测同一局面
-（C4/Q4 后）value 从 CPU 的 25% 胜率飘到 60%，K90 App 上甚至到 92%。
-**交付策略（2026-12-09 定稿）**：默认用 `_d16g`（16 位激活 + ginputresult，komi 不受限，HTP/CPU 0.996）；
-`_i8g` 是同结构的纯 int8（最快，但精度只有 0.75）；`_d16` = a16（komi ±10）、`_d16w` = a16f（极端 komi ±362）
-是旧的 InputGlobal 方案，仅留作对照。四个都在交付目录里；K90 App 上的最终复测待设备上线后进行。
-
-**K90（SM8850/V81）进展与未决问题（2026-12-10）**：
-- 旧 APK（12/8 引擎）加载 `_d16g` 报 `SNPE input layer 'ginputresult' does not match a KataGo
-  export input`——12/8 构建早于 gEmbed 判断逻辑，测试机（12/9 构建）同一模型正常。
-  用 12/9 引擎重打包 APK（同 debug 证书，v1+v2+v3 验签通过）安装成功，App 内
-  初始化正常（HTP skel 加载、cache 生成、`GTP ready`）。
-- 但用户实测**选点乱跳**（单 visit 选点在几个点间晃）。已开文件调试开关
-  （`kt_capture_stderr`、`kt_head_dbg_path`）准备拉 `kt_head.dbg` 做逐段对比
-  （trunk/P1RAW/G1RAW/POL），设备随后掉线，待复测。
-- 待回答的关键问题：**V81 HTP 的 16 位激活数值是否与 CPU 一致**（V73 是 0.996，
-  V81/DSP 版本不同可能有差异）；以及 K90 上单次 trunk execute 曾出现 ~3.4s 的
-  异常慢（旧引擎日志 stage1/execute 计时异常，疑似 CPU 回退或重试），需用新引擎
-  的 `kt_timing.txt` 复核。
-
-另：K90 上本仓库 CLI 二进制 `gtp` 子命令会静默退出（`version` 正常），卡在 K90 的
-运行环境环境变量上，最终以 App 内复验为准。
-
+---
+
+## 九、已验证无收益的方向（不要重试）
+
+| 方向 | 结果 |
+| --- | --- |
+| CLE 开/关 | **逐字节相同**（0.9755），对该图无作用 |
+| 对称激活 schema | 量化器直接失败 |
+| 逐通道 tap 编码 | 量化器报 `Invalid bitwidth: 0`，覆盖格式不支持 |
+| bias_bitwidth 32 | 更差（0.8966） |
+| weights_bitwidth 16 | HTP 对 `conv_spatial` 报 3110；避开后仍更差（0.9849） |
+| act 校准 mse / percentile | 更差（0.8729 / 0.8152） |
+| act 校准 sqnr / entropy | 更差（0.9462 / 0.9388） |
+| tap 输出 16-bit | 与 gpsum16 逐位相同，无可测影响 |
+| 单个 trunk block 16-bit | block 11 只 +0.09 点（0.9764） |
+| 扩大标定集（660 / 1761 局面） | 更差（0.9547 / 0.9414），min-max 下量程被拉宽 |
+| 图内 mish（post-mish tap） | SNPE 把输出名解析成该层的**输入**，无法取到激活后的张量 |
+| 删掉 gpsum 的 ×361 / ÷361 | 图改写数值等价（max\|diff\| 7.6e-6），但量化后反而更差（0.9518 → 0.9216） |
+| 主干单输出 + 引擎 CPU 算头 | 本地验证 +0.022，但设备端三种切点全部低于整图（0.887 / 0.877 / 0.836 vs 0.910） |
+| b60 的 gpsum 归一化 | gpsum 步长从 26.4 降到 1.42（18 倍），但精度反而从 0.8835 降到 0.8771 |
+| b60 全 16-bit / 权重 16-bit | HTP 后端直接拒绝（`UFIXED_POINT_16` 输入 / `conv1` Conv2d 验证失败） |
 
 ---
 
-### 自研量化模型的 v/s（同口径实测）
-
-换算关系：**`v/s = nnEval/s × 复用系数（visits ÷ NN rows）`**——nnEval/s 是硬件
-吞吐，复用系数由棋路决定（同一手内重复子树走 NN 缓存，不产生行）。
-
-同口径（空盘、8 线程、每手 8 秒、10 手，`logSearchInfoForChosenMove=true`、
-去掉 `maxVisits=500` 封顶才能吃到时间预算），自研量化模型（invoke 0.81ms 快图）：
-
-```
-手   时间(s)  visits   NN rows   v/s
- 1   8.008    11948     8863    1492   ← 空盘首手
- 2   8.006    18643     8796    2329
- ...
-10   8.003    26082     8789    3259
-合计 80.05   260166    87898   3250   ← 10 手平均
-rows/s = 1098（与 benchmarknn 的 1099 吻合）   复用 = 2.96
-```
-
-| | 我们（自研量化，1098 rows/s） | 参考权重（1066 rows/s） |
-| --- | --- | --- |
-| 空盘首手 | **~1470 v/s**（复用 1.33，3 次 1435~1501） | 2018 v/s（复用 1.88） |
-| 10 手平均 | **3250 v/s**（复用 2.96） | 3112 v/s（复用 2.92） |
-
-**读法**：硬件 rows/s 1098 > 1066、10 手平均 3250 > 3112，速度达标；**空盘首手
-1470 < 2018 不是 NPU 慢**（rows/s 反而更高），是复用系数掉了——空盘高度对称，
-参考权重的搜索树重复子树多（缓存命中多），量化后策略微变、对称平局被打破，
-重复子树变少。这是棋路/搜索行为差异，同模型同算法下不可比时要先看 rows/s。
-
-### 这 3 倍是怎么追回来的
-
-起点 600 v/s（nnEval/s 也是 600，说明当时完全没有并行），三处改动：
-
-1. **头线程数 4 → 1**（`nnhead.cpp`，commit `0492373b`）
-   `runMutex` 把整段串行，同一时刻只有一个线程在算头，OpenMP 开 4 个线程纯属给自己加栅栏。
-   实测单 NN 线程 599 → 728 evals/s（+21%），多线程 644 → 741（+15%）。
-
-2. **`runMutex` 收窄到「写输入 → invoke → 读输出」**（commit `fc45143a`）
-   头和策略组装只碰 per-thread 的 `outputTensors`/`raw`（`createComputeHandle` 每个
-   NN server 线程各一份，见 `nneval.cpp:675`），移到锁外即可与别的线程的 NPU 推理重叠。
-   多线程 742 → **1070 evals/s（+44%）**，且 `sum-of-per-thread ≈ wall`（之前 5955 vs 742，
-   8 倍差距全在排队）。输出逐位校验不变（`max_abs_diff = 0.0`）。
-   **曾经收窄到只包 Invoke 就挂死 120s，真凶是 `HeadPool::run()` 的单一 job 槽位**
-   （两个线程互相覆盖 `job_`/`remaining_`，`cvDone_` 永远等不到），不是 QNN 并发进 delegate
-   —— 旧注释归因错了，现已给 `HeadPool` 单独加 `concurrentMtx_`。
-
-3. **默认 `numSearchThreads = 8`**（commit `1cbf548c`），与参考 App 对齐，见 `gtp_example.cfg`。
-
-### 剩余瓶颈：`invoke 0.88ms`，已贴近 NPU 算力上限
-
-```
-锁内: input 0.01 + invoke 0.88 + read 0.02 = 0.91ms → 天花板 1099 nnEval/s（实测 1066）
-锁外: head 1.13ms → 5 大核 / 1.13ms ≈ 4425/s，不再是限制
-```
-
-已排除的方向（都实测过，别再试）：
-
-- **QNN delegate 参数**：`htp_performance_mode` 扫 0/1/2/3/5 → invoke 3.23/0.97/**0.91**/0.97/2.58ms，
-  我们默认的 2（SUSTAINED）已是最优；`htp_use_conv_hmx` 0/1、`htp_optimization_strategy` 0/2/3 全平。
-- **NNAPI**：设备是 **Android 16（SDK 36），NNAPI 运行时已被移除**（全系统只剩 11KB 的
-  `libneuralnetworks_packageinfo.so`）。原版的 `StatefulNnApiDelegate` 在这台机器上同样不可用，
-  它的 gtp_logs 显示回退 Eigen CPU——**README 早期"原版走 NNAPI 所以快"的猜测不成立**。
-- **SNPE / `.dlc`**：App 自带的 `kata1-tf3-b11c768*.dlc` 在 `Build` 阶段失败
-  （`No backend could validate Op=... Type=RmsNorm`，三个后端都不认），原版 App 同样失败
-  （其 gtp_logs 的 `No SNPE model created` 就是这个）。主机上只有运行时 `libSNPE.so`，
-  **没有 `snpe-onnx-to-dlc` 转换器**（官方 SDK 需 Qualcomm 账号），造不出新 dlc。
-- **量化**：那份 `20b.tflite` **内部本来就是 int8**（245 个 int8 张量，只有 4 输入 1 输出是
-  float32）。再量化一次权重一个字节不变，只把 I/O 也转成 int8、数值退化到 corr 0.987，收益为零。
-- **批量（batch>1）**：用「只剩 conv1」的图测出 QNN 每次 invoke 的**固定开销只有 0.12ms**，
-  摊 4 行每行省 0.09ms（0.88 → 0.79ms，约 10%），代价却是改图 + 改后端 + 改 batch policy，
-  **不值得**。`NN avg batch size` 实测恒为 1.00093，也印证批量从未发生。
-
-### 自研量化（官网 20b → int8）：1099 evals/s，反超老模型
-
-自己转的 20b int8 全链路跑通后（转换链条见下文），性能演进与对照：
-
-| 阶段 | invoke | nnEval/s | 精度 corr（vs f32 源） |
-| --- | --- | --- | --- |
-| float32 | 2.64 ms | ~364 | — |
-| 只量 CONV 的 int8 | 2.23 ms | — | 0.99691 † |
-| 全算子 int8（对称激活） | 1.41 ms | 663 | 0.99040 |
-| + `htp_use_fold_relu=1`（已默认） | 1.35 ms | 691 | 0.99040 |
-| + 激活改非对称（`symmetric: False`） | 0.95 ms | 943 | 0.99333 ↑ |
-| **+ 满盘走免掩码快图（双模型派发）** | **0.81 ms** | **1099** | 同上（满盘逐位一致） |
-| 参考模型（老 App 的 `20b.tflite`） | 0.88 ms | 1070 | — |
-
-† conv-only 行是早期一次性脚本测得；其余 corr 均可用随仓库的
-`scripts/verify_int8.py m_f32.tflite m_int8.tflite` 原样复现（内置种子输入；
-与旧口径相差 ±0.0015，结论不变）。
-
-**双模型派发**（引擎特性，`cpp/neuralnet/litertbackend.cpp`）：官方导出每块做 43 个
-全张量掩码乘法（老模型一个都没有，这是它剩下的结构性优势），而 **19×19 满盘时
-mask 全为 1，这些乘法全是恒等变换**。引擎启动时若发现同目录 `20b_maskless.tflite`
-（把那 43 个乘法从图里删掉的变体，I/O 张量名与主图一致才启用），每个 eval 前检查
-spatial 第 0 通道是否全非零：满盘 `swap` 到快图，小棋盘留在主图——**`vector::swap`
-O(1)，所有写入点零改动**。实测：19×19 = 0.81ms / **1099**（反超 1070），
-9×9 = 0.96ms 正确回退主图。数值：满盘两图逐位一致（快图就是删掉恒等乘法），
-小棋盘只走主图，完全正确。
-
-**快图怎么造**（一条命令链，产物放主图同目录）：
-1. 在 ONNX 上删掉**所有操作数含 `InputMask` 的 `Mul`**——每个的消费者改接到
-   另一个输入（掩码被广播，删掉后数据流不断），`onnx.checker` 过了再存；
-2. 走与主图完全相同的 `onnx2tf → MLIR 转换 → quantize_tflite.py`（同样的
-   `symmetric: False` recipe），产物命名 `20b_maskless.tflite`；
-3. 张量名/个数必须与主图一致（同源转换天然一致），引擎绑定时还会逐名复核，
-   对不上自动禁用快图。**不要**给它配 `.bin.gz`——头权重仍从主图的 sidecar 读。
-
-**小棋盘要跑起来还需要两个配置**（既有行为，与本特性无关）：NN 缓冲尺寸默认取
-对局尺寸，而图固定 19×19，契约检查会不匹配——config 里加
-`maxBoardSizeForNNBuffer = 19` + `requireMaxBoardSize = false`（`setup.cpp:136-159`）。
-
-**根因（最后一个假设，也是真凶）：激活的 zeroPoint。** 之前的量化 recipe 没写
-`symmetric` 字段，aeq 默认对称方案 → 所有卷积输入/输出 `zp=0`。但 ReLU 后的激活是
-非负数据，对称量化把量程白白浪费一半（精度），更关键的是**它让 QNN/HTP 走了另一条
-int8 卷积内核路径**——实测仅此一项就差 0.40 ms（1.35 → 0.95），而且改成非对称后
-精度同时变好（corr 0.9916 → 0.9939，max_abs 6.32 → 4.37，卷积输入 zp 变成 −128，
-与参考模型形态一致）。权重保持对称（TFLite 双方约定）。修正在
-`scripts/quantize_tflite.py` 的 `symmetric: False`。
-
-**这个发现解释了此前所有矛盾**：
-
-- f32 逐算子 profiling 显示"两边卷积 cycles 相等"——因为 f32/fp16 根本没有 zp 这回事，
-  只有 int8 才踩这个坑；
-- 所有结构假设（节点数、流量、归约改写、删空算子、剪死张量、清动态 shape、
-  relu 挪位置、QNN 各种参数）全部无效——成本不在图结构，在**内核选择**；
-- 精度一直只有 0.96-0.99——对称方案浪费的量程。
-
-**诊断过程中建立的引擎侧成本模型**（供后续参考，均在锁频下实测）：
-
-```
-固定开销（conv1-only 图）             0.12 ms
-合成 10×[256,256,3,3] 卷积链          0.32 ms  → 每卷积 ~22 µs（10.7 TMAC/s，与参考相当）
-43 个掩码乘法（全张量，~3.7µs/个）     0.16 ms   ← 参考模型完全没有掩码乘法（0 个）
-21 个 norm1 bias ADD                   0.04 ms
-44 个 RELU                             0.03 ms
-```
-
-参考模型**不做逐块掩码乘法**（它的掩码张量只喂 1 个卷积；我们 44 个，来自官方
-dumponnx 导出的结构），这是剩下的 ~0.07ms 差距（0.95 vs 0.88）的主要来源——
-QNN 有 `Add_conv`（残差可融）但没有 `Mul_conv`（动态掩码无法融进卷积），
-这部分是**架构性**的，改图改不掉。
-
-**参考模型的量化方式**（对照用，标准 TFLite 流程的教科书形态）：
-
-- float32 输入 ×4、输出 ×1 + 图内 `QUANTIZE×4 / DEQUANTIZE×1`
-  = `tf.lite.TFLiteConverter` 全整数量化的**默认输出**（`optimizations=[DEFAULT]` +
-  `representative_dataset`，不改 `inference_input_type` 就是浮点 I/O）；
-- metadata 只有 `min_runtime_version`（官方转换器写的），无 signatureDef、无动态 shape。
-
-**它快的根源是网络本身不同，不是量化工具**：
-
-| | 参考模型 | 我们（官网 kata1-20b） |
-| --- | --- | --- |
-| 模型名 | `swa_model`（自家 TF 管线） | `g170-b20c256x2-s5303129600-d1228401921` |
-| 参数量 | **24.92 M**（全部活权重，0 死数据） | **23.41 M**（dumponnx 报 23,483,463 ✓） |
-| 3 处全局池化 | **空间金字塔**：MAX_POOL 19→10→5→3→2 + 15×`[64,3,3,64]` 小卷积 | ReduceSum/ReduceMax 直接归约 |
-| norm 位置 | 挂在卷积输出上（bias 折进 conv，relu 落在**常量** MUL 上，全尺寸 ADD 仅 21 个） | 挂在残差流上（42 个全尺寸 ADD） |
-| 切通道 | STRIDED_SLICE 先切 192/64 再做小卷积 | 直接全通道卷积 |
-
-两边描述符却写着同一个名字——**参数量与结构都对不上，根本不是同一个网络**。
-
-**已排除的方向（每条都有实测数据，别再试）**：
-
-- **QNN delegate 参数**：`htp_performance_mode` 0/1/2/3/5、`htp_use_conv_hmx`、
-  `htp_optimization_strategy` 0/2/3、`htp_precision` 0/1/2 全平；只有
-  `htp_use_fold_relu=1` 有效（−4%，已默认）。
-- **阻塞等待**：invoke 期间线程 CPU 时间 = 墙钟（两边都是），不是在等 DSP 返回。
-- **CPU fallback**：181/181 委托、1 分区，QNN 日志开到 level 4 无任何 fallback 字样。
-- **节点数 / 流量 / 量化粒度**：均逐项比对，一致或我们更少。
-- **图结构改写**（每项都验证数值等价后实测）：归约→池化、摘 93 个空 QUANTIZE、
-  死张量 404→311 剪枝、清 173 个动态 `shape_signature`、清 signatureDefs/hasRank、
-  关每次 `AllocateTensors`、norm 折进卷积、relu 从 ADD 挪到 mask-MUL —— **全部无变化**；
-  删 21 个 norm1 bias ADD 只值 0.04 ms；反向插 44 个 `MUL(1.0)+RELU` 对齐老模型形态
-  反而 +0.05 ms（元素级算子在 int8 下本来就便宜）。
-- **QNN tiling 警告**：两边一样多（148 vs 144），不是我们独有的问题。
-- **工具**：QNN `profiling=1` 需要 delegate 没装的 reporter；本机 simpleperf 事件全被禁；
-  QNN CPU 后端 `delegate application failure`——**三条看内部的路都断了**。
-
-### 逐算子 profiling：差距不在卷积，在没被融合的全张量 RELU
-
-上面"三条看内部的路都断了"是当时的状态，后来找到了第四条路——**不需要 Qualcomm 账号**：
-
-**QAIRT（QNN）SDK 社区版有免登录直链**（sherpa 文档给的，1.4 GB，23 MB/s 下完）：
-
-```
-https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.40.0.251030/v2.40.0.251030.zip
-```
-
-包里 QNN 工具、SNPE 工具（含 `snpe-onnx-to-dlc`，补上阶段 3 缺的转换器）、aarch64-android 版
-`qnn-net-run`/`qnn-profile-viewer`、hexagon-v66~v81 skel 全齐。解压到 `D:\DS\tools\qairt\`。
-
-**从 .tflite 到逐算子 cycle 的完整链条**（每一步都踩过坑，脚本在 `D:\DS\tools\qairt\work\`）：
-
-```
-1. int8 tflite → f32        dequant_tflite.py
-   （aeq 出来的 per-channel int8 转不了 onnx；顺带补空 shape 字段——
-     原始 20b.tflite 里就有 shape 缺失的张量，TFLite 容忍但转换器不容忍）
-2. tflite → onnx            tflite2onnx 0.4.1 + 四个补丁
-   · fakeBroadcast 同名 helper 张量撞车 → 每次调用唯一命名（site-packages/op/binary.py）
-   · 无 DIV 支持（opcode 42）→ 加进 TypeMapping
-   · PAD 的 pads 常量被多个 PAD 共享，第二次进来 shape 已被摊平 → 加幂等守卫（op/padding.py）
-   · strided_slice 的 ends 带 TFLite mask 语义（0/22 = "到头"），ONNX 无 mask →
-     按声明的输出形状重建 ends（否则 dim0 切成 [0:0]，形状推断直接失败）
-   —— QAIRT Windows 包的 tflite 前端根本不能用：它继承 relay 前端，要 tvm_runtime.dll，
-     而这个包只带了 Linux 的 libtvm.so（45 MB），没带 Windows dll
-3. onnx → QNN                qnn-onnx-converter（ONNX 前端不 import tvm）
-   → model.cpp + model.bin（tar，内含 *.raw 权重）
-4. 编 aarch64-android 模型库  build_model_so.py
-   （qnn-model-lib-generator 在 Windows 上写死 is_available()=Linux 且用 `export`，
-     直接用 NDK clang 手动复刻 Android.mk：4 个 cpp + 每个 .raw 用
-     llvm-objcopy -I binary 转 .o——输入路径必须是 obj/binary/X.raw，
-     符号名 _binary_obj_binary_X_raw_start 才和生成的 cpp 对得上）
-5. 设备上跑                 qnn-net-run --profiling_level detailed
-   · skel 必须是 **v73**（SM8550 = 8 Gen 2 = Hexagon V73，不是 V75！用错直接 Device Creation failure）
-   · qnn-profile-viewer → CSV（含每个 OpId 的 CYCLES 硬件计数器）
-```
-
-**结论（每模型 20 次推理，取硬件 cycle 计数）**：
-
-| | 我们 | 老模型 |
-| --- | --- | --- |
-| **卷积（含融合块）总 cycles** | **3.01 M** | **2.96 M** ← 差 1.6%，**卷积没问题** |
-| 独立 RELU | **1.93 M**（48 个，均 40K） | 1.22 M（86 个，均 **14K**） |
-| **≥50K cycle 的独立元素级算子** | **25 个 = 2.13 M** | **8 个 = 0.53 M** |
-| 总 cycles | **6.23 M** | **4.97 M**（我们 +25%） |
-
-**差距几乎全部来自"没被融合的全张量元素级算子"**（2.13M − 0.53M = 1.60M ≈ 总差 1.26M），
-卷积贡献 ≈ 0。**这修正了本文档早先"我们的卷积内核慢 1.75 倍"的错误归因**——那是用
-"invoke 减去估算的元素级开销"倒推的，把元素级的成本错记到了卷积头上。
-
-**根因是结构**：看老模型的算子名就明白——`swa_model_add_36_Conv2D_64_mul_49_add_36_ReadVariableOp1`
-是 QNN 融合出的一个块（add+conv+mul+add 同一内核）。它的 norm 是
-`CONV → MUL(scale)+RELU`，relu 紧贴卷积 → 融进去；我们的 norm1 是
-`残差 → ADD(bias)+RELU → MUL(mask) → CONV`，**relu 前面是 ADD、后面隔着 mask-MUL，
-两边都接不上，QNN 只能单开内核**——每个 ≈92K cycle（19×19×256 = 92416 元素 ≈ 1 cycle/元素，
-整张量读写一遍）。这与引擎里的观测吻合：图准备日志 `q::ReluMinMax` 被切 **107 次**，老模型 **0 次**。
-
-注意本实验是 **f32**（per-channel int8 转不了 onnx，只能反量化后比），引擎跑的是 int8——
-int8 下 RELU 更便宜（引擎里 `fold_relu` 只省 4% 就是这个原因）。
-**这个 f32 实验后来被引擎侧的 int8 诊断取代了**：真正的差距根因是激活量化用了对称
-方案（zp=0）导致 HTP 走慢内核，见上文「自研量化」一节——f32/fp16 没有 zp 概念，
-所以这个实验永远看不到真凶，留着是为了说明"结构假设为什么全部扑空"。
-
-**测量方法上的坑（重要）**：安卓默认 `walt` 调度器 + DVFS + 热降频，**不锁频的 benchmark 没有参考价值**
-—— 同一二进制、同一配置连跑三次能差 2 倍（实测 192/192/234 evals/s，另有 186 vs 361 的更夸张情况）。
-锁频脚本和 cycles/eval 定位法记在 skill `android-npu-tflite-delegate`。
-
-
----
-
-### 模型转换与量化工具（`.tflite` / `.dlc` 的产出方）
-
-引擎只读转换好的模型，不做转换。两条路线的产出工具都是官方公开的，**不需要任何账号**：
-
-| 产物 | 工具 | 许可 | 平台 | 获取 |
-| --- | --- | --- | --- | --- |
-| `.tflite`（int8） | **AI Edge Quantizer**（旧名，官方已改名 **LiteRT Quantizer**） | Apache-2.0 | Linux / Windows / macOS | `pip install ai-edge-quantizer`，或 [`google-ai-edge/ai-edge-quantizer`](https://github.com/google-ai-edge/ai-edge-quantizer) |
-| `.dlc`（float32） | QAIRT 的 `snpe-tflite-to-dlc` | 高通专有 | 仅 Linux x86_64 | 见下方直链 |
-| `.dlc`（int8） | QAIRT 的 `snpe-dlc-quantize`（上一步产出 float dlc 后再量化） | 高通专有 | 仅 Linux x86_64 | 同上 |
-
-QAIRT 直链（Qualcomm 官方 softwarecenter，**匿名可下**，已验证返回 `PK\x03\x04`）：
-
-```
-https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.47.0.260601/v2.47.0.260601.zip
-```
-
-用 `scripts/fetch-quant-tools.sh` 一并拉取。配套还有官方 [AIMET](https://github.com/quic/aimet)（量化感知训练）与 [QIDK](https://github.com/qualcomm/qidk)（示例，含把 SDK 打成镜像的 `qairt_docker`）。
-
-三条硬约束：
-
-1. **版本必须对齐**。`.tflite` 的 flatbuffer 里烧着编译时的 SDK 版本（`Context binary SDK version: 2.47.0`），
-   运行期 TFLite 与 QNN 主版本不一致会告警甚至编译失败。换 QAIRT 大版本前先确认模型的版本号。
-2. **平台**。QAIRT 转换器只有 Linux x86_64，Windows 需 WSL/虚拟机；AI Edge Quantizer 是纯 Python，各平台通用。
-3. **顺序**。`snpe-tflite-to-dlc` 不吃量化过的 `.tflite`，输入必须是 float32 的 tflite 或 onnx；
-   所以 `.dlc` 路线的链条是 `onnx/float32 tflite → .dlc → snpe-dlc-quantize`。
-
-### 官方权重 → `.tflite` 的完整链条（已跑通）
-
-四步，除权重外全是官方公开工具，无需账号：
-
-```bash
-# 1. 权重：katagotraining.org 直链，匿名可下（HEAD 会 302，直接 GET）
-curl -L -o m.bin.gz https://media.katagotraining.org/uploaded/networks/models/kata1/<name>.bin.gz
-#    架构清单与各尺寸最新权重：https://katagotraining.org/networks/
-
-# 2. .bin.gz → ONNX（--model 也可直接吃 .bin.gz 的同一套参数）
-#    -skip-scale8 必加，见下方「scale8 陷阱」
-katago dumponnx -model m.bin.gz -out m.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
-
-# 3. ONNX → float32 TFLite。两段式，不能一步到位：
-#    (a) onnx2tf 产出的是 saved_model（-o 是目录不是文件）
-python -m onnx2tf -i m.onnx -o sm/
-#    (b) 再用 TF 的转换器出 .tflite，且必须 experimental_new_converter=True
-#        —— 默认（非 MLIR）路径产出的 conv 权重布局是反的，TFLite 按
-#        [out,in,kh,kw] 读成 [out,kh,kw,in]，Prepare 时报
-#          conv.cc: input_channel % filter_input_channel != 0 (1 != 0)
-#        这个错在 onnx2tf 和 TF 内置量化两条路上都出现过，MLIR 路径没有。
-python - <<'EOF'
-import tensorflow as tf
-c = tf.lite.TFLiteConverter.from_saved_model("sm")
-c.experimental_new_converter = True          # MLIR，必须
-c.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
-open("m_f32.tflite", "wb").write(c.convert())
-EOF
-
-# 4+5. int8 量化 + 设备可读化。一个脚本搞定（见 scripts/quantize_tflite.py）：
-python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite
-```
-
-这一步默认用**合成校准数据**（够用来收敛 min/max 区间）。要精度就用真实局面：
-引擎带 `KATAGO_DUMP_INPUTS=<dir>` 跑几手棋会把喂给模型的输入原样转储，再用
-`scripts/make_calibration.py` 切成校准/留出测试两套，`--rep-dir` 指过去即可：
-
-```bash
-KATAGO_DUMP_INPUTS=/data/local/tmp/cal ./libkatago.so gtp -model m.bin.gz -config gtp.cfg
-adb pull /data/local/tmp/cal ./cal
-python scripts/make_calibration.py --dump ./cal --out ./calib --holdout 12
-python scripts/quantize_tflite.py m_f32.tflite m_int8.tflite --rep-dir ./calib
-```
-
-（注意 tflite 侧**纯真实局面**校准可能产生 scale≈4e-12 的病态张量导致 delegate
-崩溃，需要掺少量合成样本兜底——详见「真实局面校准」一节的教训 3。）
-
-**量化完立刻验证**（`scripts/verify_int8.py`，随仓库提供；它同时证明文件能加载——
-aeq 外部缓冲那个 bug 在 PC 上能跑、只有手机上炸）：
-
-```bash
-python scripts/verify_int8.py m_f32.tflite m_int8.tflite
-# 预期：int8 RUN OK + corr≈0.993（非对称激活）
-# 同一脚本实测的两个锚点：对称激活 corr 0.99040 / 非对称 corr 0.99333
-```
-
-**最后一步：生成存根 sidecar（没有它引擎不会走加速路径）**（`scripts/make_stub.py`）：
-
-```bash
-python scripts/make_stub.py m.bin.gz m_int8.bin.gz    # 官方完整权重 → 与 m_int8.tflite 配对的存根
-```
-
-为什么必须有这一步：引擎按"`.bin.gz` 是真权重还是存根"分派——**真权重优先走 Eigen CPU**
-（`hybridbackend.cpp`，v1.18.2 起真权重压过兄弟加速文件），所以**不能**把官方 83MB 的
-完整文件直接当 `-model` 传。加速路径（`.tflite`/`.dlc`）要的是存根：**描述符 + 头权重，
-主干剥掉**（主干本体就在 `.tflite` 里）。量化只改 `.tflite`，存根从头到尾不被碰。
-
-文件格式（`desc.cpp` / `nnhead.cpp`，gzip 内是"文本行 + 二进制浮点块"交替）：
-
-```
-<头>        name / version / in通道 / global通道 / "trunk" / 块数 / 5 个主干维度
-conv1...    主干卷积块（~93MB 大头，剥掉的就是这段）
-ginputw     全局输入权重 + trunk/norm（CPU 补算头要用的主干归一化统计，保留）
-trunk/actv / policyhead / valuehead   头权重（保留，一直到文件尾）
-```
-
-工具产出 = **重写版本号为 10008 的头 + 官方的 ginputw 块 + 官方 `trunk/norm` 起到文件尾**。
-**验收方式**：对官方 `kata1-b20c256x2-s5303129600-d1228401921.bin.gz` 生成的存根，
-解压后与 BadukAI 出厂的 `20b.bin.gz` **逐字节一致**（md5 `d5b9dc21...`，269061 B）。
-（注意 `@BIN@` 标记后**不跟换行**、floats 块以 `\n` 结尾——必须按字节匹配，按行读会把
-二进制当文本，`nnhead.cpp:30` 的注释专门强调了这点。）
-
-**第 4 步的六个坑（`scripts/quantize_tflite.py` 已全部处理，自己写时逐条对）**：
-
-1. **`ai-edge-quantizer` 没有 CLI**，`python -m ai_edge_quantizer` 直接
-   `No module named ai_edge_quantizer.__main__`。只能用 Python API
-   （`Quantizer` + `RecipeManager.add_quantization_config`）。
-
-2. **必须给 recipe 加 `skip_checks=True`**，否则默认策略的精确配置匹配会拒绝
-   （`ValueError: ... was not found in the policy`）。另外 `algorithm_key` 要用
-   `AlgorithmName.MIN_MAX_UNIFORM_QUANT.value` 枚举值，传字符串 `'SRQ'`/`'MIN_MAX_UNIFORM_QUANT'`
-   都会 `not a valid AlgorithmName`。
-
-3. **模型必须有 SignatureDef**，`calibrate()` 靠 signature key 定位子图。`onnx2tf` 的
-   `-osd` 在这个版本不生效（产出仍是 `{}`）；走上面 (b) 的 TF 转换器会自动带上
-   `serving_default`。若手上的模型没有（比如原版那份 `20b.tflite`），要先用
-   `SignatureDefT`/`TensorMapT` 手工补一个再量化。校准还得把 XNNPack 关掉
-   （calibrator 硬编码 `use_xnnpack=True`，而 XNNPack 处理不了这张图的动态 batch）。
-
-4. **【最关键】量化完的文件设备上跑不起来**：
-   ```
-   ERROR: Input tensor 88 lacks data
-   Uncaught exception: TFLite: TfLiteInterpreterInvoke 失败
-   ```
-   aeq（`ai_edge_litert` schema）把大权重的 `Buffer` **写到了 flatbuffer 外面**——
-   `field0=data` 缺失，改用 `field1=offset(u64)` + `field2=size(u64)` 指向文件末尾
-   （buffer 86 实测 `offset=23848144, size=4864`，`23848144+4864=23897008 ≤ 文件长`）。
-   而**设备上的 TFLite 2.16.1 是老 schema（`field0=data, field1=size(u32)`），只读 field0**，
-   读到空 → 每个 conv 权重都加载不到。
-   **修法**：读回模型，把 `offset/size` 指的字节搬进 `b.data`，清零 `offset/size`，
-   再 `write_model`。验证方法是原始字节解析该 buffer 的 vtable——
-   坏的形如 `slots=[0,12,4]`（data 缺失），好的是 `slots=[4]`（data 在 field0）。
-   这一步 `quantize_tflite.py` 会自动做，**改完不验证等于没改**。
-
-5. **量化范围直接决定 invoke 快慢，别只量 CONV**（`quantize_tflite.py` 的 recipe 已覆盖全算子）。
-   只量化 `CONV_2D/FC` 时，`ADD/MUL/CONCAT` 留在 float32、每个边界插一对 Q/DQ——
-   20b 主干上多出约 95 个节点。同机实测：
-
-   | recipe | invoke | 精度（主干输出 vs float32 源） |
-   | --- | --- | --- |
-   | 不量化（float32） | 2.64 ms | — |
-   | 只量 CONV | 2.23 ms | corr **0.99691**，mean_abs 0.078 |
-   | **全算子** | **1.41 ms** | corr **0.99040**，mean_abs 0.137 |
-   | 全算子 + `htp_use_fold_relu=1`（引擎已默认） | **1.35 ms** | 同上 |
-   | 全算子 + 激活非对称（`symmetric: False`，见第 6 坑） | **0.95 ms** | corr **0.99333**，mean_abs 0.114 |
-   | 参考模型（全 int8） | 0.88 ms | — |
-
-   **全算子快 1.58 倍，代价是 corr 掉 0.006。** 参考模型本身就是全 int8，所以这个量级
-   应该可接受；要更准就用 `--rep-dir` 喂真实局面（脚本默认只用 24 个合成样本）。
-
-   例外：**`SQRT/DIV/SUM/MEAN` 必须留在 float**，TFLite 的 SQRT 内核没有 int8 路径，
-   强行量化会在 `Prepare` 阶段报 `Node number 2 (SQRT) failed to prepare`。
-   这几个是标量归约，参考模型本来也是在图外算的，留 float 只多几对 Q/DQ。
-
-6. **【单项提速最多，0.40 ms】激活必须写 `"symmetric": False`（非对称）**：
-   `activation_tensor_config` 不写 `symmetric` 字段时 aeq 默认**对称**方案，
-   所有卷积输入/输出 `zp=0`。ReLU 后的激活是非负数据，对称量化浪费一半量程
-   （精度），更要命的是 **zp=0 会让 QNN/HTP 走另一条更慢的 int8 卷积内核**。
-   同一模型只改这一行：
-
-   | 激活方案 | 卷积输入 zp | invoke | 精度 corr |
-   | --- | --- | --- | --- |
-   | 对称（aeq 默认） | 0 | 1.35 ms | 0.99040 |
-   | **非对称（`symmetric: False`）** | −128 | **0.95 ms** | **0.99333** ↑ |
-
-   （corr 用 `scripts/verify_int8.py` 实测，与教程里的验证命令同一套输入。）
-
-   权重保持 `symmetric: True`（TFLite 双方约定：权重对称、激活非对称）。
-   **验收判据**：量化后 dump 卷积输入的 `zeroPoint`，应与参考模型一致是 **−128**
-   而不是 0。这条也是"为什么所有结构假设（节点数/流量/删空算子/挪 relu/QNN 参数）
-   全部扑空"的答案——f32/fp16 没有 zeroPoint 概念，只有 int8 才踩这个坑，
-   成本在**内核选择**而不在图结构。
-
-**`dumponnx` 的两种获取**：
-
-- 上游 release 直接下，选带 **ONNX 后端**的包（`USE_ONNX_BACKEND` 才编了导出器）：
-  `katago-v1.18.1-onnx-openvino2026.2.1-windows-x64.zip`、`katago-v1.18.1-onnx1.24.4-directml-windows-x64.zip`。
-  **v1.18.2 起只发 CUDA 包，没有 ONNX 后端** —— 换版本前先 `gh release view <tag>` 看资产名。
-  注意 CUDA 包**不能**替代：`USE_CUDA_BACKEND` 不满足 `dumponnx` 的编译守卫。
-- 自己编（不想要 ONNX Runtime 时）：`-DUSE_ONNX_EXPORT=ON -DONNX_EXPORT_PROTOBUF_ROOT=<protobuf 前缀>`。
-  只编导出器、不编执行后端，但要 protobuf ≥3.21（`protoc` + `libprotobuf`）和 zlib。
-  MSVC 下另需 `/utf-8`（已加进 CMake），否则中文注释被按 GBK 解码会炸出一串假语法错误。
-
-Python 依赖（第 3、4 步）：`tensorflow` `tf-keras` `onnx` `onnx2tf` `ai-edge-quantizer`。
-`onnx2tf` 缺 `tf_keras` 会直接 `ModuleNotFoundError`，装 `tf-keras`。
-
-**已验证版本**（2026-11，Windows 实测跑通；aeq 官方已改名弃用、API 会漂，
-换版本后**必须**按第 6 坑的判据回归——量化完 dump 卷积输入 `zeroPoint` 应为 −128）：
-
-```
-ai-edge-quantizer 0.10.1    ai-edge-litert 2.3.0
-tensorflow 2.21.0           onnx2tf 1.28.8
-onnx 1.23.2                 numpy 2.4.6        flatbuffers 25.12.19
-```
-
-**`--rep-dir` 的真实标定数据怎么来**：引擎有 `KATAGO_INPUT_DUMP=<path>` 环境变量，
-跑一局/一次基准后落盘的是 `int[3] 头(symmetric, nSpatial, nGlobal) + spatial floats
-+ global floats` 的裸二进制，**不是 npy**——要自己按图输入名切成 `.npy` 放进目录
-（`InputSpatial` 重排成 `[1,19,19,22]`、`InputGlobal` `[1,19]`，`InputMask` =
-spatial 第 0 通道；脚本按输入名大小写不敏感子串匹配 `.npy`）。默认的 24 个合成
-样本已够 corr 0.994，只在要榨最后一点精度时才需要走这条路。
-
-**scale8 陷阱（拆分式链路必加 `-skip-scale8`，否则差 8 倍）**：
-
-`dumponnx` 默认调 `applyScale8ToReduceActivations()`（`desc.cpp:355`），把整网重参数化成
-「激活÷8」的等价形式供 CUDA 内核用；`eigenbackend` **不调它**，`nnhead` 又从 `.bin.gz` 读
-**未变换**的头权重。两边尺度不一致 → 主干÷8、头不变。
-
-| 判据 | 加了 `-skip-scale8` | 没加 |
-| --- | --- | --- |
-| 主干输出范围 | `-32.2 .. 25.7` | `-4.0 .. 3.2`（正好 ÷8） |
-| 过 `bnRelu` 后 vs Eigen | **cos=1.000000** maxdiff=0.0001 | cos=0.967 maxdiff=20.6 |
-
-调用点只有 `dumponnx.cpp:123` 和 `cudaandrocmbackend.inc:4653`；`-skip-scale8` 时日志会打
-`scale8Applied=false`，**看到 `true` 就是错的**。转换前先用这条判据自检，别等跑完棋才发现。
-
-### SNPE 后端：运行库与已验证的调用序列
-
-**运行库有两份，差别很大**：
-
-| 来源 | 大小 | 实测 |
-| --- | --- | --- |
-| 设备 `/vendor/lib64/libSNPE.so` | 11 MB（精简版） | `Snpe_DlContainer_Open` **段错误** ✗ |
-| 高通 SNPE SDK 自带 `libSNPE.so` | 27.5 MB（完整版） | 正常，31/32 符号 ✓ |
-
-引擎按裸名 `dlopen("libSNPE.so")`，所以谁在前取决于 `LD_LIBRARY_PATH`。
-**必须让完整版在前**，否则一调 `DlContainer_Open` 就崩。
-
-**调用约定已用探针验证**（`Snpe_Util_IsRuntimeAvailable` 返回
-`cpu=yes gpu=yes dsp=yes aip=no`）—— 这一条同时证明了枚举值（`kRuntimeDsp = 3`）
-和函数签名都是对的，因为签名错了会直接崩或读到垃圾。探针在 `D:/DS/_tensors/snpe_probe.cpp`。
-
-**可用的调用序列**（逐步跑通）：
-
-```
-DlContainer_Open(dlc) -> SNPEBuilder_Create -> RuntimeList(dsp,gpu,cpu)
--> SNPEBuilder_SetRuntimeProcessorOrder -> SetPerformanceProfile -> Build
--> SNPE_SNPE_GetInput/OutputTensorNames -> SNPE_ExecuteUserBuffers
-```
-
-用户缓冲走 **量化 UserBufferMap**（`UserBufferMap_Create` → `Util_CreateUserBuffer` →
-`UserBufferMap_Add`），输入侧按每层的 TF-N 编码（`TfN_GetMin` / `GetQuantizedStepSize`）
-做 float→定点转换，输出侧反向还原。这与反汇编 `0x11ac24–0x11ade0` 的调用序列一致。
-（此前探针阶段误判"该库没有 `Snpe_UserBufferMap_*`"，实际 `llvm-nm -D libSNPE.so` 已确认全部导出，已更正。）
-
-**这份库缺的符号**：`Snpe_SNPEBuilder_Save`（缓存落盘这条路走不通，不影响推理）。
-`Snpe_SNPEBuilder_ValidateCache` 只在完整版里有。
-
-**已打通：`.dlc` 可被 SNPE 正常加载，且推理走 DSP。**
-
-`.dlc` 文件本身**不是** zip/gzip 等归档（头部是 `axgoJupdj905cbks...`，无 `PK` 魔码，
-内容高熵），但**它确实是合法的 SNPE 容器**——之前 `DlContainer_Open` 返回 NULL 的根因
-**不是文件格式，而是缺少 DSP 运行环境**。SNPE 打开容器需要与 Hexagon DSP 侧 skel 库
-握手，环境不全就失败。
-
-**关键：必须带 `hexagon` 目录的 DSP 环境**（App 的 `hexagon/` 里是各版本
-`libSnpeHtpV<NN>Skel.so`、`libQnnHtpV<NN>Skel.so`）：
-
-```sh
-export LD_LIBRARY_PATH="<lib_dir>:<hexagon_dir>:/vendor/lib64:/system/vendor/lib64"
-export ADSP_LIBRARY_PATH="<lib_dir>;<hexagon_dir>;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp"
-```
-
-**实测证据（小米 13 Pro / SM8550 / Hexagon v73）**：
-
-- 引擎启动即打印 `use SNPE on DSP`；DSP 侧加载 `libSnpeHtpV73Skel.so`（`snpe_2_51_0`）。
-- `strace` 抓到引擎**真的打开了同名 `.dlc`**：
-  `openat(AT_FDCWD, ".../kata1-tf3-b11c768-s12002M-d6304M.dlc", O_RDONLY) = 4`
-- 模型加载成功：`Loaded model .../kata1-tf3-b11c768-s12002M-d6304M.bin.gz`，
-  `Model name: kata1-tf3-b11c768-s12002M-d6304M`。
-- `genmove_analyze b` 返回完整分析（visits / winrate / utility / PV），`play D17`。
-
-**启动方式**（与 App 一致，`libkatago.so` 直接当可执行文件跑）：
-
-```sh
-libkatago.so gtp -model <stub.bin.gz> -config <gtp.cfg>
-```
-
-`.bin.gz` 是**元数据存根**（解压后约 109 字节，含模型名与 `40017 / 22 / 19 / 2 / 3 / 6 / 1`），
-引擎读它后按**同名**去找 `.dlc` 本体——两者必须配套、同目录同名。
-
-> 注：以上验证用的是参考引擎（App 内 `libkatago.so`，md5 `15c7f32d...`）。
-
-### SNPE 运行时顺序：默认必须 DSP-only（2026-12-07 实测）
-
-`{DSP,GPU,CPU}` 的运行时列表在 V73 测试机上会让 SNPE 把图的一部分静默分给 GPU，
-而 GPU 的 int8 user buffer 输出路径是坏的：
-
-| 运行时 | split trunk 输出（138624 字节）|
-| --- | --- |
-| `{DSP,GPU,CPU}`（旧默认） | **全 0** |
-| GPU only | 常数 / 全 0 |
-| DSP only | 正常非零（std 2.10，热 execute ≈ 4.5ms）|
-
-同一个 `_dsplit.dlc` 用 Qualcomm 的 `snpe-net-run --userbuffer_tf8` 在 DSP 上输出正确
-（与 Float 路径数值一致），所以 dlc 与 HTP 都没问题，是运行时列表导致的静默回落。
-默认已改为 DSP-only（`KATA_SNPE_RUNTIMES=2` 之外仍可覆盖；`KATAGO_SNPE_CPU=1` 保持纯 CPU）。
-
-顺带 A/B 过另外两处与原版引擎的差异，均**不影响** V73 上的 trunk 数值（相关都停在
-0.808）：`SetCacheCompatibilityMode` 单次 vs 两次（`KATAGO_SNPE_SINGLE_CACHE_COMPAT=1`），
-以及 `SetAcceleratedInit` 调用与否。后者仍保持默认不调用（它会留下错误 1700，原版也不调）。
-
-### 自产 `.dlc` 与本仓库 SNPE 后端（阶段 3，端到端已跑通）
-
-**自产 dlc 的转换链**（`qairt-converter` 是 Python 脚本，`PYTHONPATH=<sdk>/lib/python`）：
-
-```bash
-# 1. 去掉输出端的 Identity（5 个纯透传节点；opset20 下 qairt-converter 报
-#    "Identity: unsupported version"，而带 ReduceSum 的完整模型不能降 opset——
-#    ReduceSum 要 ≥13、MaxPool 只注册到 12，两边冲突，所以只删节点不改版本）
-# 2. 三个输入都有动态 batch 维，必须用 -s 逐个给死，否则报
-#    "Missing command line inputs for dynamic inputs"
-qairt-converter -i 20b_full_noid.onnx -o 20b_full.dlc \
-    -s InputSpatial 1,22,19,19 -s InputGlobal 1,19,1,1 -s InputMask 1,1,19,19
-# 产物 89.8MB，ZIP 未加密（参考 App 的 dlc 是 XOR 加密的，我们不再解密——
-# 引擎遇到非 ZIP 头会直接报"这是别家的加密 dlc"）
-```
-
-**配套存根是 8 字段纯元数据**（与拆分式 `.tflite` 的存根不同，SNPE 路径不需要头权重）：
-
-```
-name / version / inCh / globCh / valueCh / scoreCh / policyCh / ownershipCh
-g170-b20c256x2-s5303129600-d1228401921
-40017 / 22 / 19 / 3 / 4 / 1 / 1
-```
-
-**本仓库 snpebackend 的修正清单**（全部对照 QAIRT SDK 的 `include/SNPE` 头逐个核过）：
-
-| 问题 | 修正 |
-| --- | --- |
-| `kRuntimeDsp=3` 是错的 | A/B 实测：3 → SNPE 目标 `GPU16_A740`（GPU fp16），**2 才是 DSP**（目标变 `HTP_V73_SM8550_8MB`） |
-| `GetInputTensorNames` 绑成出参 | 原型是**直接返回 StringList**，计数用 `StringListSize` |
-| `GetInputOutputBufferAttributes` 绑成数组出参 | 原型是**按张量名取单个 attrs** |
-| `ExecuteUserBuffers` 多了 batch 参数 | 原型 3 参、`Snpe_ErrorCode_t` 返回（0=成功，按 bool 读会把成功当失败） |
-| `UtilCreateUserBuffer` 参数全错 | 原型 `(buffer, bytes, strides, encoding)`——**包装调用方自己的数组**，名字属于 `UserBufferMap_Add`；strides 不能为 null |
-| `TensorShape_CreateDimsSize` 维度是 `size_t*` | 按 `int*` 传会被读成垃圾维度 → CreateUserBuffer 返回空 |
-| 输出层硬编码参考模型的 3 个名字 | 默认**不设 SetOutputLayers**（用 dlc 自己声明的输出），`KATAGO_SNPE_OUTPUT_LAYERS=a,b,c` 可覆盖 |
-| XOR 解密 | **移除**（只保留 ZIP 魔数检查，非 ZIP 报"别家加密 dlc"） |
-| 输出打包 | 按**元素数**识别 policy/pass/value/score/ownership（与 litert 的 packRaw 同策略，顺序无关） |
-
-**端到端验证**（真机，自产 dlc + 元数据存根）：Build OK → 输入绑定
-（`InputMask=361 / InputSpatial=7942 / InputGlobal=19`）→ Execute → 打包 →
-**GTP 正常落子**（`genmove` 返回 D16/Q4/R17...）。
-
-**DSP 已打通（根因：`ADSP_LIBRARY_PATH` 必须只有一个目录）**：
-
-```
-remote_handle_open_domain: dynamic loading failed for
-file:///libSnpeHtpV73Skel.so?snpe_2_51_0_skel_handle_invoke&_modver=1.0&_dom=cdsp
-(dlerror Undefined symbol "snpe_2_51_0_skel_handle_invoke_uri")
-```
-
-用参考引擎做**环境交叉实验**（同一二进制、同一模型，只变这一个环境变量），
-五组对照钉死了规律——**是条目数量，不是内容**：
-
-| `ADSP_LIBRARY_PATH` 的值 | 结果 |
-| --- | --- |
-| `…/files/app/hexagon`（单条目） | ✅ skel 打开、`use SNPE on DSP`、落子 |
-| `hexagon:;/system/…`（我们引擎拼出的值，含分号） | ❌ Undefined symbol |
-| `hexagon:/system/lib/rfsa/adsp`（冒号+一个系统目录） | ❌ Undefined symbol |
-| `hexagon:/data/local/tmp/空目录`（**空目录也挂**） | ❌ Undefined symbol |
-| `dir1:dir2`（两个都是真 skel 目录） | ❌ Undefined symbol |
-
-连**空的第二个条目**都会让 DSP 侧"文件打开成功但符号解析为 undefined"——loader
-不报真实原因。修复（`snpebackend.cpp` 的 `ensureAdspLibraryPath`）：**候选目录只取
-第一个存在的（永远单条目）、绝不追加原值**；无候选时把原值裁成第一段。
-进入时的毒值 `;/system/lib/rfsa/adsp;…`（带前导分号）由进程更早的代码写入，
-打印在 `incoming ADSP_LIBRARY_PATH` 一行里留作证据。
-
-修复后：`SNPEBuilder Runtime - 2`（DSP）、**568 个算子全部 `runtime=DSP` 验证通过**
-（CPU=0）、Build OK、GTP 落子 ✓。
-
-**当前速度与下一步**：上面的 DSP 已跑在 **int8 量化 dlc** 上，**463 nnEval/s**
-（10 手搜索日志 rows/s 稳定 456-467；float 版是 274，QNN int8 是 1098）。
-量化链（全部在 PC 上用 SDK 工具完成，产物是未加密 dlc）：
-
-```bash
-# 1) 校准数据：InputMask(361)/InputSpatial(7942)/InputGlobal(19) 三个 raw float，
-#    input_list 每行一个样本、顺序 = SNPE 输入序（Mask, Spatial, Global）
-# 2) 量化。注意：snpe-dlc-quant 直接量化出来的 dlc 在设备上会报
-#    "unexpected GraphHtpSettings option 66"（量化器写入的图设置，App 的
-#    snpe_2_51_0 skel 不认识这个新 ID），int8 I/O 路径因此执行失败。
-#    用 qairt-quantizer 加 --preserve_io_datatype：内部 int8、输入输出保持
-#    float —— option66 仍在但不再致命，且走引擎里已验证过的 float 缓冲路径。
-python qairt-quantizer -i 20b_full.dlc -o 20b_pio.dlc \
-    -l input_list.txt --preserve_io_datatype
-```
-
-**引擎侧配套修正**（对照 SDK 头逐个核过）：
-
-| 问题 | 修正 |
-| --- | --- |
-| `TfNGetMin/GetQuantizedStepSize` 绑成 `(handle, float*)` 出参 | 原型是**按值返回 float**——旧绑定让 min/step 永远读不到（打印出垃圾返回码）。只对 encType 10/11（TF8/TF16）调用 |
-| TF-N 零点 | `stepFor0 = -128 - min/step`（TFLite 约定），encode `code=clamp(round(x/step)+stepFor0)`，decode `real=(code-stepFor0)*step` |
-| int8 user buffer | `wrapAndAdd` 按层创建 TfN 编码、字节步长按 `elemSize` 计算；输入量化到 `int8_t` 暂存（`reserve` 防指针失效），输出执行后反量化 |
-| 量化参数来源 | `IBufferAttributes_GetEncoding_Ref` + `GetEncodingType`（10=TF8）+ `TfN_GetMin/GetQuantizedStepSize`；float dlc 上 encoding 是 FLOAT 类型、跳过 |
-
-**速度差距的现状与已排除项**（463~467 vs QNN 的 1098，单次 Execute 折算
-2.06ms vs 0.91ms，与批量无关——GTP 里两边都是 batch≈1，benchmarknn batch16
-下同样 486，说明是 DSP 侧每次执行本身的成本）：
-
-已实测排除的嫌疑：
-
-| 嫌疑 | 结论 |
-| --- | --- |
-| SNPE VERBOSE 日志洪流（10手12.4万行） | 丢弃 stderr 只有 +5%（463→486） |
-| 批量结构 / 每次执行的固定开销 | batch1 与 batch16 每行同价 → 是每行成本 |
-| 算子数/融合度 | dlc 284 vs tflite 307，相当 |
-| 性能档位 | 0→5：264→488，已用最优（5=BURST，注释曾误标 sustained-high） |
-| preserve_io vs 默认量化 | 两者都 463~467，无关 |
-
-**剩下的主证据：量化图在 FP16 模式下执行**——量化版日志有
-`FP16 precision enabled for graph`（float 版只有 `precision mode is hybrid`），
-HTP 跑 fp16 ≈ 慢 2×，正对上 2.25× 的差距。与之纠缠的是 **option66**：
-QAIRT 2.40 的量化器给 dlc 写入的图设置 `GraphHtpSettings option 66`，App 的
-`snpe_2_51_0` skel 不认识——**int8-I/O 的 dlc 会直接执行失败，float-I/O 时非致命**
-（日志仍有该错误但能跑）。这是**工具链（2.40）与 App 运行时（2.51）的版本错配**：
-
-- 用 SDK 自带整套栈（libSNPE2.40 + 配套无版本号 skel）：option66 消失 ✓，但
-  该组合下部分算子掉到 GPU、图被切成3段，反而只有 280；且混搭（App 的
-  libSNPE + SDK 的 skel）会 `runtime=DSP not available` 掉到 GPU/CPU（14/s）——
-  **两套栈必须整体成对替换，不能混**。
-- `--use_quantize_v2`、`--preserve_io_datatype`、`snpe-dlc-quant` 与
-  `qairt-quantizer` 的产物都带 option66（或 fp16），没有开关能关掉。
-
-**下一步（按性价比）**：① 找 SNPE 2.51 时代的 SDK/工具产出匹配 skel 的量化
-dlc（根治）；② 定位 QAIRT2.40 输出里触发 fp16/option66 的具体设置并从 dlc 中
-剔除（需要 model proto schema，可从 QNN 开源样例拿）；③ 短期接受 463。
-注意 `scripts/quantize_dlc.py` 里的配方产出的就是当前这个 463 配置。
-
-### 最新：912-915 nnEval/s（把1.20× 差距钉住的四个修复）
-
-上面的463 是中间态；叠加下面四个修复后，**同一台机器 10 手搜索日志两次连跑
-912 / 915 nnEval/s，reuse 2.8-3.0，连跑零崩溃**（QNN 参考1098 → 差距1.20×）：
-
-1. **`SetOutputLayers`（存根第9字段）**——SNPE 默认**只暴露1个输出**，
-   value/score/ownership/pass 全丢（reuse 退化到7-13、value 恒0）。参考引擎
-   的符号表里就有 `SetOutputLayers`，这是它拿全五个头的方式。节点名（不是
-   张量名！张量名报204）：`p2/w,matmulpass,v3/w,sv3/w,vownership/w` —— 写进
-   我们自己的存根第9个 token（`make_snpe_stub.py --output-layers`），引擎解析
-   后设置；`KATAGO_SNPE_OUTPUT_LAYERS` 可覆盖，旧8字段存根自动回退。
-2. **I/O 对象常驻化（`ioBuilt`）**——原先每次 eval 建/销 map/编码/缓冲，
-   SNPE 内部留悬空指针 → `Snpe_SNPE_ExecuteUserBuffers` 内 null+8 的偶发
-   SIGSEGV（tombstone 符号化确认）。现在首次 eval 创建、之后复用，
-   `freeComputeHandle` 统一释放；顺带消掉每 eval 的对象开销。
-3. **TF-N 无符号约定**——按有符号(−128..127)解读输出是垃圾（reuse 97、棋
-   出界）。用 `snpe-net-run` 黑盒标定拿到 **SNPE 自己产出的 int8 码**与它自
-   己的 float 输出对照：`real = min + code×step`、码空间0..255、编码表
-   `offset=-238` 即 `zp=238` —— 与 `stepFor0 = round(−min/step)` 逐位吻合。
-   按此修正后着法完全正常。`KATAGO_SNPE_TF_SIGNED=1` 保留有符号变体可 A/B。
-4. **日志级别**——`buildSnpeHandle` 曾把级别强制回 VERBOSE(4)（10手12万行
-   stderr 的真正来源，loadApi 设的 WARN 被它覆盖）→ 改回 WARN(2)。
-
-配置组合（**两套栈必须成对替换**）：`snpelibs/`（SDK 的 libSNPE +
-libSnpeHtpPrepare + libSnpeHtpV73Stub）置顶 LD_LIBRARY_PATH + 模型旁
-`hexagon/`（SDK 的无版本号 skel）→ option66=0、FP16 行=0、568 算子全 DSP；
-App 的 libSNPE 配 SDK 的 skel 会 `runtime=DSP not available` 掉到 GPU/CPU
-（14/s）——混搭必炸。int8-I/O 用 `snpe-dlc-quant` 的产物（5输出齐），
-`qairt-quantizer` 默认保 float I/O。
-
-剩余1.20× 的归因（`KATAGO_SNPE_TIME=1` 分段计时，8700+ 样本）：
-
-| 段 | 耗时 | 占比 |
-| --- | --- | --- |
-| Stage1 特征构建 | 0.05 ms | 0.6% |
-| 绑定+量化 | 0.17 ms | 2.2% |
-| **Execute（含排队）** | **7.85 ms** | **97.1%** |
-| 反量化+打包 | ~0 | ~0 |
-
-- **host 侧只有2.9%，无可优化**；纯 DSP 侧执行。
-- GTP 里 **99% 是 batch=1**；benchmarknn(batch16)=947 与 GTP 的912 同量级，
-  换算 DSP 服务时间 batch1≈1.06ms/行、batch16≈1.06ms/行 —— **线性、无固定
-  开销可摊，调批量无益**。
-- 量化旋钮全部实测无速度变化（±0.01ms）：`--use_per_channel_quantization`、
-  `--use_encoding_optimizations`。
-- SNPE 自带 profiling 读不到（C API 没有 GetRuntimeProfilingInfo；
-  level1/2 只产生 "Failed to find profile handle" 报错）；builder 的其余
-  setter（PlatformConfig 等）只覆盖 GL/GPU，无 HTP 图优化旋钮。
-- **结论：残差在 HTP 图执行内部（IR/调用层），旋钮面已正式穷尽**——证据链：
-  1. **图侧 A/B（各3次干净测量）**：默认 / `ir_optimizer_mainline` /
-     `ir_optimizer_experimental` 三档全部落在 **891-921 的同一噪声带**
-     （均值898 vs903，差0.5%）；`--use_per_channel_quantization`、
-     `--use_encoding_optimizations` 也零变化（7.86 vs7.85ms/batch1）。
-  2. **DSP 侧图选项与 QNN 路径逐项相同**（两边 verbose 日志对比）：
-     `enable_advanced_activation_fusion=1`、`use_standard_optimizations=1`、
-     `fuse_memgroups=-4`、`vtcm_size=8388608`、`hvx_threads=-1→max4`、
-     `enable_dlbc=0`、`optimization_registry_list=core,test` —— 全等。
-     HVX/DLBC/融合/HMX 配置都不是差异来源。
-  3. 档位、日志、批量、host 占比（2.9%）此前均已排除。
-  → 同一后端、同一套运行时选项，残差只能来自 **ONNX→dlc 与 TFLite→QNN 两条
-  转换管线产出的图本身**（SNPE 封装层的固定开销已由"批量线性"实验证伪：
-  batch1 与 batch16 每行同价 → 无固定开销可摊）。工具链内已无可用杠杆；
-  继续缩差需要换转换管线（如把我们的 tflite 图喂给 QNN）或等新工具的图优化。
-
-### 参考 dlc 解剖（解密后确认）：它们是 FP16，从未量化
-
-App 自带的两个 dlc 是 XOR 混淆的；密钥在 git 历史（`f79ad962` 引入、`b71fa288`
-改内存解密、`43c3a493` 按决策移出工作树），分析用解密副本
-`D:\DS\go\*_dec.dlc`（50字节循环 XOR，首4字节 `PK\x03\x04` 校验通过）。结论：
-
-- **两个参考 dlc 都没有量化**：`snpe-onnx-to-dlc` 直接产出、`float_bitwidth=16`、
-  五个输出张量全是 `Float_16`、无任何编码表，元数据里**连量化器命令都没有**。
-  App 从不量化 → 从不产生 option66 → 从未撞过 skel 拒收图设置这堵墙。
-- **`.dlc` 不是量化产物**：它是高通的模型容器（zip：proto + params + metadata），
-  装什么精度都行——同一格式在本仓库里就有三种：`Float_32`（我们的 float 版
-  89.8MB）、`Float_16`（参考）、`uFxp_8`（我们的 int8 版 23MB）。HTP 本身
-  fp32/fp16/int8 都能算（日志里的 `Graph precision mode is hybrid` 即为此）。
-- **"存根 + 本体"两个文件是 KataGo/BadukAI 的约定，与高通无关**：KataGo 的
-  `-model X.bin.gz` 要读它原生的描述头（name / modelVersion / 22 / 19 /
-  通道数——正是存根那8个字段，一个字不多），BadukAI 复用这套接口：存根只给
-  元数据，同名 `.dlc` 当本体，引擎按 `kata.bin.gz -> kata.dlc` 推导路径。
-  我们的 `make_stub.py` / `make_snpe_stub.py` 沿用同一约定（第9字段是本仓库的
-  扩展：SetOutputLayers 用的节点名）。
-- 参考模型是 transformer 混合结构（`RmsNorm×66、Softmax×33、MatMul×66、
-  FullyConnected×187`，70M 参数），与我们的 b20c256 纯 CNN（23.5M）不同族，
-  **速度不可互比**；它的输出节点名是
-  `OutputPolicyPass/OutputPolicy/OutputValue/OutputScoreValue/OutputOwnership`。
-- **本仓库路线不变：int8**——同参数量下 int8 的 DSP 吞吐优于 fp16（参考选
-  fp16 是免校准的省事做法，不是速度选择）；我们的量化链
-  （`scripts/quantize_dlc.py` + snpe-dlc-quant）继续产出 int8 dlc。
-
-### 新版工具链已到位：QAIRT2.51 匹配运行时，免换栈
-
-从 Qualcomm softwarecenter 匿名直链拿到与设备运行时**同构建日期**的工具链
-（`v2.51.0.260929.zip`，2.77GB，`fetch-quant-tools.sh` 的 URL 规律即可用），
-用它重跑整条链（converter + snpe-dlc-quant 同源）：
-
-- **Python 是3.10**：2.51 的 Windows 包只带 `Py310/Py312` 的 pyd（3.8 没有模块，
-  3.12 又删了 `distutils`）；`onnx` 要钉 `==1.16.2`（新版没有 `onnx.version`），
-  另需 `numpy pyyaml tqdm protobuf packaging`。
-- **input_list 顺序跟着 dlc 走**：2.51 转换器声明的输入序是
-  `InputSpatial, InputGlobal, InputMask`（旧2.40链是 Mask, Spatial, Global），
-  用 `qairt-dlc-info` 的 Input Name 表为准；顺序错了报
-  `populateInputTensorFromFiles failed ... index N`。
-- **结果（App 自家运行时，不换栈）**：**901 nnEval/s**、reuse3.08、
-  transport 错误0、落子正常。option66 仍然打印但**非致命**——匹配的
-  工具链+运行时下它不再阻断 int8-I/O 执行（旧工具的同款产物是会执行失败的）。
-  部署因此简化：不需要 `snpelibs/` 换栈，App 原生 libSNPE + 原生 skel 即可。
-
-| 配置 | nnEval/s |
-| --- | --- |
-| float dlc |274 |
-| int8 + QAIRT2.40 SDK 栈（换栈）|912 |
-| **int8 + QAIRT2.51 工具 + App 运行时（本配方）** | **901** |
-| QNN int8（参考路径）|1098 |
-
-`quantize_dlc.py` 已同步：默认走 `snpe-dlc-quant`（`--use_enhanced_quantizer`）、
-输入序改为2.51声明序、docstring 记录了 python3.10/onnx 版本与 option66 的
-匹配规则；`qairt-quantizer` 降级为无经典工具时的备选。
-
-### 对照 B 完成：11b transformer 上 SNPE 显著快于 QNN（架构相关）
-
-自建了 b11c768（transformer，70M）的两条后端链路，**同一权重、同口径10手**：
-
-| 后端 | nnEval/s | 机制 |
-| --- | --- | --- |
-| **SNPE（int8 dlc）** | **20** | qairt-converter 整图编进 HTP，单图执行 |
-| **QNN（int8 tflite，TFLite 代理）** | **9** | `Replacing2483/2549 nodes`——266个节点未被代理接管，**碎成67个分区**，NPU↔CPU 反复同步 |
-
-结合 CNN 的结果（20b：QNN1098 > SNPE898），**快慢是架构相关的**：
-
-- **CNN：QNN 快1.2×**——代理全盘接管 + SNPE 图侧残差（上一节已归因）。
-- **Transformer：SNPE 快2.2×**——SNPE 的转换器把 RmsNorm/attention 整图编译到
-  HTP；TFLite→QNN 代理对这类算子回退 CPU，分区同步开销吃掉一切。
-  "SNPE 应该更快"的直觉**在新架构上成立**。
-- （参考引擎的 fp16 版同模型测得22 rows/s，与我们的 int8 版20基本持平——
-  这个模型上精度不是变量，**图编译方式才是**。）
-
-自建链路（全部可复现）：
-1. 官网下载全量 `kata1-tf3-b11c768-s12382M-d6533M.bin.gz`（249.9MB，URL 规律见
-   `nets.html`）；
-2. `build-onnx/katago.exe dumponnx` 导出 ONNX——**本仓库支持 nbt transformer**
-   （`transformerNHWC=true`）；
-3. 用 onnx 补丁把1870处符号 batch 维钉死为1（否则 QNN 代理以
-   "dynamic-sized tensor" 拒图，回退 CPU 静默跑不动）；
-4. `onnx2tf` → `quantize_tflite.py`（**真实局面校准**，见「真实局面校准」）→ int8 tflite；
-5. SNPE 侧 `qairt-converter` → `snpe-dlc-quant` → int8 dlc；
-   存根：litert 路径走 SidecarDesc 回退（4字段头+默认值），SNPE 路径走
-   8字段简化解析——两套解析器并存，测试时 `clean_measure.sh` 按存在性拷贝
-   `.dlc`/`.tflite` 兄弟文件，避免旧兄弟残留导致 dispatch 走错后端。
-
-### fp16 谜题：参考 dlc 确是 fp16（非 int8），慢在我们导出图的 rope 结构
-
-质疑"加密混淆了 int8 数据"→ 三条证据排除：
-1. **XOR 是全有全无**：zip 能被 `qairt-dlc-info` 完整解析（1862算子全列出）
-   = 密钥正确、解密后与原文件逐字节一致，不存在"藏住一部分"；
-2. **编码对照实验**（同一工具）：我们的 int8 dlc → `uFxp_8 ×3820`、
-   **1910/1910 行都带编码**；参考 dlc → `Float_16 ×3724`、**0 行编码**，
-   与"确定未量化"的自产 fp16 完全同签名 → **参考确是纯 fp16**；
-3. `float_bitwidth=16` 是**转换器参数**（记录转换阶段），量化是之后单独一步
-   ——单看它确实不能定罪，所以才要做第2条的内部张量检查。
-
-速度矩阵（同一 s12382M、同口径10手、全部确认跑 DSP）：
-
-| 产物 | nnEval/s | 结构特征 |
-| --- | --- | --- |
-| 我们 int8 dlc | **20** | 与参考结构差异不影响 int8 路径 |
-| 我们 fp16（NHWC 导出） | 6 | Gather×66、FC×253 |
-| 我们 fp16（NCHW 导出） | 11 | Gather×66、FC→0（Conv×266） |
-| 参考 fp16（s12002M） | **22** | **Gather=0**、rope=Transpose+Conv2d、Conv79/FC187 |
-
-**结论**：同速（22≈20）不是因为参考是 int8，而是**编译得好的 fp16 与 int8 在
-HTP 上同级**；我们的 fp16 慢是**导出图结构问题**——我们的 `dumponnx` 把 rope
-的相邻对交换实现为 **Gather×66**，参考的转换管线将其化为 **Transpose+Conv2d**
-（0 Gather），且 normactconv 我们导出为 FC、参考为 Conv2d。int8 路径对这些
-结构不敏感（20），fp16 路径敏感（6→11，去掉 Gather 预期到 ~22）。工具版本
-（2.51 同款工具仍6）、优化器档位、运行时归属（全 DSP）均已排除；`--onnx_enable_rope_fusion` 的 pass 跑了但未匹配我们的 rope 模式。**下一步：在导出器或
-ONNX 后处理里把 rope_swap 的 Gather 改写为参考的 Transpose+Conv2d 形式**。
-
-### 一次走偏的实测：合成校准的高误差曾让人以为该转 fp16
-
-用 `snpe-net-run`（Windows/CPU，12 个合成样本，float32 为基准）测自产 int8 dlc
-时，误差看起来很大：
-
-| 输出 | int8 vs float32（**合成校准 + PC/CPU 路径，已作废的测法**） |
-| --- | --- |
-| OutputPolicy | KL=0.057，max\|Δ\|=2.45 logits |
-| OutputValue | 相对 max\|Δ\|=47% |
-| OutputScoreValue | 相对 max\|Δ\|=65% |
-| OutputPolicyPass | 相对 max\|Δ\|=37% |
-| OutputOwnership | max\|Δ\|=0.41 |
-
-当时据此判断"int8 精度不行，应该修 fp16"。**这个判断建立在两个错误上**，后来
-都被推翻了：一是校准用合成随机数（换成 50 个真实局面后 11b 的 policy KL 从
-0.4541 降到 0.0468），二是这组数是在 Windows CPU 路径上测的、根本没走到 dlc 的
-int8 输入/激活编码（详见上一节教训 2）。fp16 本身仍在 PC 上无法直接比（CPU
-后端拒收 fp16 图：`No backend could validate Op=InputMask/sum`）。
-
-**所以结论反过来了**：在真实局面校准下 int8 的精度足够，而 fp16 的速度优势在这
-台机器上不成立（图结构完全对齐后仍慢 2.3 倍，见后两节的 runlist 分析）。精度不
-再是需要转 fp16 的理由。
-
-### 真实局面校准（最终方案的一部分）：留出测试 policy KL 改善 9.7×，20b 选点一致率 75%→92%
-
-引擎的 **`KATAGO_DUMP_INPUTS=<dir>`** 在 `getOutput` Stage1 之后、按行写出
-`spatial/global/mask_NNNN.raw`——**正是 dlc 实际收到的字节**（NCHW、已做完
-对称变换）。跑 20 手棋即可收集几十个真实局面（实测 62 个）。
-
-切分：**前 50 做校准、后 12 留出做测试，绝不混用**
-（`scripts/make_calibration.py --holdout 12` 会写进 `split.json`）。
-
-**11b transformer，留出 12 个真实局面，真机 DSP，float32 为基准**
-（`snpe-net-run --use_dsp`，Android 版工具在 `bin/aarch64-android/`）：
-
-| int8 dlc | policy KL | policy max\|Δ\| | Score/Value 相对误差(均) |
-| --- | --- | --- | --- |
-| 合成校准 | 0.4541 | 2.49 | ~0.27 / ~0.21 |
-| **真实校准（50 局面）** | **0.0468**（9.7×↓） | **1.47** | **~0.16 / ~0.13** |
-
-**20b（生产模型），同样 12 个留出真实局面**：
-
-| int8 dlc | policy KL | policy max\|Δ\| | **top-1 选点一致** |
-| --- | --- | --- | --- |
-| 合成校准 | 0.0946 | 1.79 | 9/12 |
-| **真实校准（50 局面）** | **0.0778** | 1.66 | **11/12** |
-
-速度不受影响：20b 真实校准版 **942 nnEval/s**（合成版 912-915，噪声内）。
-CNN 对校准不如 transformer 敏感，所以 20b 的 KL 改善幅度（18%）远小于 11b
-（9.7×），但**选点一致率从 75% 提到 92%** 是实质收益。
-
-**三个方法论教训（都踩过，写下来避免再犯）**：
-1. **测试集必须与校准同分布**：最初拿"合成随机"当测试集，真实校准反而
-   "更差"（policy KL 0.36→1.36）——纯属 OOD 错觉，换留出真实测试立即反转；
-2. **Windows CPU 后端测不了校准效果**：`snpe-net-run` PC 版无 DSP 运行时，
-   CPU 路径把输入当 float 直喂（不走 dlc 的输入编码表），两份不同校准的 dlc
-   输出**逐字节相同**——PC 上算出的 KL 其实只是权重量化误差；校准只在
-   int8 边界生效，**必须上真机**；
-3. **纯真实校准会让 tflite 出 3 个 scale≈4e-12 的病态张量**（真实局面下某些
-   中间量近似恒定→零区间），delegate 原生崩溃；**混合校准（50 真实 + 12 合成）
-   归零坏 scale**（合成样本给死张量兜底区间），QNN 路径恢复 9 nnEval/s。
-   dlc 侧的 `snpe-dlc-quant` 对同样数据无此问题（真实校准直接可用）。
-
-**输入顺序按 dlc 声明序，不能凭经验**：同样是我们自己的 ONNX，11b 的 dlc 声明
-`Spatial, Global, Mask`，20b 的声明 `Mask, Spatial, Global`（顺序错了会报
-`populateInputTensorFromFiles failed ... index N`）。以 `qairt-dlc-info` 的
-`Input Name` 表为准，对应 `make_calibration.py --order`。
-
-tflite 侧 PC 验证也踩坑：Windows TF 解释器加载该量化模型原生崩溃
-（0xC0000354，XNNPACK/参考算子都炸），量化参数只能用 flatbuffer schema 直接
-解析检查——设备上 QNN 路径运行正常，属平台差异。
-
-### rope/qkv 改写把图结构做到与参考完全一致，但速度仍是 10：根因是 runlist
-
-按参考 dlc 的实际结构改写我们的 ONNX 图（两个 pass，均在
-`scripts/` 之外的本轮临时脚本里验证）：
-
-1. **rope 相邻对交换**：`Gather(axis, [1,0,3,2,...])` → 精确的**置换矩阵
-   MatMul**（0/1 矩阵，逐比特等价，已验证 `max|d|=0`）。参考用的是
-   `Transpose+Conv2d` 形式，所以最终改为 **NHWC 下 Transpose→1x1 Conv(32×32
-   置换核)→Transpose**，与参考逐算子一致。
-2. **q/k/v 三投影融合**：我们每块有 `MatMul(Wq)/MatMul(Wk)/MatMul(Wv)` 三次
-   GEMM（99 个），参考是**一个 361→1152 的 FC + Split**。融合后
-   `[x]@[Wq|Wk|Wv]` 等价（无 bias，逐比特相等），Split 是免费视图。
-
-改写后算子直方图与参考**完全一致**：
-
-| op | 参考 | 我们（rope-conv + qkv） |
-| --- | --- | --- |
-| Reshape | 474 | **474** |
-| Transpose | 232 | **232** |
-| FullyConnected | 187 | **187** |
-| Conv2d | 79 | **79** |
-| MatMul | 66 | **66** |
-| RmsNorm / Softmax / Split / ElementWiseNeuron | 66/33/33/61 | **66/33/33/61** |
-| Eltwise_Binary | 624 | 658 |
-| 总计 | 1862 | 1896 |
-
-**但速度没变（仍 ~10）**。于是转向 HTP 编译产物本身，用我们的引擎开
-`KATAGO_SNPE_LOGLEVEL=4` 抓 `finalize_runlist`：
-
-| | 参考 dlc | 我们的 dlc |
-| --- | --- | --- |
-| in_runlist | **67,026** | **525,549** |
-| runlist 主项 | 40,651 | 282,925 |
-| vec 项 | 24,797 | 33,119 |
-| pending_dummy_ops | 3,000 | 20,202 |
-| target ops | 1298 | 1285 |
-
-**算子数几乎相同，但我们的 DSP 指令数多 7.8 倍、dummy(对齐/填充)操作多
-6.7 倍。** 这就是 2 倍多性能差距的真正来源——不是图结构，而是**同一份算子图
-在 HTP 上被编译成了 7 倍冗余的指令流**（大量 DMA/对齐搬运）。NCHW 导出同样
-是 523K，与布局无关；`remote-weight rewrite` 两边都是 0 候选；两侧 DSP 侧
-runtime options 逐项相同。
-
-**顺带纠正两个测量陷阱（都影响过结论）**：
-- `SNPE time:` 的 execute/total 含**多线程排队等待**，比真实每行耗时高 4-7 倍
-  （78 次调用对应 103 行，与端到端完全吻合，但分项耗时不可加总）。**只有端到端
-  rows/s 可信**。
-- 11b 的存根必须带第9字段（5 个输出**节点名**），否则 `SetOutputLayers` 被跳过、
-  只暴露 1 个输出，测出来的速度与参考（5 输出）不可比。
-
-下一步（已定位方向）：让转换器产出与参考同等质量的 HTP 图——候选包括离线
-`snpe-dlc-graph-prepare`（`--htp_cached_weights` / `--enable_reference_weight_sharing`，
-已能成功生成带 SM8550 cache 的 dlc，待接线验证）以及对比 2.39 系转换器的图重写。
-
-### 后续验证：权重已逐字节对齐，runlist 差距仍在（瓶颈锁定在 HTP 编译层）
-
-顺着 runlist 线索又做了三件事，结论是把"图"这一层彻底排除了：
-
-1. **权重去重**：dumponnx 给每个 attention 块的 q/k 各存一份 `ropecos` /
-   `ropesinsigned`，ONNX 里 1026 个 initializer 只有 504 个不同（36.6MB 纯重复；
-   转换器的 `--enable_tensor_deduplication` 并不合并它们）。用按内容 hash 的
-   ONNX 去重 pass 合并后重新转换：
-
-   | | dlc 总大小 | model.params.bin |
-   | --- | --- | --- |
-   | 参考 | 160.6 MB | **159.2 MB** |
-   | 我们（去重前） | 178.9 MB | 177.5 MB |
-   | 我们（去重后） | **160.6 MB** | **159.2 MB** |
-
-   **与参考逐字节同规格。** 但 runlist 仍是 523,800（参考 67,026），引擎端实测
-   仍是 9.6 rows/s（参考 22）——**权重体积不是原因**。
-
-2. **纯 dlc 推理对比**（`snpe-net-run --use_dsp`，同一输入重复 N 次，绕开我们的
-   引擎）：参考 750 ms/行，我们去重后 1200 ms/行（1.6×；去重前同口径为 3.2×，
-   说明去重确实省了 DDR 流量，但没触及主因）。
-
-3. **已排除的其他方向**：2.40 转换器（崩在 `ReduceOp::canonicalizeOp`，
-   axes 读成垃圾值，这是 2.40 自身 bug；想降到 opset11 绕过也被
-   `No Adapter From Version 18 for Split` 挡住）、`snpe-dlc-graph-prepare` 的
-   offline cache（生成成功但 FCB dlc 只暴露 1 个输出，需要额外接线）、
-   `enable_tensor_deduplication`（无效）、布局 NCHW/NHWC（runlist 相同）。
-
-**结论（此线到此归档）**：11b fp16 在 SNPE 上 9.6 rows/s（5 输出、落子正常），
-参考 dlc 同机 22 rows/s。图结构、权重逐字节体积、算子数、运行时选项、精度格式
-**全部已对齐**，唯一未解的差异是 HTP 把同一份算子图编译成了 **7.8 倍的指令流**
-（`in_runlist` 525,549 vs 67,026；dummy 对齐操作 20,202 vs 3,000）。这只可能从
-转换器/编译器一侧解决（2.39 系工具、或正确接线的离线 prepare + cache），不是
-图上还能再优化的东西——`ir_optimizer` 三档、per-channel、encoding-opts、
-tensor dedup、NCHW/NHWC、2.40/2.51 转换器都已逐个试过。
-
-**因此生产路线定为 int8**：20b + 真实局面校准 = **942 nnEval/s**，与 QNN 参考
-（1098）差 1.17×，精度已实测（选点一致率 92%）。fp16 这条线保留为记录，等
-转换器侧的突破再考虑。
-
-### 图的输入输出契约有两种（**换模型前先认清楚是哪一种**）
-
-导出器不同，产出的图契约就不同。引擎按形状 + 张量名认，认不出会**拒绝加载**而不是清零：
-
-| 来源 | 输入 | `maskSum` 从哪来 |
-| --- | --- | --- |
-| KataGo 官方 `dumponnx` | `InputSpatial` + `InputGlobal` + `InputMask`（3 个） | 图内 `Sqrt`/`ReduceSum`/`Div` 自己算 |
-| BadukAI 那次转换 | spatial + 全局嵌入(`cTrunk`) + 两个 1 元素标量（4 个） | 外部喂 `sqrt(Σmask)`、`1/Σmask` |
-
-`InputMask` 等于 `InputSpatial` 第 0 通道，**不是废弃输入**（40b 上被 101 个节点消费）。
-两个标量 shape 都是 `[1]`，形状分不开——引擎按**量化 scale** 区分（`sqrt(Σ)` 量级 ~19、`1/Σ` ~0.003，
-标定出的 scale 差几个数量级），float32 图才退回节点名。
-
-
----
-
-## 引擎验证与「官方基准」的澄清（2026-12-19）
-
-### 引擎实现已验证正确
-
-用**官方引擎**（app 的 `libkatago.so`，PIE 可执行文件）跑 app 的 b18 f16 模型，
-与本仓库引擎跑同一模型对比 60 个验证局面：
-
-**mean corr 1.000000，top-1 60/60** —— 引擎实现与官方逐字节一致。
-
-官方引擎的完整运行环境（见 `docs/Pitfalls.md` 引用的 BadukAI 分析）：
-
-```
-LD_LIBRARY_PATH   = nativeLib : HOME/hexagon : /vendor/lib64 : /system/vendor/lib64
-ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/vendor/lib/rfsa/adsp ; /dsp
-```
-
-### 我们的量化比官方 release 更精细
-
-| 指标 | 官方 release b18 dlc | 本仓库 int8 v4 |
-| --- | --- | --- |
-| 19×19 8-bit 张量数 | 1428 | 819 |
-| scale 中位数 | 0.0685 | **0.0369**（精细 1.86×） |
-| 量程宽度中位数 | 17.48 | **9.40** |
-
-### 官方 release 的 b18 dlc 是另一个模型
-
-| 指标 | 官方 release b18 dlc | 本仓库 |
-| --- | --- | --- |
-| 节点数 | 1508 | 908 |
-| Conv2d | **205** | **122** |
-| Eltwise_Binary | 791 | 543 |
-| Neuron（激活） | 348 | 228 |
-
-**205 vs 122 个卷积 —— 结构不同。** 这解释了为什么它的 tap 与本仓库 float tap
-相关性只有 0.71/0.23/0.25，也说明它的精度不能作为本仓库模型的基准。
-
-### 结论
-
-- 引擎实现：已验证与官方逐字节一致
-- 量化精度：本仓库比官方 release 更精细
-- 本仓库 int8 与 app 自己的 b18 f16 一致性 **0.9775**（60 局面，top-1 53/60）
-
-「达不到官方程度」的前提不成立：官方 release 的 int8 精度从未测到（接口不匹配 +
-结构不同），而本仓库 int8 与 app 自己的 b18 高度一致。
-
----
-
-## 交付产物与验证（2026-12-20）
-
-### tflite 产物（5 个模型）
-
-统一流水线：`fold_norm → pool_rewrite → mask_const → onnx2tf → 量化 → 重排`。
-
-| 源模型 | 大小 | meanCorr | top1 | L1(TV) | 最差局面 | FC |
-|---|---|---|---|---|---|---|
-| `kata1-b10c128-...d204142634` | 3.1 MB | 0.9641 | 49/60 | 0.1232 | 0.7631 | 0 |
-| `kata1-b15c192-...d466197061` | 10.1 MB | **0.9765** | 53/60 | **0.1020** | 0.7621 | 0 |
-| `kata1-b20c256x2-...d1228401921` | 23.8 MB | 0.9518 | 44/60 | 0.1368 | 0.5871 | 1 |
-| `kata1-b40c256-...d3197353276` | 47.3 MB | 0.9144 | 43/60 | 0.1950 | 0.4541 | 0 |
-| `kata1-b60c320-...d3726032357` | 109.7 MB | 0.8835 | 40/60 | 0.2208 | 0.4114 | 0 |
-
-验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
-本地口径与官方口径（引擎 `kata-raw-nn`）系统性差约 0.008，相对比较有效。
-
-**b20 保留 1 个 `FULLY_CONNECTED`**：onnx2tf 自己把 `ginputw` 的 Gemm 转出来的，
-精度比手工转 Conv 高 0.026，速度不变。
-
-### b20 与原版引擎逐项对比（唯一有官方基准的型号）
-
-| 指标 | 原版引擎+原版 b20 | 我们 | 差距 |
-|---|---|---|---|
-| meanCorr | 0.9622 | 0.9596 | **-0.26%** |
-| top1 | 46/60 | 46/60 | **持平** |
-| L1(TV) | 0.1241 | 0.1282 | +0.004 |
-| nnEvals/s | 1029.9 | 907.0 | -11.9% |
-| 文件大小 | 25.4 MB | 22.7 MB | -11% |
-| delegate 分区 | 1 | 1 | 持平 |
-
-### b20 精度差距分布（60 局面，与原版逐位置）
-
-| 手数 | 我们 | 原版 | 差距 |
-|---|---|---|---|
-| 0-8 | 0.8822 | 0.8713 | **-0.011（我们更好）** |
-| 9-30 | 0.9174 | 0.9316 | +0.014 |
-| 31-60 | 0.9735 | 0.9815 | +0.008 |
-| 61-100 | 0.9747 | 0.9739 | -0.001 |
-| 101-200 | 0.9876 | 0.9879 | +0.000 |
-
-差距集中在**中盘 9-60 手**，由少数局面主导：pos 24（8 手）单个局面贡献 0.39
-（我们 0.5633 vs 原版 0.9530，top-2 选点被量化反了）。
-
-### DLC 产物（b18 完整图）
-
-| 源模型 | 产物 | 大小 | 结构 | nnEvals/s |
-|---|---|---|---|---|
-| `kata1-b18c384nbt-...d4316597426` | `.dlc` + `.bin.gz` | 27.3 MB | **完整图（head 在图内）** | **356.74** |
-
-#### 为什么从 tap-split 改为完整图
-
-tap-split 把 head 拆到 CPU 后，float head 消费的是**未与主干协同校准**的 int8 tap，
-value 精度损失明显（同一局面 0.6369，官方 1.0000）。完整图让量化器把 trunk + head
-一起校准，误差协同。
-
-#### 三方对照（BadukAI eng8 + SNPE 2.51，4 线程，400 visits）
-
-| 权重 | 结构 | nnEvals/s | 与官方差 |
-|---|---|---|---|
-| 官方 b18（release v1.20.5） | head 在图内 | **384.56** | — |
-| **本版（完整图）** | head 在图内 | **356.74** | **-7.2%** |
-| 旧版 gpsum16（tap-split） | head 在 CPU | 348.96 | -9.3% |
-
-#### 精度对照（q000：单白子 D16，贴目 7.5）
-
-| 权重 | whiteWin | whiteLead |
-|---|---|---|
-| 官方 b18 | 1.000000 | 34.901 |
-| **本版（完整图）** | **1.000000** | **34.167** |
-| 旧版 gpsum16（tap-split） | 0.991537 | 15.599 |
-
-**完整图与官方一致**（whiteLead 差 0.7），tap-split 偏离 19.3。
-
-#### 构建方法
-
-```sh
-# 1. 图改写（QNN 兼容性）
-python _tmp/bt2/pool_rewrite.py _tmp/b18_full.onnx _tmp/bf1.onnx
-python _tmp/bt2/mask_const.py  _tmp/bf1.onnx  _tmp/bf2.onnx
-
-# 2. 量化（gpsum 16-bit，自动生成存根）
-CALIB_IL=D:/DS/_tmp/calib_full.txt \
-PYTHONPATH=D:/DS/tools/qairt/qairt/2.51.0.260929/lib/python \
-python scripts/build_full18.py full18 gpsum
-```
-
-**输入**：`InputSpatial` (1,22,19,19) / `InputMask` (1,1,19,19) / `InputGlobal` (1,19,1,1)
-**输出**：5 个头（OutputPolicy / OutputValue / OutputScoreValue / OutputOwnership / OutputPolicyPass）
-
-`build_full18.py` 会自动从 DLC 提取输出节点名并生成配套存根（`<MODEL_NAME>.bin.gz`）。
-
-### 部署
+## 十、部署
 
 ```sh
 adb push <name>.tflite  /data/data/<pkg>/files/app/
@@ -2087,38 +550,7 @@ adb shell su 0 chown <uid>:<uid> /data/data/<pkg>/files/app/<name>.*
 
 ### 已知限制
 
-- **只对 19×19 满盘有效**（mask_sum 折成了常量 361）。
+- **只对 19×19 满盘有效**（mask_sum 折成了常量 361）
 - b40/b60 精度（0.9144/0.8835）低于 b20，大模型 int8 量化损失更大；
-  如需更高精度可用 float16（精度无损但速度慢约 30%）。
-- HTP 后端**只支持 8-bit 权重 + 8-bit 激活**，16-bit 只能在 CPU（Eigen）上跑。
-- 剩余约 12% 速度差距来自 25 个未融合的 bias Add 和 13 个 1×1 conv（原版全是 3×3）。
-
-### 已验证无效的方向（不要重试）
-
-- **删掉 gpsum 的 ×361 / ÷361**：图改写数值等价（max|diff| 7.6e-6），但量化后
-  反而更差（0.9518 → 0.9216）。因为 ×361 与 ÷361 在量化上是**精度中性**的——
-  误差也一起被 361 缩放，删掉不改变有效精度。
-
-- **主干单输出 + 引擎 CPU 算头**：本地验证 +0.022（0.9518 → 0.9741），但设备端
-  三种切点（`rconv20` / `trunk/norm/bias` / `trunk/tip/mask`）全部低于整图
-  （0.887 / 0.877 / 0.836 vs 0.910）。
-
-  **根因（已定位到数据格式）**：`fold_norm` 把 `g1/norm`、`v1/norm` 折进了卷积
-  （ONNX 里这两个节点已不存在，权重是 `g1/w.W.folded`），但 `.bin.gz` 存根里
-  仍然带着 `g1/norm`、`v1/norm` 的 beta。引擎的 CPU 头对 g1/p1/v1 **无条件**
-  调一次 `bnRelu`，于是 folded bias 被加了两次。
-
-  把存根里 `g1/norm`、`v1/norm` 的 beta 置 0 后，设备端反而塌成均匀分布
-  （0.029）——说明存根里的头部权重与 ONNX 的 folded 权重并非简单对应关系，
-  需要引擎侧统一「存根头部权重是否已折叠」的约定。
-
-  **结论：这条路要动引擎，不是量化流水线能解决的。** 要么生成未折叠的存根
-  头部权重，要么让引擎对已折叠的头部跳过 `bnRelu`。
-
-- **b60 的 gpsum 归一化**：把 `Mul(×361)` 改成 `Mul(×1)`（同时把下游 `Div` 的
-  分母换成 `AvgPool_m`，数值完全等价），gpsum 步长从 26.4 降到 1.42（18 倍），
-  但精度反而从 0.8835 降到 0.8771。**b60 的瓶颈不在 gpsum，在 trunk 深度**
-  （52 个 block，末端步长 0.62 vs 首端 0.018，粗 34 倍）。
-
-- **b60 全 16-bit / 权重 16-bit**：HTP 后端直接拒绝
-  （`UFIXED_POINT_16` 输入 / `conv1` Conv2d 验证失败）。16-bit 只能走 CPU。
+  如需更高精度可用 float16（精度无损但速度慢约 30%）
+- HTP 后端**只支持 8-bit 权重 + 8-bit 激活**，16-bit 只能在 CPU（Eigen）上跑

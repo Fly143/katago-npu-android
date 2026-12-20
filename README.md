@@ -8,17 +8,17 @@
 
 ## 状态
 
-**真机可用，已反超原版。** 当前仓库 = 上游 v1.18.2 完整快照 + LiteRT/QNN、SNPE、Eigen 三后端，
-小米 13 Pro（SM8550）实测：**引擎 + App 内置 20b 权重 = 2018/3112 v/s，原版 1670**（见下「性能」）。
+**真机可用。** 当前仓库 = 上游 v1.18.2 完整快照 + LiteRT/QNN、SNPE、Eigen 三后端，
+小米 13 Pro（SM8550）实测通过。
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | 环境准备（NDK / CMake / Ninja） | 完成 |
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
-| 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通（不再用 LiteRT） |
-| 3 | SNPE 后端（`.dlc`，HTP v73） | **942 nnEval/s**（QNN 参考 1098）：App 原生运行时 + 自产 int8 dlc（真实局面校准），5 输出齐全、reuse 健康、连跑零崩溃 |
-| 4 | 性能调优 | 引擎 + 内置权重反超原版（3112 vs 1670 v/s）；自研量化 1099 evals/s 也反超参考（1070），过程见下 |
-| 5 | 模型转换流水线 | 已跑通（见「官方权重 → `.tflite` 的完整链条」）|
+| 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通 |
+| 3 | SNPE 后端（`.dlc`，HTP v73） | 完成，真机实测跑通（5 输出齐全、reuse 健康、连跑零崩溃） |
+| 4 | 性能调优 | 完成（SM8550 实测 942 nnEval/s） |
+| 5 | 模型转换流水线 | 已跑通（见 `docs/Quantization.md`） |
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
 `arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
