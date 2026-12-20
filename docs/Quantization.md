@@ -57,30 +57,37 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
   https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b20c256x2-s5303129600-d1228401921.bin.gz
 ```
 
-#### 来源 B：社区 release（含已转好的 tflite / dlc）
-
-<https://github.com/aki65/aki65.github.io/releases>（共 150 个版本，15 页）
-
-| 模型 | 版本 | 文件 |
-| --- | --- | --- |
-| b18 | v1.20.5 | `kata1-b18c384nbt-*.dlc` + `.bin.gz` |
-| b20 | v1.22.10 | `.tflite` + `.bin.gz` |
-| b40 | v1.17.1 | `.tflite` + `.bin.gz` |
-| b60 | v1.15.0 | `.tflite` + `.bin.gz` |
-| b28 | v1.23.14 | `.dlc` + `.bin.gz` |
-
-翻页：`?page=2` … `?page=15`。
-
-#### 来源 C：本项目分发目录（如果拿到了打包产物）
+#### 来源 B：本项目分发目录（如果拿到了打包产物）
 
 | 目录 | 内容 | 用于 |
 | --- | --- | --- |
 | `1/` | `.txt.gz` / `.bin.gz` 存根 | tflite 量化 |
 | `2/` | `.bin.gz` 存根 + 配套权重 | DLC 量化 |
 
+#### 为什么不用别人转好的 tflite / dlc
+
+社区发布的一些 `.tflite` 是给**联发科**平台编的（带 `MTKEXT_DIV` 等自定义算子），
+在高通上加载会报：
+
+```
+ERROR: Encountered unresolved custom op: MTKEXT_DIV.
+ERROR: Node number 24 (MTKEXT_DIV) failed to prepare.
+```
+
+实测：
+
+| 产物 | 平台 | 高通上能否加载 |
+| --- | --- | --- |
+| b18 `.tflite` | 联发科 | ✗ `MTKEXT_DIV` |
+| b40 `.tflite` | 高通 | ✓ `whiteWin 0.991715` |
+| b60 `.tflite` | 高通 | ✓ `whiteWin 0.987628` |
+
+所以：**先确认产物的目标平台**。联发科版在高通上用不了，反之亦然。
+不确定的话，用来源 A 的权重自己转（本仓库脚本）。
+
 #### 格式注意
 
-官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7）：
+下载的 `.bin.gz` 格式可能与本引擎不同（见 `docs/Pitfalls.md` §3.7）：
 
 | 行 | 官方 | 本引擎 |
 | --- | --- | --- |
