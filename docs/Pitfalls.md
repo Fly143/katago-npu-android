@@ -994,3 +994,57 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 
 
 
+
+## SNPE 版本不匹配（2026-12-20）
+
+**症状**：`SNPE: DlContainer_OpenBuffer -> FAIL` → `SNPE load failed` → 回退 Eigen。
+
+**根因**：`libSNPE.so` 版本与 DLC 生成时的 `snpe-tensorflow-to-dlc` 版本不匹配。
+
+| 库 | 大小 | 结果 |
+|---|---|---|
+| `bench/snpe/libSNPE.so` | 18.5 MB（SNPE 2.39） | FAIL |
+| `kata7/snpe251/libSNPE.so` | 27.5 MB（SNPE 2.51） | OK |
+
+**正确配置**：
+```sh
+LD_LIBRARY_PATH=/data/local/tmp/kata7/snpe251:/data/local/tmp/bench/hexagon:/system/lib64:/vendor/lib64
+ADSP_LIBRARY_PATH=/data/local/tmp/bench/hexagon:/vendor/lib/rfsa/adsp:/vendor/dsp/cdsp
+```
+
+`14001: Failed to parse platform config` 也是同一根因，不是缺 `sodId` 系统属性。
+
+## 官方存根格式不兼容（2026-12-20）
+
+官方 release 的 `.bin.gz` 是完整模型格式，但行结构与我们的引擎不同：
+
+| 行 | 官方 | 我们的引擎 |
+|---|---|---|
+| 0-3 | name / version / inCh / globCh | 同 |
+| 4-10 | postProcessParams（7 行浮点） | **trunk** |
+| 11 | trunk | 18（块数） |
+| 18 | `model.linear_global` | `ginputw` |
+
+**修正三步**：
+1. 删掉第 4-10 行（7 行 postProcessParams）
+2. `model.linear_global` → `ginputw`（格式相同）
+3. 尾部追加 `SNPE_OUTPUT_LAYERS=PartitionedCall/OutputOp,PartitionedCall/OutputOp_1,PartitionedCall/OutputOp_2`
+
+## HTP 只支持 8-bit 权重 + 8-bit 激活（2026-12-20）
+
+实测 b60 的两种 16-bit 尝试都失败：
+- `--act_bitwidth 16` → `No backend could validate Op=InputSpatial_converted_QNN_DATATYPE_UFIXED_POINT_16`
+- `--weights_bitwidth 16` → `No backend could validate Op=conv1 Type=Conv2d`
+
+16-bit 只能在 CPU（Eigen）上跑（165 nnEvals/s），DSP 上不可用。
+
+## 官方 b40/b60 的位置（2026-12-20）
+
+`https://github.com/aki65/aki65.github.io/releases`（共 150 个版本，15 页）：
+
+| 模型 | 版本 | 文件 |
+|---|---|---|
+| b40 | v1.17.1 | `kata1-b40c256-s11101799168-d2715431527.tflite`（197 MB） |
+| b60 | v1.15.0 | `kata1-b60c320-s5830413056-d2821299197.tflite`（117 MB） |
+
+官方 b40/b60 也是 **tap-split 结构**（输出只有 1 个 trunk，head 在 CPU），不是完整图。
