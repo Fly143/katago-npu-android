@@ -15,7 +15,7 @@
 | tflite b40 | `.tflite` + `.bin.gz` | 0.9144 | — |
 | tflite b60 | `.tflite` + `.bin.gz` | 0.8835 | — |
 | **DLC b18（完整图）** | `.dlc` + `.bin.gz` | 与 float 一致 | **356.74** |
-| **DLC b28（完整图）** | `.dlc` + `.bin.gz` | 0.9713（tap-split 口径） | **180.60** |
+| **DLC b28（完整图）** | `.dlc` + `.bin.gz` | 0.9076 | **180.60** |
 
 验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
 
@@ -377,6 +377,8 @@ python scripts/build_full18.py full18 gpsum
 | b18 完整图 | head 在图内 | 27.3 MB | **356.74** |
 | b18 tap-split（旧） | head 在 CPU | 27.2 MB | 348.96 |
 | b28 完整图 | head 在图内 | 77.2 MB | 180.60 |
+
+b28 精度（60 局面）：meanCorr **0.9076**、top1 47/60、最差 0.0410。
 
 精度（q000：单白子 D16，贴目 7.5）：
 
