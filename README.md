@@ -171,8 +171,9 @@ HTP 版本与 SoC 对应（来源：高通 QAIRT 文档、pytorch/executorch `qc
 | `libtensorflowlite.so`（TFLite 运行时） | [TensorFlow Lite Android SDK](https://github.com/tensorflow/tensorflow/releases)，取 AAR 内 `jni/arm64-v8a/` |
 | 安装与目录结构 | [QAIRT 安装文档](https://docs.qualcomm.com/doc/80-70033-15B/topic/qairt-install.html) |
 
-注意两点：QAIRT 已把 SNPE 与 QNN 合并进同一个 SDK（不再单独发 SNPE 包）；
-SDK 要求 **Ubuntu 22.04** 主机，Windows / macOS 需先在虚拟机里跑。
+注意：QAIRT 已把 SNPE 与 QNN 合并进同一个 SDK（不再单独发 SNPE 包）。
+QAIRT 提供 **Windows 原生版本**（`bin/x86_64-windows-msvc/`），本项目的量化流程
+全部在 Windows 上完成，不需要 Linux 虚拟机。
 
 ## 集成方需要自己负责的部分（本仓库只提供引擎）
 

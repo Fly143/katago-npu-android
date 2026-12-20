@@ -32,17 +32,31 @@
 | Python | 3.10+ | 跑量化脚本 | 需装 `onnx`、`numpy`、`tensorflow`（tflite 路径） |
 | KataGo 引擎 | 本仓库构建 | `dumponnx` 导出 ONNX | 见 `docs/building.md` |
 
-QAIRT 要求 **Ubuntu 22.04** 主机；Windows / macOS 需在虚拟机里跑。
+**QAIRT 支持 Windows**（`bin/x86_64-windows-msvc/`），本项目的全部量化流程都在
+Windows 上完成，不需要 Linux 虚拟机。
 
 ### 0.2 源模型
 
 量化输入是**官方发布的模型文件**（`.bin.gz` 存根 + `.tflite`/`.dlc` 权重）。
 
-| 模型 | 获取 |
-| --- | --- |
-| b18 | 官方 release 的 `kata1-b18c384nbt-*.bin.gz` + `.dlc` |
-| b20 / b40 / b60 | 官方 release 的 `.tflite` + `.bin.gz` |
-| b28 | 官方 release 的 `.dlc` + `.bin.gz` |
+两个来源，任选其一：
+
+**A. 本项目的分发目录**（已按用途分好）
+
+| 目录 | 内容 | 用于 |
+| --- | --- | --- |
+| `1/` | `.txt.gz` / `.bin.gz` 存根 | tflite 量化 |
+| `2/` | `.bin.gz` 存根 + 配套权重 | DLC 量化 |
+
+**B. 官方 release 下载**
+
+<https://github.com/aki65/aki65.github.io/releases>（共 150 个版本，15 页）
+
+| 模型 | 版本 | 文件 |
+| --- | --- | --- |
+| b18 | v1.20.5 | `kata1-b18c384nbt-*.dlc` + `.bin.gz` |
+| b20 / b40 / b60 | v1.22.10 / v1.17.1 / v1.15.0 | `.tflite` + `.bin.gz` |
+| b28 | v1.23.14 | `.dlc` + `.bin.gz` |
 
 **注意**：官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7），
 `build_full18.py` 会自动修正；其他脚本需要先手工修正。
