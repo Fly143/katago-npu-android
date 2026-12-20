@@ -1063,3 +1063,31 @@ model.value_head.conv_ownership
 | b60 | v1.15.0 | `kata1-b60c320-s5830413056-d2821299197.tflite`（117 MB） |
 
 官方 b40/b60 也是 **tap-split 结构**（输出只有 1 个 trunk，head 在 CPU），不是完整图。
+
+## 运行目录必须有 hexagon/ 子目录（2026-12-20）
+
+**症状**：
+```
+No backend could validate Op=model.conv_spatial Type=Conv2d error code=3110
+SNPE: Build -> FAIL
+```
+
+**根因**：引擎不只看 `ADSP_LIBRARY_PATH`，**还会从 cwd（当前工作目录）找 `hexagon/` 子目录**。
+目录里没有 `hexagon/`，skel 加载失败。
+
+| 目录 | cwd 下有 hexagon/ | 结果 |
+|---|---|---|
+| `/data/local/tmp/bench/` | 有 | `Build -> OK` |
+| `/data/local/tmp/n1/` | 没有 | `Build -> FAIL` |
+
+**这不是模型问题，也不是环境问题** —— 同一个 DLC、同一个 bin.gz，换目录结果不同。
+
+**解法**：
+```sh
+ln -s /data/local/tmp/bench/hexagon <运行目录>/hexagon
+```
+
+加完软链接后立即 `Build -> OK`。
+
+**排查要点**：换目录测试时，先确认新目录有 `hexagon/`。
+不要误判成「环境炸了」或「DLC 无法重新 build」。

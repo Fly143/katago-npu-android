@@ -27,8 +27,22 @@ Usage:
   CALIB_IL      校准列表（默认 _tmp/calib_set/input_list_c.txt）
   FULL_ONNX     完整图 onnx（默认 _tmp/bf2.onnx）
   BASE_ENC      基准编码 JSON（默认 _tmp/b18_taps_c_i8c_encoding.json）
+  MODEL_NAME    产物名（默认从 onnx 名推）
+  OUT_DIR       产物目录（默认 KATAGO_TMP）
+  STUB_BASE     存根骨架（默认 _tmp/aki/b18_off2.bin.gz）
+
+产物：
+  <OUT_DIR>/<MODEL_NAME>.dlc      量化后的网络
+  <OUT_DIR>/<MODEL_NAME>.bin.gz   配套存根（含正确的 SNPE_OUTPUT_LAYERS）
 
 前置：pool_rewrite.py + mask_const.py 改写后的完整图（_tmp/bf2.onnx）。
+
+⚠️ 部署到设备时，**运行目录必须有 hexagon/ 子目录**（skel 所在）。
+   引擎不只看 ADSP_LIBRARY_PATH，还会从 cwd 找 hexagon/。
+   缺了会报：
+     No backend could validate Op=model.conv_spatial Type=Conv2d error code=3110
+   这不是模型或环境问题，是目录缺 hexagon/。
+   解法：ln -s <有 hexagon 的目录>/hexagon <运行目录>/hexagon
 """
 import json
 import os
@@ -43,6 +57,13 @@ BIN = SDK + r"\bin\x86_64-windows-msvc"
 ONNX = os.environ.get("FULL_ONNX", TMP + r"\bf2.onnx")
 IL = os.environ.get("CALIB_IL", TMP + r"\calib_set\input_list_c.txt")
 BASE_ENC = os.environ.get("BASE_ENC", TMP + r"\b18_taps_c_i8c_encoding.json")
+
+# 产物名（DLC 与存根都用这个名字，与最终模型文件名一致）
+# 默认从 onnx 的文件名推，也可用 MODEL_NAME 覆盖
+MODEL_NAME = os.environ.get(
+    "MODEL_NAME",
+    os.path.splitext(os.path.basename(ONNX))[0].replace("_n4", "").replace("_n3", ""))
+OUT_DIR = os.environ.get("OUT_DIR", TMP)
 
 # 完整图的 5 个输出头
 OUTS = [
@@ -70,8 +91,8 @@ def main():
     tag = sys.argv[1]
     subs = [s for s in sys.argv[2].split(",") if s] if len(sys.argv) > 2 else []
 
-    F32 = TMP + rf"\full_{tag}_f32.dlc"
-    I8 = TMP + rf"\full_{tag}_i8c.dlc"
+    F32 = os.path.join(OUT_DIR, rf"{MODEL_NAME}_f32.dlc")
+    I8 = os.path.join(OUT_DIR, MODEL_NAME + ".dlc")
     OVR = TMP + rf"\full_{tag}_override.json"
 
     base = json.load(open(BASE_ENC))["activation_encodings"]
@@ -158,7 +179,7 @@ def dlc_output_nodes(dlc_path):
 
 
 def write_stub(dlc_path, tag, out_tensors):
-    """生成 .bin.gz 存根。
+    """生成 .bin.gz 存根（与 DLC 同名）。
 
     结构（引擎 snpebackend 的解析顺序）：
       行 0-3 : name / modelVersion / numInputChannels / numInputGlobalChannels
@@ -169,6 +190,9 @@ def write_stub(dlc_path, tag, out_tensors):
 
     这里的权重直接从 onnx 里搬不现实（要按 KataGo 文本格式序列化），
     所以复用现成的官方存根骨架，只替换末尾的 SNPE_OUTPUT_LAYERS。
+
+    输出文件名**与 DLC 同名**（<name>.dlc -> <name>.bin.gz），
+    引擎按同名配对找 tflite/dlc，名字不一致会加载失败。
     """
     import gzip
     import re
@@ -194,7 +218,13 @@ def write_stub(dlc_path, tag, out_tensors):
     else:
         raw = raw.rstrip(b"\n") + b"\n\n" + line
 
-    dst = os.path.join(TMP, f"b18_{tag}.bin.gz")
+    # 模型名 = DLC 文件名（不含扩展名）
+    name = os.path.splitext(os.path.basename(dlc_path))[0]
+    # 存根首行也必须是这个名字
+    nl = raw.find(b"\n")
+    raw = name.encode() + raw[nl:]
+
+    dst = os.path.join(os.path.dirname(dlc_path), name + ".bin.gz")
     with gzip.open(dst, "wb", compresslevel=9) as f:
         f.write(raw)
     return dst
