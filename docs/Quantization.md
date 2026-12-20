@@ -42,7 +42,22 @@ Windows 上完成，不需要 Linux 虚拟机。
 
 <https://github.com/lightvector/KataGo/releases>
 
-下载对应平台的压缩包，解压即可用。
+**必须下载带 ONNX 后端的版本**（`dumponnx` 只在 ONNX/TensorRT 构建里存在）：
+
+| 平台 | 下载 | 说明 |
+| --- | --- | --- |
+| Windows | `katago-windows-x64-*.zip`（ONNX 版） | 含 `katago.exe` + `onnxruntime.dll` |
+| Linux | `katago-linux-x64-*.tgz`（ONNX 版） | 含 `katago` + `libonnxruntime.so` |
+
+**注意**：纯 CPU 版（`Eigen`）没有 `dumponnx` 子命令，跑了会报
+`unrecognized command: dumponnx`。下载时认准文件名里的 `onnx`。
+
+解压后验证：
+
+```bash
+katago.exe dumponnx -model <模型>.bin.gz -out test.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
+# 成功会输出：Wrote test.onnx (... bytes)
+```
 
 ### 0.2 源模型
 
