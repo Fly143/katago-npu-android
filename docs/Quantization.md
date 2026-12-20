@@ -39,13 +39,13 @@ Windows 上完成，不需要 Linux 虚拟机。
 
 量化输入是**官方发布的模型文件**。本项目**不分发权重**，需要自己下载。
 
-#### 来源 A：KataGo 官方训练站（推荐，匿名可下）
+**唯一来源：KataGo 官方训练站**
 
 ```bash
 # 架构清单与各尺寸最新权重
 #   https://katagotraining.org/networks/
 
-# 直链（HEAD 会 302，用 GET）
+# 直链（匿名可下；HEAD 会 302，用 GET）
 curl -L -o <name>.bin.gz \
   https://media.katagotraining.org/uploaded/networks/models/kata1/<name>.bin.gz
 ```
@@ -57,37 +57,12 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
   https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b20c256x2-s5303129600-d1228401921.bin.gz
 ```
 
-#### 来源 B：本项目分发目录（如果拿到了打包产物）
-
-| 目录 | 内容 | 用于 |
-| --- | --- | --- |
-| `1/` | `.txt.gz` / `.bin.gz` 存根 | tflite 量化 |
-| `2/` | `.bin.gz` 存根 + 配套权重 | DLC 量化 |
-
-#### 为什么不用别人转好的 tflite / dlc
-
-社区发布的一些 `.tflite` 是给**联发科**平台编的（带 `MTKEXT_DIV` 等自定义算子），
-在高通上加载会报：
-
-```
-ERROR: Encountered unresolved custom op: MTKEXT_DIV.
-ERROR: Node number 24 (MTKEXT_DIV) failed to prepare.
-```
-
-实测：
-
-| 产物 | 平台 | 高通上能否加载 |
-| --- | --- | --- |
-| b18 `.tflite` | 联发科 | ✗ `MTKEXT_DIV` |
-| b40 `.tflite` | 高通 | ✓ `whiteWin 0.991715` |
-| b60 `.tflite` | 高通 | ✓ `whiteWin 0.987628` |
-
-所以：**先确认产物的目标平台**。联发科版在高通上用不了，反之亦然。
-不确定的话，用来源 A 的权重自己转（本仓库脚本）。
+下载到的是 `.bin.gz` 存根（含模型结构 + 头部权重）。**tflite 路径**还需要对应的
+`.tflite` 权重；**DLC 路径**用 `katago dumponnx` 从 `.bin.gz` 导出 ONNX 再转。
 
 #### 格式注意
 
-下载的 `.bin.gz` 格式可能与本引擎不同（见 `docs/Pitfalls.md` §3.7）：
+官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7）：
 
 | 行 | 官方 | 本引擎 |
 | --- | --- | --- |
