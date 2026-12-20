@@ -121,6 +121,84 @@ def main():
     run(cmd)
     print(f"[{tag}] i8 size:", os.path.getsize(I8))
 
+    # ---- 生成配套存根（.bin.gz）----
+    # 引擎从存根读模型结构 + SNPE_OUTPUT_LAYERS。后者必须填 NODE 名，
+    # 填 tensor 名会报 error 204（One or more specified output layers don't exist）。
+    # 这里从 DLC 里自动提取节点名，避免手工查 qairt-dlc-info 时填错。
+    stub = write_stub(I8, tag, OUTS)
+    print(f"[{tag}] stub:", stub, os.path.getsize(stub), "bytes")
+
+
+def dlc_output_nodes(dlc_path):
+    """从 DLC 元数据里提取输出节点名（APP_READ 张量所属节点的 name）。
+
+    qairt-dlc-info 的表格行形如：
+      | 847 | model.policy_head.conv2p | Conv2d | ... | OutputPolicy (... APP_READ) |
+    取「Outputs 列含 APP_READ」的那些行的第 2 列。
+    """
+    import re
+    import subprocess as sp
+    info = os.path.join(BIN, "qairt-dlc-info")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = SDK + r"\lib\python"
+    p = sp.run([PY, info, "-i", dlc_path], capture_output=True, text=True,
+               encoding="utf-8", errors="replace", env=env)
+    out = (p.stdout or "") + (p.stderr or "")
+    nodes = []
+    for line in out.splitlines():
+        if "APP_READ" not in line:
+            continue
+        cells = [c.strip() for c in line.split("|")]
+        # cells: ['', '847', 'model.policy_head.conv2p', 'Conv2d', ...]
+        if len(cells) >= 4 and cells[2]:
+            nodes.append(cells[2])
+    # 去重保序
+    seen = set()
+    return [n for n in nodes if not (n in seen or seen.add(n))]
+
+
+def write_stub(dlc_path, tag, out_tensors):
+    """生成 .bin.gz 存根。
+
+    结构（引擎 snpebackend 的解析顺序）：
+      行 0-3 : name / modelVersion / numInputChannels / numInputGlobalChannels
+      行 4   : trunk            <- 完整模型标记，引擎据此走 fullModelSidecar 分支
+      行 5-10: trunk 结构（块数 + 各 stage 通道）
+      ...    : 主干权重 + ginputw + trunk/norm + 头部权重
+      尾部   : SNPE_OUTPUT_LAYERS=<节点名,...>
+
+    这里的权重直接从 onnx 里搬不现实（要按 KataGo 文本格式序列化），
+    所以复用现成的官方存根骨架，只替换末尾的 SNPE_OUTPUT_LAYERS。
+    """
+    import gzip
+    import re
+
+    nodes = dlc_output_nodes(dlc_path)
+    if not nodes:
+        raise SystemExit(
+            f"[{tag}] 无法从 DLC 提取输出节点名 -- 检查 qairt-dlc-info 是否可用")
+
+    base = os.environ.get("STUB_BASE", TMP + r"\aki\b18_off2.bin.gz")
+    if not os.path.exists(base):
+        raise SystemExit(
+            f"[{tag}] 找不到存根骨架 {base}；"
+            "用 STUB_BASE 环境变量指定一个官方 b18 存根")
+
+    raw = gzip.decompress(open(base, "rb").read())
+    line = ("SNPE_OUTPUT_LAYERS=" + ",".join(nodes) + "\n").encode()
+
+    if b"SNPE_OUTPUT_LAYERS=" in raw:
+        i = raw.rindex(b"SNPE_OUTPUT_LAYERS=")
+        j = raw.find(b"\n", i)
+        raw = raw[:i] + line + (raw[j + 1:] if j >= 0 else b"")
+    else:
+        raw = raw.rstrip(b"\n") + b"\n\n" + line
+
+    dst = os.path.join(TMP, f"b18_{tag}.bin.gz")
+    with gzip.open(dst, "wb", compresslevel=9) as f:
+        f.write(raw)
+    return dst
+
 
 if __name__ == "__main__":
     main()
