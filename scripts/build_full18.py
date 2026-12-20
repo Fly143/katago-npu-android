@@ -139,6 +139,8 @@ def main():
            "--target_backend", "HTP",
            "--act_bitwidth", "8", "--weights_bitwidth", "8",
            "--bias_bitwidth", "8", "--float_bitwidth", "32"]
+    if os.environ.get("DUMP_ENC"):
+        cmd.append("--dump_encoding_json")
     run(cmd)
     print(f"[{tag}] i8 size:", os.path.getsize(I8))
 
