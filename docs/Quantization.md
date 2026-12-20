@@ -1980,3 +1980,145 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 
 「达不到官方程度」的前提不成立：官方 release 的 int8 精度从未测到（接口不匹配 +
 结构不同），而本仓库 int8 与 app 自己的 b18 高度一致。
+
+---
+
+## 交付产物与验证（2026-12-20）
+
+### tflite 产物（5 个模型）
+
+统一流水线：`fold_norm → pool_rewrite → mask_const → onnx2tf → 量化 → 重排`。
+
+| 源模型 | 大小 | meanCorr | top1 | L1(TV) | 最差局面 | FC |
+|---|---|---|---|---|---|---|
+| `kata1-b10c128-...d204142634` | 3.1 MB | 0.9641 | 49/60 | 0.1232 | 0.7631 | 0 |
+| `kata1-b15c192-...d466197061` | 10.1 MB | **0.9765** | 53/60 | **0.1020** | 0.7621 | 0 |
+| `kata1-b20c256x2-...d1228401921` | 23.8 MB | 0.9518 | 44/60 | 0.1368 | 0.5871 | 1 |
+| `kata1-b40c256-...d3197353276` | 47.3 MB | 0.9144 | 43/60 | 0.1950 | 0.4541 | 0 |
+| `kata1-b60c320-...d3726032357` | 109.7 MB | 0.8835 | 40/60 | 0.2208 | 0.4114 | 0 |
+
+验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
+本地口径与官方口径（引擎 `kata-raw-nn`）系统性差约 0.008，相对比较有效。
+
+**b20 保留 1 个 `FULLY_CONNECTED`**：onnx2tf 自己把 `ginputw` 的 Gemm 转出来的，
+精度比手工转 Conv 高 0.026，速度不变。
+
+### b20 与原版引擎逐项对比（唯一有官方基准的型号）
+
+| 指标 | 原版引擎+原版 b20 | 我们 | 差距 |
+|---|---|---|---|
+| meanCorr | 0.9622 | 0.9596 | **-0.26%** |
+| top1 | 46/60 | 46/60 | **持平** |
+| L1(TV) | 0.1241 | 0.1282 | +0.004 |
+| nnEvals/s | 1029.9 | 907.0 | -11.9% |
+| 文件大小 | 25.4 MB | 22.7 MB | -11% |
+| delegate 分区 | 1 | 1 | 持平 |
+
+### b20 精度差距分布（60 局面，与原版逐位置）
+
+| 手数 | 我们 | 原版 | 差距 |
+|---|---|---|---|
+| 0-8 | 0.8822 | 0.8713 | **-0.011（我们更好）** |
+| 9-30 | 0.9174 | 0.9316 | +0.014 |
+| 31-60 | 0.9735 | 0.9815 | +0.008 |
+| 61-100 | 0.9747 | 0.9739 | -0.001 |
+| 101-200 | 0.9876 | 0.9879 | +0.000 |
+
+差距集中在**中盘 9-60 手**，由少数局面主导：pos 24（8 手）单个局面贡献 0.39
+（我们 0.5633 vs 原版 0.9530，top-2 选点被量化反了）。
+
+### DLC 产物（b18 完整图）
+
+| 源模型 | 产物 | 大小 | 结构 | nnEvals/s |
+|---|---|---|---|---|
+| `kata1-b18c384nbt-...d4316597426` | `.dlc` + `.bin.gz` | 27.3 MB | **完整图（head 在图内）** | **356.74** |
+
+#### 为什么从 tap-split 改为完整图
+
+tap-split 把 head 拆到 CPU 后，float head 消费的是**未与主干协同校准**的 int8 tap，
+value 精度损失明显（同一局面 0.6369，官方 1.0000）。完整图让量化器把 trunk + head
+一起校准，误差协同。
+
+#### 三方对照（BadukAI eng8 + SNPE 2.51，4 线程，400 visits）
+
+| 权重 | 结构 | nnEvals/s | 与官方差 |
+|---|---|---|---|
+| 官方 b18（release v1.20.5） | head 在图内 | **384.56** | — |
+| **本版（完整图）** | head 在图内 | **356.74** | **-7.2%** |
+| 旧版 gpsum16（tap-split） | head 在 CPU | 348.96 | -9.3% |
+
+#### 精度对照（q000：单白子 D16，贴目 7.5）
+
+| 权重 | whiteWin | whiteLead |
+|---|---|---|
+| 官方 b18 | 1.000000 | 34.901 |
+| **本版（完整图）** | **1.000000** | **34.167** |
+| 旧版 gpsum16（tap-split） | 0.991537 | 15.599 |
+
+**完整图与官方一致**（whiteLead 差 0.7），tap-split 偏离 19.3。
+
+#### 构建方法
+
+```sh
+# 1. 图改写（QNN 兼容性）
+python _tmp/bt2/pool_rewrite.py _tmp/b18_full.onnx _tmp/bf1.onnx
+python _tmp/bt2/mask_const.py  _tmp/bf1.onnx  _tmp/bf2.onnx
+
+# 2. 量化（gpsum 16-bit，自动生成存根）
+CALIB_IL=D:/DS/_tmp/calib_full.txt \
+PYTHONPATH=D:/DS/tools/qairt/qairt/2.51.0.260929/lib/python \
+python scripts/build_full18.py full18 gpsum
+```
+
+**输入**：`InputSpatial` (1,22,19,19) / `InputMask` (1,1,19,19) / `InputGlobal` (1,19,1,1)
+**输出**：5 个头（OutputPolicy / OutputValue / OutputScoreValue / OutputOwnership / OutputPolicyPass）
+
+`build_full18.py` 会自动从 DLC 提取输出节点名并生成配套存根（`<MODEL_NAME>.bin.gz`）。
+
+### 部署
+
+```sh
+adb push <name>.tflite  /data/data/<pkg>/files/app/
+adb push <name>.bin.gz  /data/data/<pkg>/files/app/
+adb shell su 0 chown <uid>:<uid> /data/data/<pkg>/files/app/<name>.*
+```
+
+`-model` 指向 `.bin.gz`，引擎自动找同名的 `.tflite` 或 `.dlc`。
+
+### 已知限制
+
+- **只对 19×19 满盘有效**（mask_sum 折成了常量 361）。
+- b40/b60 精度（0.9144/0.8835）低于 b20，大模型 int8 量化损失更大；
+  如需更高精度可用 float16（精度无损但速度慢约 30%）。
+- HTP 后端**只支持 8-bit 权重 + 8-bit 激活**，16-bit 只能在 CPU（Eigen）上跑。
+- 剩余约 12% 速度差距来自 25 个未融合的 bias Add 和 13 个 1×1 conv（原版全是 3×3）。
+
+### 已验证无效的方向（不要重试）
+
+- **删掉 gpsum 的 ×361 / ÷361**：图改写数值等价（max|diff| 7.6e-6），但量化后
+  反而更差（0.9518 → 0.9216）。因为 ×361 与 ÷361 在量化上是**精度中性**的——
+  误差也一起被 361 缩放，删掉不改变有效精度。
+
+- **主干单输出 + 引擎 CPU 算头**：本地验证 +0.022（0.9518 → 0.9741），但设备端
+  三种切点（`rconv20` / `trunk/norm/bias` / `trunk/tip/mask`）全部低于整图
+  （0.887 / 0.877 / 0.836 vs 0.910）。
+
+  **根因（已定位到数据格式）**：`fold_norm` 把 `g1/norm`、`v1/norm` 折进了卷积
+  （ONNX 里这两个节点已不存在，权重是 `g1/w.W.folded`），但 `.bin.gz` 存根里
+  仍然带着 `g1/norm`、`v1/norm` 的 beta。引擎的 CPU 头对 g1/p1/v1 **无条件**
+  调一次 `bnRelu`，于是 folded bias 被加了两次。
+
+  把存根里 `g1/norm`、`v1/norm` 的 beta 置 0 后，设备端反而塌成均匀分布
+  （0.029）——说明存根里的头部权重与 ONNX 的 folded 权重并非简单对应关系，
+  需要引擎侧统一「存根头部权重是否已折叠」的约定。
+
+  **结论：这条路要动引擎，不是量化流水线能解决的。** 要么生成未折叠的存根
+  头部权重，要么让引擎对已折叠的头部跳过 `bnRelu`。
+
+- **b60 的 gpsum 归一化**：把 `Mul(×361)` 改成 `Mul(×1)`（同时把下游 `Div` 的
+  分母换成 `AvgPool_m`，数值完全等价），gpsum 步长从 26.4 降到 1.42（18 倍），
+  但精度反而从 0.8835 降到 0.8771。**b60 的瓶颈不在 gpsum，在 trunk 深度**
+  （52 个 block，末端步长 0.62 vs 首端 0.018，粗 34 倍）。
+
+- **b60 全 16-bit / 权重 16-bit**：HTP 后端直接拒绝
+  （`UFIXED_POINT_16` 输入 / `conv1` Conv2d 验证失败）。16-bit 只能走 CPU。
