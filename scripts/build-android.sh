@@ -26,8 +26,8 @@ SRC_DIR="$(to_win "$SRC_DIR")"
 
 ABI="${ABI:-arm64-v8a}"
 BACKEND="${BACKEND:-HYBRID}"
-NDK="${NDK:-D:/DS/tools/android-ndk-r27c}"
-EIGEN3_INCLUDE_DIRS="${EIGEN3_INCLUDE_DIRS:-D:/DS/tools/eigen-3.4.0}"
+NDK="${NDK:?请设置 NDK 环境变量指向 Android NDK r27c}"
+EIGEN3_INCLUDE_DIRS="${EIGEN3_INCLUDE_DIRS:?请设置 EIGEN3_INCLUDE_DIRS 指向 Eigen 3.4.0}"
 BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build-android/$ABI}"
 
 # Android 33 (Android 13)。NDK r27c 支持到 API 35。

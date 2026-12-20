@@ -33,13 +33,25 @@ ls ~/AppData/Local/Programs/Python/Python311/Scripts/{cmake,ninja}.exe
 
 ## 2. 编译
 
+`build-android.sh` 需要两个环境变量（脚本不再内置默认路径）：
+
+| 变量 | 指向 | 示例 |
+| --- | --- | --- |
+| `NDK` | Android NDK r27c 根目录 | `/opt/android-ndk-r27c` |
+| `EIGEN3_INCLUDE_DIRS` | Eigen 3.4.0 根目录（含 `Eigen/Core`） | `/opt/eigen-3.4.0` |
+
 ```bash
+export NDK=<NDK 根目录>
+export EIGEN3_INCLUDE_DIRS=<Eigen 根目录>
+
 # 纯 CPU（Eigen），无任何外部依赖，用来验证工具链
 BACKEND=EIGEN scripts/build-android.sh
 
 # 完整后端（Eigen + TFLite/QNN + SNPE）
 scripts/build-android.sh
 ```
+
+可选变量：`ABI`（默认 `arm64-v8a`）、`BUILD_DIR`（默认 `build-android`）。
 
 产物：`build-android/arm64-v8a/libkatago.so`（PIE 可执行文件，非共享库）。
 

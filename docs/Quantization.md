@@ -191,7 +191,32 @@ python scripts/validate_positions.py --dumps ./val_mid \
     --sweep ./val_mid_out.txt --onnx ./b18_full.onnx --limit 60
 ```
 
-### 2.9 脚本清单
+### 2.9 环境变量
+
+量化脚本**不内置任何路径**，全部通过环境变量配置：
+
+| 变量 | 指向 | 用于 |
+| --- | --- | --- |
+| `QAIRT_SDK` | QAIRT 2.51 根目录 | `build_t8pc.py` / `build_tap_sel16.py` / `build_full18.py` |
+| `KATAGO_PY` | Python 解释器（需装 onnx / tensorflow） | 同上 |
+| `KATAGO_TMP` | 工作目录（放 onnx / dlc / 校准集） | 同上 |
+| `CALIB_IL` | 校准列表文件 | `build_tap_sel16.py` / `build_full18.py` |
+| `BASE_ENC` | 基准编码 JSON | 同上 |
+| `MODEL_NAME` | 产物名（默认从 onnx 名推） | `build_full18.py` |
+| `OUT_DIR` | 产物目录（默认 `KATAGO_TMP`） | 同上 |
+| `STUB_BASE` | 存根骨架 | 同上 |
+
+示例：
+
+```bash
+export QAIRT_SDK=/opt/qairt/2.51.0.260929
+export KATAGO_PY=$(which python3)
+export KATAGO_TMP=$PWD/work
+
+python scripts/build_full18.py full18 gpsum
+```
+
+### 2.10 脚本清单
 
 | 脚本 | 用途 |
 | --- | --- |
@@ -207,6 +232,8 @@ python scripts/validate_positions.py --dumps ./val_mid \
 | `scripts/validate_positions.py` | 60 局面验证 |
 | `scripts/quantize_dlc.py` | 通用 dlc 量化 |
 | `scripts/verify_int8.py` | int8 与 float 的一致性抽查 |
+| `scripts/pool_rewrite.py` | `ReduceMean/Max/Sum(x,[2,3])` → `AveragePool/MaxPool` |
+| `scripts/mask_const.py` | 折叠 `mask_sum` 的 sqrt/div 为常量 |
 
 ---
 
@@ -230,8 +257,8 @@ value 精度损失明显。完整图让量化器把 trunk + head 一起校准，
 
 ```bash
 # 1. 图改写（QNN 兼容性）
-python _tmp/bt2/pool_rewrite.py _tmp/b18_full.onnx _tmp/bf1.onnx
-python _tmp/bt2/mask_const.py  _tmp/bf1.onnx  _tmp/bf2.onnx
+python scripts/pool_rewrite.py <b18_full.onnx> <bf1.onnx>
+python scripts/mask_const.py   <bf1.onnx>      <bf2.onnx>
 
 # 2. 量化（gpsum 16-bit，自动生成存根）
 CALIB_IL=<校准列表> \

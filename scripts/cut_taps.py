@@ -9,19 +9,17 @@
 对比我们在 trunk 原始输出处切图时的量程 [-1243.2, 763.2]（int8 步长 7.87），
 差的正是这个边界——原版能跑纯 int8，靠的是切点，不是位宽。
 
-用法： python cut_taps.py
-输入： b18_gembed.onnx（已改接 ginputresult 的 trunk 图）
-      b18_full.onnx （全图，用来取头部第一层卷积节点）
-输出： b18_taps.onnx
+用法： python scripts/cut_taps.py --base <trunk图> --full <全图> --out <输出>
+输入： --base 已改接 ginputresult 的 trunk 图
+      --full  dumponnx 导出的全图（用来取头部第一层卷积节点）
+输出： --out  tap 图
 """
 import argparse
 
 import onnx
 from onnx import helper
 
-BASE = r"D:/DS/_tmp/b18_gembed.onnx"          # 已含 ginputresult 改接，输出 911
-FULL = r"D:/DS/_tmp/b18_full.onnx"            # 全图，取头部节点
-OUT = r"D:/DS/_tmp/b18_taps.onnx"
+# 输入输出通过命令行传入（见 --base / --full / --out），此处只保留常量
 
 TRUNK = "model.blocks.17/911"
 TAPS = [
@@ -33,9 +31,9 @@ TAPS = [
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--base", default=BASE, help="trunk 图（已改接 ginputresult）")
-    ap.add_argument("--full", default=FULL, help="dumponnx 导出的全图")
-    ap.add_argument("--out", default=OUT, help="输出 tap 图")
+    ap.add_argument("--base", required=True, help="trunk 图（已改接 ginputresult）")
+    ap.add_argument("--full", required=True, help="dumponnx 导出的全图")
+    ap.add_argument("--out", required=True, help="输出 tap 图")
     args = ap.parse_args()
 
     base = onnx.load(args.base)

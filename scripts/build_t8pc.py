@@ -27,15 +27,16 @@ import os
 import subprocess
 import sys
 
-SDK = r"D:\DS\tools\qairt\qairt\2.51.0.260929"
-PY = r"D:\DS\venv310\Scripts\python.exe"
-BIN = SDK + r"\bin\x86_64-windows-msvc"
-ONNX = r"D:\DS\_tmp\b18_taps_pool_c.onnx"
-F32 = r"D:\DS\_tmp\b18_taps_c_f32.dlc"
-I8 = r"D:\DS\_tmp\b18_taps_c_i8c.dlc"
-IL = r"D:\DS\_tmp\calib_set\input_list_c.txt"
-OVR = r"D:\DS\_tmp\tap_override.json"
-ENCJSON = r"D:\DS\_tmp\tap_enc_dump.json"
+SDK = os.environ.get("QAIRT_SDK") or sys.exit("请设置 QAIRT_SDK 指向 QAIRT 2.51 根目录")
+PY = os.environ.get("KATAGO_PY") or sys.exit("请设置 KATAGO_PY 指向 Python 解释器")
+TMP = os.environ.get("KATAGO_TMP") or sys.exit("请设置 KATAGO_TMP 指向工作目录")
+BIN = os.path.join(SDK, "bin", "x86_64-windows-msvc")
+ONNX = os.path.join(TMP, "b18_taps_pool_c.onnx")
+F32 = os.path.join(TMP, "b18_taps_c_f32.dlc")
+I8 = os.path.join(TMP, "b18_taps_c_i8c.dlc")
+IL = os.path.join(TMP, "calib_set", "input_list_c.txt")
+OVR = os.path.join(TMP, "tap_override.json")
+ENCJSON = os.path.join(TMP, "tap_enc_dump.json")
 
 TAPS = ["model.policy_head.conv1p/918",
         "model.policy_head.biasg/bias/921",
