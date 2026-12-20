@@ -1028,7 +1028,22 @@ ADSP_LIBRARY_PATH=/data/local/tmp/bench/hexagon:/vendor/lib/rfsa/adsp:/vendor/ds
 **修正三步**：
 1. 删掉第 4-10 行（7 行 postProcessParams）
 2. `model.linear_global` → `ginputw`（格式相同）
-3. 尾部追加 `SNPE_OUTPUT_LAYERS=PartitionedCall/OutputOp,PartitionedCall/OutputOp_1,PartitionedCall/OutputOp_2`
+3. 尾部追加 `SNPE_OUTPUT_LAYERS=<节点名,逗号分隔>`
+
+**注意：`SNPE_OUTPUT_LAYERS` 必须填 NODE 名，不能填 tensor 名**（tensor 名报 error 204）。
+
+官方 DLC 的节点名是 `PartitionedCall/OutputOp*`；
+我们自己的完整图 DLC 节点名是：
+
+```
+model.policy_head.conv2p
+model.policy_head.linear_pass
+model.value_head.linear_valuehead
+model.value_head.linear_miscvaluehead
+model.value_head.conv_ownership
+```
+
+查节点名：`qairt-dlc-info -i <dlc>`，找 `APP_READ` 那些行的第 2 列。
 
 ## HTP 只支持 8-bit 权重 + 8-bit 激活（2026-12-20）
 
