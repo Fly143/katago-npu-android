@@ -20,6 +20,67 @@
 
 ---
 
+## 零、从零开始：前置条件
+
+量化一条权重需要四样东西，缺一样都跑不通。
+
+### 0.1 工具链
+
+| 组件 | 版本 | 用途 | 获取 |
+| --- | --- | --- | --- |
+| QAIRT SDK | **2.51.0.260929** | `qairt-quantizer` / `qairt-dlc-info` / `snpe-onnx-to-dlc` | [Qualcomm AI Runtime SDK](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt) |
+| Python | 3.10+ | 跑量化脚本 | 需装 `onnx`、`numpy`、`tensorflow`（tflite 路径） |
+| KataGo 引擎 | 本仓库构建 | `dumponnx` 导出 ONNX | 见 `docs/building.md` |
+
+QAIRT 要求 **Ubuntu 22.04** 主机；Windows / macOS 需在虚拟机里跑。
+
+### 0.2 源模型
+
+量化输入是**官方发布的模型文件**（`.bin.gz` 存根 + `.tflite`/`.dlc` 权重）。
+
+| 模型 | 获取 |
+| --- | --- |
+| b18 | 官方 release 的 `kata1-b18c384nbt-*.bin.gz` + `.dlc` |
+| b20 / b40 / b60 | 官方 release 的 `.tflite` + `.bin.gz` |
+| b28 | 官方 release 的 `.dlc` + `.bin.gz` |
+
+**注意**：官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7），
+`build_full18.py` 会自动修正；其他脚本需要先手工修正。
+
+### 0.3 目录结构
+
+```
+<WORK>/
+├── model.bin.gz          源模型存根
+├── model.dlc             源模型权重（DLC 路径）或 model.tflite（tflite 路径）
+├── calib_set/            校准数据（scripts/make_calibration.py 生成）
+│   ├── spatial_*.raw
+│   ├── global_*.raw
+│   ├── mask_*.raw
+│   └── input_list.txt
+└── out/                  产物目录
+```
+
+### 0.4 环境变量
+
+| 变量 | 指向 | 用于 |
+| --- | --- | --- |
+| `QAIRT_SDK` | QAIRT 2.51 根目录 | 所有量化脚本 |
+| `KATAGO_PY` | Python 解释器 | 同上 |
+| `KATAGO_TMP` | 工作目录 | 同上 |
+| `CALIB_IL` | 校准列表文件 | `build_tap_sel16.py` / `build_full18.py` |
+| `BASE_ENC` | 基准编码 JSON | 同上 |
+
+### 0.5 三条量化路线选哪条
+
+| 路线 | 产物 | 适用 | 入口 |
+| --- | --- | --- | --- |
+| **完整图** | `.dlc`，head 在图内 | **推荐**，精度最好 | `scripts/build_full18.py` |
+| tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
+| tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/quantize_tflite.py` |
+
+---
+
 ## 一、量化路线
 
 ### 1.1 为什么是 int8
