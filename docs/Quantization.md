@@ -37,28 +37,58 @@ Windows 上完成，不需要 Linux 虚拟机。
 
 ### 0.2 源模型
 
-量化输入是**官方发布的模型文件**（`.bin.gz` 存根 + `.tflite`/`.dlc` 权重）。
+量化输入是**官方发布的模型文件**。本项目**不分发权重**，需要自己下载。
 
-两个来源，任选其一：
+#### 来源 A：KataGo 官方训练站（推荐，匿名可下）
 
-**A. 本项目的分发目录**（已按用途分好）
+```bash
+# 架构清单与各尺寸最新权重
+#   https://katagotraining.org/networks/
 
-| 目录 | 内容 | 用于 |
-| --- | --- | --- |
-| `1/` | `.txt.gz` / `.bin.gz` 存根 | tflite 量化 |
-| `2/` | `.bin.gz` 存根 + 配套权重 | DLC 量化 |
+# 直链（HEAD 会 302，用 GET）
+curl -L -o <name>.bin.gz \
+  https://media.katagotraining.org/uploaded/networks/models/kata1/<name>.bin.gz
+```
 
-**B. 官方 release 下载**
+例如 b20：
+
+```bash
+curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
+  https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-b20c256x2-s5303129600-d1228401921.bin.gz
+```
+
+#### 来源 B：社区 release（含已转好的 tflite / dlc）
 
 <https://github.com/aki65/aki65.github.io/releases>（共 150 个版本，15 页）
 
 | 模型 | 版本 | 文件 |
 | --- | --- | --- |
 | b18 | v1.20.5 | `kata1-b18c384nbt-*.dlc` + `.bin.gz` |
-| b20 / b40 / b60 | v1.22.10 / v1.17.1 / v1.15.0 | `.tflite` + `.bin.gz` |
+| b20 | v1.22.10 | `.tflite` + `.bin.gz` |
+| b40 | v1.17.1 | `.tflite` + `.bin.gz` |
+| b60 | v1.15.0 | `.tflite` + `.bin.gz` |
 | b28 | v1.23.14 | `.dlc` + `.bin.gz` |
 
-**注意**：官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7），
+翻页：`?page=2` … `?page=15`。
+
+#### 来源 C：本项目分发目录（如果拿到了打包产物）
+
+| 目录 | 内容 | 用于 |
+| --- | --- | --- |
+| `1/` | `.txt.gz` / `.bin.gz` 存根 | tflite 量化 |
+| `2/` | `.bin.gz` 存根 + 配套权重 | DLC 量化 |
+
+#### 格式注意
+
+官方 `.bin.gz` 的格式与本引擎不同（见 `docs/Pitfalls.md` §3.7）：
+
+| 行 | 官方 | 本引擎 |
+| --- | --- | --- |
+| 0-3 | name / version / inCh / globCh | 同 |
+| 4-10 | postProcessParams（7 行浮点） | **trunk** |
+| 11 | trunk | 18（块数） |
+| 18 | `model.linear_global` | `ginputw` |
+
 `build_full18.py` 会自动修正；其他脚本需要先手工修正。
 
 ### 0.3 目录结构
