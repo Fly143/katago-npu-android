@@ -30,38 +30,19 @@
 | --- | --- | --- | --- |
 | QAIRT SDK | **2.51.0.260929** | `qairt-quantizer` / `qairt-dlc-info` / `snpe-onnx-to-dlc` | [Qualcomm AI Runtime SDK](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt) |
 | Python | 3.10+ | 跑量化脚本 | 需装 `onnx`、`numpy`、`tensorflow`（tflite 路径） |
-| KataGo 引擎（**电脑版**） | 上游 release 或本仓库构建 | `dumponnx` 把 `.bin.gz` 导出成 ONNX | 见下方 0.1.1 |
+| KataGo 引擎（**电脑版**） | 上游 release | `dumponnx` 把 `.bin.gz` 导出成 ONNX | 见下方 0.1.1 |
 
 **QAIRT 支持 Windows**（`bin/x86_64-windows-msvc/`），本项目的全部量化流程都在
 Windows 上完成，不需要 Linux 虚拟机。
 
 #### 0.1.1 电脑版 KataGo 引擎（`dumponnx` 用）
 
-量化需要在本机（Windows / Linux）跑 `katago dumponnx` 把官方 `.bin.gz` 导出成 ONNX。
-这需要**电脑版**引擎，不是手机上的 `libkatago.so`。
-
-两个来源：
-
-**A. 上游 KataGo 官方 release**（推荐，最省事）
+量化需要在本机跑 `katago dumponnx`，把官方 `.bin.gz` 导出成 ONNX。
+这需要**电脑版**引擎，从上游 KataGo 官方 release 下载：
 
 <https://github.com/lightvector/KataGo/releases>
 
-下载对应平台的压缩包（Windows 版含 `katago.exe` + `libonnxruntime.dll`），
-解压即可用。
-
-**B. 本仓库构建**（需要 ONNX Runtime）
-
-```bash
-# 需要 ONNX Runtime（CPU 版即可）
-cmake -B build-onnx -S cpp \
-  -DUSE_ONNX_BACKEND=ON \
-  -DONNXRUNTIME_ROOT=<onnxruntime 根目录> \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build-onnx -j
-# 产物：build-onnx/katago.exe
-```
-
-构建细节见 `docs/building.md`。
+下载对应平台的压缩包，解压即可用。
 
 ### 0.2 源模型
 
@@ -90,24 +71,6 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 
 后续：**DLC 路径**用 `katago dumponnx` 把 `.bin.gz` 导出成 ONNX 再转；
 **tflite 路径**还需要对应的 `.tflite`（官方不发，要用 onnx2tf 从 ONNX 转）。
-
-#### 两种 `.bin.gz` 别搞混
-
-量化流程里会出现**两种完全不同**的 `.bin.gz`：
-
-| | 官方发布的（量化**输入**） | 本仓库生成的（引擎**输入**） |
-| --- | --- | --- |
-| 大小 | 200-300 MB | 约 339 KB |
-| 内容 | 完整权重（主干 + 头部） | 只有描述符 + 头部权重（主干在 `.dlc`/`.tflite` 里） |
-| 首行之后 | postProcessParams（7 行）+ `trunk` | 直接 `trunk` |
-| 全局权重名 | `model.linear_global` | `ginputw` |
-| 用途 | `katago dumponnx` 导出 ONNX | 引擎加载 `.dlc`/`.tflite` 时读 |
-
-**量化流程**：官方下载完整权重 → `dumponnx` 导出 ONNX → 量化成 `.dlc` →
-`build_full18.py` 生成配套的小存根。
-
-`build_full18.py` 会自动生成正确格式的存根；其他脚本可能需要手工处理
-（见 `docs/Pitfalls.md` §3.7）。
 
 ### 0.3 目录结构
 
