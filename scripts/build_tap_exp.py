@@ -7,7 +7,7 @@ Example:
   python build_exp.py mse mse min-max 8
   python build_exp.py mse16 mse min-max 16
 
-Produces D:/DS/_tmp/exp_<tag>.dlc and prints the tap encodings.
+Produces <KATAGO_TMP>/exp_<tag>.dlc and prints the tap encodings.
 """
 import json
 import os

@@ -18,8 +18,8 @@ Outputs (three metrics, all three are reported together on purpose)
   L1(TV)    mean total-variation distance 0.5*sum|p-q|
 
 Usage:
-  python scripts/validate_positions.py --dumps D:/DS/_tmp/val_mid \
-      --sweep D:/DS/_tmp/val_mid_out.txt --onnx D:/DS/_tmp/b18_full.onnx \
+  python scripts/validate_positions.py --dumps <KATAGO_TMP>/val_mid \
+      --sweep <KATAGO_TMP>/val_mid_out.txt --onnx <KATAGO_TMP>/b18_full.onnx \
       [--limit 60]
 
 Notes

@@ -19,7 +19,7 @@ act16 is 99.8% of the f16 model's accuracy at 110% of its speed. int8 is 2.7x
 faster but loses ~2 points of correlation and 6x the L1 error, so 16-bit
 activations are the right default when the goal is to match the original.
 
-Run:  D:/DS/venv310/Scripts/python.exe build_t8pc.py [convert|quant|all]
+Run:  python scripts/build_t8pc.py [convert|quant|all]
       ACT_BW=8 ... build_t8pc.py all      # for the fast int8 variant
 """
 import json
