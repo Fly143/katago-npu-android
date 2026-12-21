@@ -79,7 +79,9 @@ if [ -f "$OUT" ]; then
   echo "==> 完成：$OUT ($(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节)"
   # strip 符号表，从 ~90MB 降到 ~8MB（对齐参考引擎 7.9MB）
   if [ -x "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" ]; then
-    "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" "$OUT"
+    # strip 到临时文件（Windows 上直接改原文件会 Permission denied）
+    "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" -o "$OUT.stripped" "$OUT" 2>/dev/null || true
+    [ -f "$OUT.stripped" ] && mv -f "$OUT.stripped" "$OUT"
     echo "==> 已 strip：$(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节"
   fi
   # 打包成 APK 里要的名字：libkatago.so
