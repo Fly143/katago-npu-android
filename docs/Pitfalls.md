@@ -213,13 +213,27 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 
 `14001: Failed to parse platform config` 也是同一根因。
 
-### 3.9 HTP 只支持 8-bit 权重 + 8-bit 激活
+### 3.9 16-bit 的准确边界（不要外推）
 
-实测两种 16-bit 尝试都失败：
-- `--act_bitwidth 16` → `No backend could validate Op=InputSpatial_converted_QNN_DATATYPE_UFIXED_POINT_16`
-- `--weights_bitwidth 16` → `No backend could validate Op=conv1 Type=Conv2d`
+**准确说法**：
 
-16-bit 只能在 CPU（Eigen）上跑。
+1. **激活 16-bit 在 HTP 上能跑** —— 只是慢（`act16` 实测 132.7 nnEvals/s，
+   相对 int8 的 420.6 是 0.32 倍）
+2. **权重 16-bit 不行** —— HTP 对 `conv_spatial` 报 3110
+3. **b60 全 16-bit 被拒** —— 这是 b60 的特性（`UFIXED_POINT_16` 输入验证失败），
+   不是通用限制
+4. **定案是 `gpsum16`** —— 只把 10 个 `gpsum` 张量升 16-bit，速度 420.6
+   与 int8 在噪声内，精度 0.9755 → 0.9767
+
+**实测记录**：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `--act_bitwidth 16`（b18） | 能跑，132.7 nnEvals/s |
+| `--weights_bitwidth 16` | 失败：`No backend could validate Op=conv_spatial` |
+| `--act_bitwidth 16`（b60） | 失败：`UFIXED_POINT_16` 输入验证失败 |
+
+**不要写「16-bit 只能在 CPU 上跑」** —— 那是 b60 单一场景的结论。
 
 ---
 

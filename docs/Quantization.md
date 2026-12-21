@@ -783,4 +783,7 @@ adb shell su 0 chown <uid>:<uid> /data/data/<pkg>/files/app/<name>.*
 - **只对 19×19 满盘有效**（mask_sum 折成了常量 361）
 - b40/b60 精度（0.9144/0.8835）低于 b20，大模型 int8 量化损失更大；
   如需更高精度可用 float16（精度无损但速度慢约 30%）
-- HTP 后端**只支持 8-bit 权重 + 8-bit 激活**，16-bit 只能在 CPU（Eigen）上跑
+- **激活 16-bit 在 HTP 上能跑**，但慢约 3 倍（`act16` 132.7 vs int8 420.6）；
+  定案用 `gpsum16`（只升 10 个 gpsum 张量，速度不变）
+- **权重 16-bit 不行**（HTP 对 `conv_spatial` 报 3110）
+- **b60 全 16-bit 被拒**（`UFIXED_POINT_16` 输入验证失败）—— b60 特性，不可外推
