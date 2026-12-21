@@ -22,7 +22,8 @@ import argparse
 import onnx
 from onnx import helper, TensorProto
 
-GLOBAL_CONV = "model.linear_global"
+# 全局投影节点：b18/b28 叫 model.linear_global，b10/b15/b20 叫 ginputw
+GLOBAL_CONV_CANDIDATES = ("model.linear_global", "ginputw")
 NEW_INPUT = "ginputresult"
 
 
@@ -35,10 +36,16 @@ def main() -> None:
     m = onnx.load(args.src, load_external_data=False)
     g = m.graph
 
-    # 1. 找 ginputw 那个 Conv，拿到它的输出名
-    conv = next((n for n in g.node if n.name == GLOBAL_CONV), None)
+    # 1. 找全局投影 Conv（名字因架构而异），拿到它的输出名
+    conv = next((n for n in g.node if n.name in GLOBAL_CONV_CANDIDATES), None)
     if conv is None:
-        raise SystemExit(f"找不到节点 {GLOBAL_CONV}")
+        # 回退：找消费 InputGlobal 的 Conv
+        conv = next((n for n in g.node
+                     if n.op_type == "Conv" and "InputGlobal" in n.input), None)
+    if conv is None:
+        raise SystemExit(f"找不到全局投影节点（试过 {GLOBAL_CONV_CANDIDATES}）")
+    conv_name = conv.name
+    print(f"  全局投影节点: {conv_name}")
     out_tensor = conv.output[0]
 
     # 输出形状（决定 ginputresult 的维度）
@@ -55,7 +62,7 @@ def main() -> None:
         shape = [1, w.dims[0], 1, 1]
 
     # 2. 删掉这个 Conv
-    keep = [n for n in g.node if n.name != GLOBAL_CONV]
+    keep = [n for n in g.node if n.name != conv_name]
     del g.node[:]
     g.node.extend(keep)
 

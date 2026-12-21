@@ -29,11 +29,15 @@ from onnx import helper
 
 # 5 个输出里，policy 局部 / policy 全局 / value 分别对应哪个输出
 # （按名字特征匹配，不硬编码节点名）
-# 三个 tap 的第一层节点（按名字特征匹配，b18/b28 通用）
+# 三个 tap 的第一层节点（按名字特征匹配）
+#   b18/b28（Mish 头部）: conv1p / conv1g / conv1
+#   b10/b15/b20（旧架构）: p2/w / matmulpass / v3/b
 TAP_NODE_FEATURES = {
-    "p": ("policy_head.conv1p",),    # policy 局部第一层
-    "g": ("policy_head.conv1g",),    # policy 全局第一层
-    "v": ("value_head.conv1",),      # value 第一层
+    "p": ("policy_head.conv1p", "p2/w"),
+    "g": ("policy_head.conv1g", "matmulpass"),
+    "v": ("value_head.conv1", "v3/b"),
+    # score 头：b18/b28 是 trunk 后的 linear，b10 是 sv3/b
+    "s": ("model.score_head", "sv3/b"),
 }
 
 
@@ -84,7 +88,7 @@ def find_tap_nodes(g):
     taps = {}
     for key, feats in TAP_NODE_FEATURES.items():
         for n in g.node:
-            if any(f in n.name for f in feats) and n.op_type == "Conv":
+            if any(f == n.name or f in n.name for f in feats):
                 taps[key] = n
                 break
     return taps

@@ -233,12 +233,122 @@ def strip_func_prefix(gd):
                 n.input[i] = "^" + x[6:]
 
 
+def add_out_transpose(nodes):
+    """给 OUTP1/OUTG1/OUTV1 加 Identity + NHWC->NCHW transpose。
+
+    顺序（避免环）：
+      1. 原节点改名（OUTP1 -> OUTP1_nhwc）
+      2. 其他节点引用改成 OUTP1_nchw
+      3. 加 Identity（OUTP1_nhwc -> OUTP1_id）—— 阻断 QAIRT 把 Add 融进 Conv（否则 bias 丢）
+      4. 加 transpose（OUTP1_id -> OUTP1_nchw）
+    """
+    for name in ("PartitionedCall/OUTP1", "PartitionedCall/OUTG1", "PartitionedCall/OUTV1"):
+        src = next((n for n in nodes if n.name == name), None)
+        if src is None:
+            continue
+        renamed = name + "_nhwc"
+        idn = name + "_id"
+        tname = name + "_nchw"
+
+        # 1. 原节点改名
+        src.name = renamed
+        # 2. 其他节点引用改成 tname（Identity/transpose 还没加入）
+        for n in nodes:
+            for i, x in enumerate(n.input):
+                if x == name:
+                    n.input[i] = tname
+                elif x == "^" + name:
+                    n.input[i] = "^" + tname
+        # 3. Identity（阻断融合）
+        idop = node_def_pb2.NodeDef()
+        idop.op = "Identity"
+        idop.name = idn
+        idop.input.append(renamed)
+        idop.attr["T"].type = types_pb2.DT_FLOAT
+        nodes.append(idop)
+        # 4. shape const（Reshape 用）
+        c = node_def_pb2.NodeDef()
+        c.op = "Const"
+        c.name = tname + "_shape"
+        tt = c.attr["value"].tensor
+        tt.dtype = types_pb2.DT_INT32
+        tt.tensor_shape.dim.add().size = 4
+        # 从原输出的元素数推 NCHW shape
+        # OUTP1: [1,1,19,19], OUTG1: [1,1,1,1], OUTV1: [1,3,1,1]
+        if "OUTP1" in name:
+            dims = [1, 1, 19, 19]
+        elif "OUTG1" in name:
+            dims = [1, 1, 1, 1]
+        else:
+            dims = [1, 3, 1, 1]
+        for v in dims:
+            tt.int_val.append(v)
+        c.attr["dtype"].type = types_pb2.DT_INT32
+        nodes.append(c)
+        # 5. Reshape（元素数不变，只改视图）
+        t = node_def_pb2.NodeDef()
+        t.op = "Reshape"
+        t.name = tname
+        t.input.append(idn)
+        t.input.append(tname + "_shape")
+        t.attr["T"].type = types_pb2.DT_FLOAT
+        t.attr["Tshape"].type = types_pb2.DT_INT32
+        nodes.append(t)
+
+
+def add_nchw_transpose(nodes):
+    """在 InputSpatial/InputMask 前加 transpose（NCHW -> NHWC）。
+
+    tflite 后端按 NCHW 喂数据，但 onnx2tf 生成的图是 NHWC。
+    """
+    for nhwc_name, nchw_name, dims in (
+            ("InputSpatial", "InputSpatialNCHW", [1, 22, 19, 19]),
+            ("InputMask", "InputMaskNCHW", [1, 1, 19, 19])):
+        tname = nhwc_name + "_t"
+        for n in nodes:
+            for i, x in enumerate(n.input):
+                if x == nhwc_name:
+                    n.input[i] = tname
+        # 删掉原来的 placeholder（已被 transpose 替代，留着会变成游离节点，
+        # TFLiteConverter 报 "'tf.Placeholder' op is neither a custom op nor a flex op"）
+        nodes[:] = [n for n in nodes if not (n.op == "Placeholder" and n.name == nhwc_name)]
+        p = node_def_pb2.NodeDef()
+        p.op = "Placeholder"
+        p.name = nchw_name
+        for d in dims:
+            p.attr["shape"].shape.dim.add().size = d
+        p.attr["dtype"].type = types_pb2.DT_FLOAT
+        nodes.append(p)
+        c = node_def_pb2.NodeDef()
+        c.op = "Const"
+        c.name = tname + "_perm"
+        tt = c.attr["value"].tensor
+        tt.dtype = types_pb2.DT_INT32
+        tt.tensor_shape.dim.add().size = 4
+        for v in [0, 2, 3, 1]:
+            tt.int_val.append(v)
+        c.attr["dtype"].type = types_pb2.DT_INT32
+        nodes.append(c)
+        t = node_def_pb2.NodeDef()
+        t.op = "Transpose"
+        t.name = tname
+        t.input.append(nchw_name)
+        t.input.append(tname + "_perm")
+        t.attr["T"].type = types_pb2.DT_FLOAT
+        t.attr["Tperm"].type = types_pb2.DT_INT32
+        nodes.append(t)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--onnx", required=True, help="tap-split 的最终 ONNX")
     ap.add_argument("--out", required=True, help="输出 .pb")
     ap.add_argument("--cal-dir", default="", help="校准集目录（含 spatial_/mask_/gembed_ raw）")
     ap.add_argument("--n-calib", type=int, default=50)
+    ap.add_argument("--out-transpose", action="store_true",
+                    help="输出加 NHWC->NCHW transpose（b10/b15/b20 旧架构需要）")
+    ap.add_argument("--nhwc-input", action="store_true",
+                    help="生成 NCHW 输入 + transpose（tflite 用；DLC 不需要）")
     args = ap.parse_args()
 
     tmp = tempfile.mkdtemp(prefix="onnx2tf_")
@@ -272,6 +382,15 @@ def main():
     print("重命名节点...")
     ren = rename_nodes(nodes)
     print(f"  {len(ren)} 处")
+
+    # 必须在 rename_nodes 之后：placeholder 这时才叫 InputSpatial/InputMask
+    if args.nhwc_input:
+        print("加 NCHW->NHWC transpose...")
+        add_nchw_transpose(nodes)
+
+    if args.out_transpose:
+        print("加输出 transpose...")
+        add_out_transpose(nodes)
 
     newgd = tf.compat.v1.GraphDef()
     newgd.node.extend(nodes)
