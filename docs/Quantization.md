@@ -30,11 +30,35 @@
 
 ### 0.1 工具链
 
-| 组件 | 版本 | 用途 | 获取 |
-| --- | --- | --- | --- |
-| QAIRT SDK | **2.51.0.260929** | `qairt-quantizer` / `qairt-dlc-info` / `snpe-onnx-to-dlc` | [Qualcomm AI Runtime SDK](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt) |
-| Python | 3.10+ | 跑量化脚本 | 需装 `onnx`、`numpy`、`tensorflow`（tflite 路径） |
-| KataGo 引擎（**电脑版**） | 上游 release | `dumponnx` 把 `.bin.gz` 导出成 ONNX | 见下方 0.1.1 |
+### 0.1.1 工具链安装（有自动化脚本）
+
+```bash
+# 一键下载 QAIRT + 装 Python 量化器（默认 2.47.0，可指定版本）
+scripts/fetch-quant-tools.sh all
+
+# 只下 QAIRT 2.51.0.260929
+scripts/fetch-quant-tools.sh qairt 2.51.0.260929
+
+# 只装 Python 量化器
+scripts/fetch-quant-tools.sh quantizer
+```
+
+**手动安装**：
+
+| 组件 | 版本 | 下载地址 |
+| --- | --- | --- |
+| **QAIRT SDK** | 2.51.0.260929 | <https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt><br>或直链：`https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.51.0.260929/` |
+| **Python** | 3.10.x | <https://www.python.org/downloads/release/python-31011/> |
+| **TensorFlow** | 2.16.1 | `pip install tensorflow-cpu==2.16.1`<br>（Windows 实际装的是 `tensorflow-intel`，约 476 MB） |
+| **onnx2tf** | 最新 | `pip install onnx2tf` |
+| **KataGo 引擎** | 上游 release | <https://github.com/lightvector/KataGo/releases> |
+
+**Python 环境要求**（重要）：
+
+| 用途 | Python 版本 | 原因 |
+| --- | --- | --- |
+| 跑量化脚本（`build_*.py`） | 3.10 或 3.12 | QAIRT 的 `libPyIrGraph310/312.pyd` 只支持这两个 |
+| 跑 `onnx2tf` | 任意（3.10+） | 用独立 venv，避免依赖冲突 |
 
 **QAIRT 支持 Windows**（`bin/x86_64-windows-msvc/`），本项目的全部量化流程都在
 Windows 上完成，不需要 Linux 虚拟机。
@@ -122,6 +146,18 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 | **完整图** | `.dlc`，head 在图内 | **推荐**，精度最好 | `scripts/build_full18.py` |
 | tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
 | tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/quantize_tflite.py` |
+
+### 0.1.2 端到端验证记录
+
+本流程已在 Windows + SM8550 上完整跑通（b18 与 b28）：
+
+| 模型 | 精度（60 局面 mean） | 速度（nnEvals/s） | 原版引擎+原版权重 |
+| --- | --- | --- | --- |
+| b18 | **1.0000** | **405.10** | 0.9989 / 380.85 |
+| b28 | **1.0000** | **205.91** | 0.9670 / 192.94 |
+
+**环境**：Windows 11、QAIRT 2.51.0.260929、Python 3.10.21、TF 2.16.1、
+SNPE 2.51、SM8550（HTP v73）。
 
 ---
 
