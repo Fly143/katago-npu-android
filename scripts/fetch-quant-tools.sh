@@ -11,7 +11,7 @@
 #   scripts/fetch-quant-tools.sh qairt 2.46.0.251104
 #
 # QAIRT 版本要和你手上 .tflite 的 flatbuffer 对齐（`Context binary SDK version`），
-# 版本不一致运行期会告警甚至编译失败。默认 2.47.0，与 v2.47.0 导出的模型匹配。
+# 版本不一致运行期会告警甚至编译失败。默认 2.51.0.260929。
 
 set -euo pipefail
 
@@ -20,7 +20,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 
 # 匿名直链。HEAD 会被 S3 拒(403)，用 GET 下，不要改成 -I 探测。
 QAIRT_BASE="https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All"
-QAIRT_VERSION="${2:-2.47.0.260601}"
+QAIRT_VERSION="${2:-2.51.0.260929}"
 DEST="${QAIRT_DIR:-$ROOT/third_party}"
 
 usage() {
