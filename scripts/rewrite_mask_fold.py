@@ -38,6 +38,7 @@ import numpy as np
 import onnx
 from onnx import helper, TensorProto, numpy_helper
 
+import os
 import sys
 if len(sys.argv) < 3:
     raise SystemExit("用法: python rewrite_mask_fold.py <输入.onnx> <输出.onnx>")
@@ -135,13 +136,20 @@ sb = load_sess(DST)
 outs = [o.name for o in sa.get_outputs()]
 print("inputs b:", [i.name for i in sb.get_inputs()])
 random.seed(9)
-files = sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw"))
+CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
+_gdim = 384
+for _i in m.graph.input:
+    if _i.name == "ginputresult":
+        _d = [x.dim_value for x in _i.type.tensor_type.shape.dim]
+        if len(_d) == 4: _gdim = _d[1]
+print(f"ginputresult dim = {_gdim}")
+files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
 worst = 0.0
 for sp in random.sample(files, 8):
     gp = sp.replace("spatial_", "gembed_")
     feed_a = {
         "InputSpatial": np.fromfile(sp, dtype=np.float32).reshape(19, 19, 22).transpose(2, 0, 1)[None],
-        "ginputresult": np.fromfile(gp, dtype=np.float32).reshape(1, 384, 1, 1),
+        "ginputresult": np.fromfile(gp, dtype=np.float32).reshape(1, _gdim, 1, 1),
         "InputMask": np.ones((1, 1, 19, 19), dtype=np.float32),
     }
     feed_b = dict(feed_a)   # InputMask is still an input in v4

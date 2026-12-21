@@ -11,6 +11,7 @@ import numpy as np
 import onnx
 from onnx import helper, TensorProto, numpy_helper
 
+import os
 import sys
 if len(sys.argv) < 3:
     raise SystemExit("用法: python rewrite_b18_pool.py <输入.onnx> <输出.onnx>")
@@ -101,7 +102,8 @@ for _i in m.graph.input:
         if len(_d) == 4: _gdim = _d[1]
 print(f"ginputresult dim = {_gdim}")
 
-files = sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw"))
+CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
+files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
 random.seed(7)
 picks = random.sample(files, 12) + files[:3]
 worst = 0.0
