@@ -553,6 +553,8 @@ else()
     # -static-openmp 把运行库静态链进来，不新增 .so 依赖（NDK r27 自带 libomp.a）。
     add_compile_options(-fopenmp)
     add_link_options(-fopenmp -static-openmp)
+  # Android 15+ 要求 16 KB 页对齐（4 KB 的 ELF 在 16 KB 页设备上无法加载）
+  add_link_options(-Wl,-z,max-page-size=16384)
   endif()
 endif()
 
