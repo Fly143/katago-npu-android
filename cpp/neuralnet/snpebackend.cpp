@@ -1335,7 +1335,32 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         }
       };
       dumpFile("spatial", spatialPtr, spatial.size());
-      dumpFile("global", global.data(), global.size());
+      // ginputresult 分支下，DLC 真正收到的是 gEmbedBuf（cTrunk 维），
+      // 不是原始的 global（19 维）。校准数据必须是前者，否则量化器看到的
+      // 输入与推理时不一致。
+      // ginputresult 分支：DLC 真正收到的是 computeGlobalEmbedding 的结果
+      // （cTrunk 维），不是原始 global（19 维）。这里直接算一份用于校准。
+      bool dumpedEmbed = false;
+      for (const LayerInfo& li : computeHandle->layers) {
+        if (!li.isInput) continue;
+        if (li.count != (size_t)computeHandle->headWeights.cTrunk) continue;
+        const int nGlobal = computeHandle->numGlobalFeatures > 0
+                                ? computeHandle->numGlobalFeatures
+                                : computeHandle->headWeights.numGlobalFeatures;
+        if (nGlobal <= 0 || global.size() < (size_t)nGlobal) continue;
+        std::vector<float> emb;
+        std::string embErr;
+        if (!kago::computeGlobalEmbedding(computeHandle->headWeights, global.data(),
+                                          nGlobal, &emb, &embErr)) {
+          fprintf(stderr, "SNPE: dump gembed failed: %s\n", embErr.c_str());
+          continue;
+        }
+        dumpFile("gembed", emb.data(), emb.size());
+        dumpedEmbed = true;
+        break;
+      }
+      if (!dumpedEmbed)
+        dumpFile("global", global.data(), global.size());
       dumpFile("mask", maskBuf.data(), maskBuf.size());
     }
 

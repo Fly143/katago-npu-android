@@ -84,10 +84,11 @@ def onnx_to_saved_model(onnx_path, out_dir, cal):
 
     # onnx2tf 需要独立的 Python 环境（venv-quant 装了 onnx2tf + TF 2.21）
     py = os.environ.get("ONNX2TF_PY", sys.executable)
-    cmd = [py, "-m", "onnx2tf", "-i", onnx_path, "-o", out_dir,
-           "-cind", "InputSpatial", cal["sp"], "0.0", "1.0",
-           "-cind", "InputMask", cal["mk"], "0.0", "1.0",
-           "-cind", "ginputresult", cal["gl"], "0.0", "1.0"]
+    cmd = [py, "-m", "onnx2tf", "-i", onnx_path, "-o", out_dir]
+    if cal is not None:
+        cmd += ["-cind", "InputSpatial", cal["sp"], "0.0", "1.0",
+                "-cind", "InputMask", cal["mk"], "0.0", "1.0",
+                "-cind", "ginputresult", cal["gl"], "0.0", "1.0"]
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     pb = os.path.join(out_dir, "saved_model.pb")
     if not os.path.exists(pb):
@@ -202,6 +203,7 @@ def rename_nodes(nodes):
     ident_map = {"PartitionedCall/Identity": "PartitionedCall/OUTP1",
                  "PartitionedCall/Identity_1": "PartitionedCall/OUTG1",
                  "PartitionedCall/Identity_2": "PartitionedCall/OUTV1"}
+    # 1) 计算节点改名（QAIRT 的 --out_node 最终落到这里）
     for n in nodes:
         if n.op == "Identity" and n.name in ident_map and n.input:
             tgt = find_compute(n.input[0])

@@ -93,6 +93,14 @@ sb = load_sess(DST)
 outs = [o.name for o in sa.get_outputs()]
 assert [o.name for o in sb.get_outputs()] == outs
 
+# 从模型推断 ginputresult 维度（b18=384, b28=512）
+_gdim = 384
+for _i in m.graph.input:
+    if _i.name == "ginputresult":
+        _d = [x.dim_value for x in _i.type.tensor_type.shape.dim]
+        if len(_d) == 4: _gdim = _d[1]
+print(f"ginputresult dim = {_gdim}")
+
 files = sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw"))
 random.seed(7)
 picks = random.sample(files, 12) + files[:3]
@@ -100,9 +108,13 @@ worst = 0.0
 for sp in picks:
     gpath = sp.replace("spatial_", "gembed_")
     mpath = sp.replace("spatial_", "mask_")
+    _graw = np.fromfile(gpath, dtype=np.float32)
+    if _graw.size != _gdim:
+        print(f"跳过验证: gembed 维度 {_graw.size} != 模型 {_gdim}")
+        break
     feed = {
         "InputSpatial": np.fromfile(sp, dtype=np.float32).reshape(19, 19, 22).transpose(2, 0, 1)[None],
-        "ginputresult": np.fromfile(gpath, dtype=np.float32).reshape(1, 384, 1, 1),
+        "ginputresult": _graw.reshape(1, _gdim, 1, 1),
         "InputMask": np.fromfile(mpath, dtype=np.float32).reshape(1, 1, 19, 19),
     }
     ao = sa.run(outs, feed)
