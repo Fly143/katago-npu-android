@@ -9,7 +9,12 @@
 #   BACKEND=EIGEN scripts/build-android.sh        # 纯 CPU，无外部依赖
 #   ABI=arm64-v8a BACKEND=HYBRID scripts/build-android.sh
 #
-# 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / BUILD_DIR
+# 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / BUILD_DIR / EXTRA_CMAKE_ARGS
+#
+# 大棋盘版（50x50）单独编译，与标准版共存：
+#   EXTRA_CMAKE_ARGS="-DUSE_BIGGER_BOARDS_EXPENSIVE=1" \
+#     BUILD_DIR="$PWD/build-android-big/arm64-v8a" scripts/build-android.sh
+# 注意 BUILD_DIR 要**含 ABI 子目录**（脚本直接 cd 进去）。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
