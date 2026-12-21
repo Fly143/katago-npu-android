@@ -2154,6 +2154,8 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         const std::vector<float>& p2 = ots[(size_t)iPol2];
         const std::vector<int>& dims = computeHandle->outputLayers[iPol2].dims;
         bool channelLast = dims.size() == 4 && dims[3] == 2 && dims[1] != 2;
+        // KATAGO_POL_NCHW=1 强制按 NCHW 解析（调试用）
+        if (const char* e = getenv("KATAGO_POL_NCHW")) { if (atoi(e) != 0) channelLast = false; }
         if (channelLast) {
           for (size_t i = 0; i < (size_t)area && i * 2 + 1 < p2.size(); i++) {
             computeHandle->raw[kPolicyOffset + i] = p2[i * 2];

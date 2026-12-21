@@ -38,8 +38,10 @@ import numpy as np
 import onnx
 from onnx import helper, TensorProto, numpy_helper
 
-SRC = r"D:\DS\_tmp\b18_taps_pool.onnx"
-DST = r"D:\DS\_tmp\b18_taps_pool_c.onnx"
+import sys
+if len(sys.argv) < 3:
+    raise SystemExit("用法: python rewrite_mask_fold.py <输入.onnx> <输出.onnx>")
+SRC, DST = sys.argv[1], sys.argv[2]
 
 m = onnx.load(SRC)
 g = m.graph

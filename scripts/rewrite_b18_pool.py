@@ -11,8 +11,10 @@ import numpy as np
 import onnx
 from onnx import helper, TensorProto, numpy_helper
 
-SRC = r"D:\DS\_tmp\b18_taps.onnx"
-DST = r"D:\DS\_tmp\b18_taps_pool.onnx"
+import sys
+if len(sys.argv) < 3:
+    raise SystemExit("用法: python rewrite_b18_pool.py <输入.onnx> <输出.onnx>")
+SRC, DST = sys.argv[1], sys.argv[2]
 H = W = 19
 
 m = onnx.load(SRC)
