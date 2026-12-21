@@ -220,8 +220,9 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 1. **激活 16-bit 在 HTP 上能跑** —— 只是慢（`act16` 实测 132.7 nnEvals/s，
    相对 int8 的 420.6 是 0.32 倍）
 2. **权重 16-bit 不行** —— HTP 对 `conv_spatial` 报 3110
-3. **b60 全 16-bit 被拒** —— 这是 b60 的特性（`UFIXED_POINT_16` 输入验证失败），
-   不是通用限制
+3. **b60 是旧架构（Relu 版），走 tflite 路径** —— 不做 DLC。
+   b60 的 16-bit 尝试会被拒（`UFIXED_POINT_16` 输入验证失败），
+   但这是 16-bit 的问题，不是 b60 的 DLC 本身
 4. **定案是 `gpsum16`** —— 只把 10 个 `gpsum` 张量升 16-bit，速度 420.6
    与 int8 在噪声内，精度 0.9755 → 0.9767
 
@@ -231,7 +232,7 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 | --- | --- |
 | `--act_bitwidth 16`（b18） | 能跑，132.7 nnEvals/s |
 | `--weights_bitwidth 16` | 失败：`No backend could validate Op=conv_spatial` |
-| `--act_bitwidth 16`（b60） | 失败：`UFIXED_POINT_16` 输入验证失败 |
+| b60（Relu 架构） | 走 tflite，不做 DLC |
 
 **不要写「16-bit 只能在 CPU 上跑」** —— 那是 b60 单一场景的结论。
 
