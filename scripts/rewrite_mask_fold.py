@@ -64,13 +64,18 @@ def add_const(name, val):
 add_const("fold/inv361", INV)
 add_const("fold/scale", scale_val)
 add_const("fold/one_c", 1.0)
+add_const("fold/sqrt", SQRT)   # InputMask/width = sqrt(361) = 19
 
-drop = {"InputMask/sum/avgpool", "InputMask/sum/scale", "InputMask/width",
+drop = {"InputMask/sum/avgpool", "InputMask/sum/scale",
         "InputMask/scalemul", "InputMask/scale"}
 new_nodes = []
 kept_mask_muls = 0
 for n in g.node:
     if n.name in drop:
+        continue
+    # InputMask/width (Sqrt of mask_sum) -> const 19
+    if n.op_type == "Sqrt" and n.input and n.input[0] == "InputMask/sum/0":
+        new_nodes.append(helper.make_node("Identity", ["fold/sqrt"], n.output, name=n.name + "/c"))
         continue
     # Div(gpsum, maskSum) -> Mul(gpsum, 1/361)
     if n.op_type == "Div" and n.input[1] == "InputMask/sum/0":
