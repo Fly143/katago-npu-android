@@ -393,18 +393,53 @@ b28 精度（60 局面）：meanCorr **0.9076**、top1 47/60、最差 0.0410。
 
 ### 3.5 换尺寸的适配（b28 实测）
 
-同一套流程，b28 需要改 4 处：
+**`cut_taps_auto.py` 自动处理尺寸差异**，不需要手工改常量：
 
-| # | 项 | b18 | b28 |
+| 项 | b18 | b28 | 自动处理 |
 | --- | --- | --- | --- |
-| 1 | trunk 节点名 | `model.blocks.0..17` | `model.blocks.0..27` |
-| 2 | tap 通道数 | 48 | **64 / 64 / 128** |
-| 3 | `ginputresult` 维度 | 384 | **512** |
-| 4 | gpsum 张量数 | 10 | **22** |
+| trunk 输出 | `trunk/tip/mask/917` | `trunk/tip/mask/1435` | `--trunk` 参数 |
+| tap 通道数 | 48 | 64 / 64 / 128 | 从 ONNX shape 推断 |
+| `ginputresult` 维度 | 384 | **512** | 从 ONNX 推断 |
+| gpsum 张量数 | 10 | 22 | 按名字匹配 |
 
 b28 的 gpsum 量程更极端（`blocks.17` 达 `[-95, 3954]`），16-bit 覆盖的收益比 b18 更明显。
 
-产物：`.dlc` 77.2 MB，`whiteWin 0.946962`，180.60 nnEvals/s（4 线程）。
+**b28 实测**（TF 直转）：`mean 1.0000`，**205.91 nnEvals/s**（4 线程）。
+
+### 3.6 完整流程（b18 / b28 通用）
+
+```bash
+# 1. 改接 InputGlobal -> ginputresult
+python scripts/rewire_global_input.py --in <full.onnx> --out gembed.onnx
+
+# 2. 切 trunk（trunk 输出名从 ONNX 查）
+python scripts/export_trunk_onnx.py --onnx gembed.onnx \
+    --trunk-output trunk/tip/mask/1435 --out trunk.onnx
+
+# 3. 切 tap（自动检测，通吃 b18/b28）
+python scripts/cut_taps_auto.py --base trunk.onnx --full gembed.onnx \
+    --out taps.onnx --trunk trunk/tip/mask/1435
+
+# 4. 池化 + mask 折叠
+python scripts/rewrite_b18_pool.py taps.onnx taps_pool.onnx
+python scripts/rewrite_mask_fold.py taps_pool.onnx taps_pool_c.onnx
+
+# 5. TF 直转
+ONNX2TF_PY=<venv-quant python> python scripts/onnx_to_tf_pb.py \
+    --onnx taps_pool_c.onnx --out frozen.pb
+
+# 6. TF -> DLC
+snpe-tensorflow-to-dlc --input_network frozen.pb -o f32.dlc \
+    -d InputSpatial 1,19,19,22 -d InputMask 1,19,19,1 -d ginputresult 1,1,1,<cTrunk> \
+    --out_node PartitionedCall/OUTP1 --out_node PartitionedCall/OUTG1 --out_node PartitionedCall/OUTV1
+
+# 7. 采集校准数据（用 b28 的 DLC 转储 gembed）
+#    见 docs/Pitfalls.md §3.12
+
+# 8. 量化
+qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
+    --input_list input_list.txt ...（见 §2.4）
+```
 
 ---
 

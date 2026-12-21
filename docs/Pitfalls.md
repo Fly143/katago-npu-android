@@ -308,6 +308,31 @@ ONNX 路径：`spatial gembed mask`
 populateInputTensorFromFiles failed for input tensor with name inputmask_0
 ```
 
+### 3.12 采集校准数据（ginputresult）
+
+**问题**：`KATAGO_DUMP_INPUTS` 默认转储 `global`（19 维），但 DLC 的 `ginputresult` 输入需要 `cTrunk` 维（b18=384, b28=512）。
+
+**修复**：引擎在转储时检测 `cTrunk` 输入，直接算 `computeGlobalEmbedding` 并转储 `gembed`（`cTrunk` 维）。
+
+**采集步骤**：
+
+```bash
+# 1. 设备上有 DLC + 存根（存根必须含 ginputw 块）
+# 2. 跑自对弈，转储输入
+export KATAGO_DUMP_INPUTS=/data/local/tmp/cal
+export KATAGO_SNPE_OUTPUT_LAYERS="<三个输出层名>"
+./katago gtp -model m.bin.gz -config gtp.cfg < gtp.txt
+
+# 3. 拉取
+adb pull /data/local/tmp/cal ./calib
+
+# 4. 生成 input_list（顺序：spatial mask gembed）
+```
+
+**关键**：存根必须有 `ginputw` 块（`19 × cTrunk`）。`make_stub.py` 对 nbt 格式（b18/b28）**不生成** `ginputw`，需要手工补（从 ONNX 的 `model.linear_global.W` 提取）。
+
+**验证**：`cTrunk` 必须匹配（b18=384, b28=512），否则引擎走 `Global` 分支（喂 19 维），DLC 收到错误数据。
+
 ---
 
 ## 四、实测无收益的方向（不要重试）
