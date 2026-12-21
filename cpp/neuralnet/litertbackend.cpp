@@ -1228,9 +1228,16 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     std::vector<size_t> scalars;
     std::vector<size_t> unknown;
 
+    { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_in.txt", "a");
+      if (fp) { fprintf(fp, "hasHead=%d cTrunk=%d spatialCount=%zu\n", (int)h->hasHead,
+        h->hasHead ? h->headWeights.cTrunk : -1, spatialCount); fclose(fp); } }
     for (size_t i = 0; i < h->inputs.size(); i++) {
       const size_t esize = elementSize(h->inputs[i].elementType);
       const size_t count = esize > 0 ? h->inputs[i].size / esize : 0;
+      { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_in.txt", "a");
+        if (fp) { fprintf(fp, "in[%zu] name=%s elemType=%d size=%zu esize=%zu count=%zu\n",
+          i, h->inputs[i].name.c_str(), (int)h->inputs[i].elementType,
+          h->inputs[i].size, esize, count); fclose(fp); } }
       if (spatialCount > 0 && count == spatialCount) {
         if (h->spatialInputIdx >= 0) unknown.push_back(i);
         else h->spatialInputIdx = (int)i;
@@ -1614,17 +1621,13 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
           if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
             writeFloats(h->inputs[h->gEmbedInputIdx], emb.data(), emb.size());
           }
-          static int dbg = 0;
-          if (dbg++ < 2) {
-            fprintf(stderr, "LiteRT: global embedding nGlobal=%d emb[0..3]=%.4f %.4f %.4f %.4f\n",
-                    nGlobal, emb.size() > 0 ? emb[0] : 0.0f, emb.size() > 1 ? emb[1] : 0.0f,
-                    emb.size() > 2 ? emb[2] : 0.0f, emb.size() > 3 ? emb[3] : 0.0f);
-          }
+          { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_gemb.txt", "a");
+            if (fp) { fprintf(fp, "OK nGlobal=%d emb[0..3]=%.4f %.4f %.4f %.4f\n", nGlobal,
+              emb.size()>0?emb[0]:0.0f, emb.size()>1?emb[1]:0.0f,
+              emb.size()>2?emb[2]:0.0f, emb.size()>3?emb[3]:0.0f); fclose(fp); } }
         } else {
-          static int warn = 0;
-          if (warn++ < 3) {
-            fprintf(stderr, "LiteRT: global embedding failed: %s\n", err.c_str());
-          }
+          { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_gemb.txt", "a");
+            if (fp) { fprintf(fp, "FAIL: %s\n", err.c_str()); fclose(fp); } }
           if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
             memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
           }
