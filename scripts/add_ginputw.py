@@ -36,14 +36,16 @@ def main():
     m = onnx.load(onnx_path, load_external_data=False)
     W = None
     for i in m.graph.initializer:
-        if i.name == "model.linear_global.W":
+        if i.name in ("model.linear_global.W", "ginputw.W"):
             W = numpy_helper.to_array(i)
             break
     if W is None:
-        raise SystemExit("ONNX 里找不到 model.linear_global.W")
-    W = W.reshape(W.shape[0], W.shape[1])  # [cTrunk, 19]
-    oc, ic = W.shape
-    print(f"ginputw: {ic} -> {oc}")
+        raise SystemExit("ONNX 里找不到 model.linear_global.W 或 ginputw.W")
+    # ONNX 的 linear_global.W 是 [oc, ic, 1, 1]，但引擎的 computeGlobalEmbedding
+    # 按 gInputW[i * C + oc] 读（[ic][oc] 布局），所以要转置。
+    W = W.reshape(W.shape[0], W.shape[1]).T  # [ic, oc] = [19, cTrunk]
+    ic, oc = W.shape
+    print(f"ginputw: {ic} -> {oc} (transposed to [ic][oc])")
 
     # 2. 读存根
     d = gzip.decompress(open(stub_in, "rb").read())
@@ -55,6 +57,7 @@ def main():
         raise SystemExit(f"存根格式不对（只有 {len(lines)} 行）")
 
     # 4. 构造 ginputw 块
+    # nnhead.cpp 的 ginputw 只读 2 个值（ic, oc），不是 ConvLayerDesc 的 6 个
     blk = b"ginputw\n%d\n%d\n@BIN@" % (ic, oc)
     blk += W.astype("<f4").tobytes()
     blk += b"\n"

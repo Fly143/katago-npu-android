@@ -32,7 +32,7 @@ shipped stub -- decompressed bytes are identical to files/app/20b.bin.gz.
 import gzip
 import sys
 
-SIDECAR_VERSION = "10008"   # BadukAI-sidecar version token the engine accepts
+SIDECAR_VERSION = "14"   # BadukAI-sidecar version token the engine accepts
 
 
 def read_lines(raw, pos, n):
@@ -67,8 +67,27 @@ def make_stub(src_path, dst_path):
     if len(dims) != 5 or not all(d.lstrip("-").isdigit() for d in dims):
         raise ValueError("unexpected trunk dims: %r" % after_trunk)
 
-    header = "%s\n%s\n%s\n%s\ntrunk\n%s\n%s\n" % (
-        name, SIDECAR_VERSION, in_ch, glob_ch, num_blocks, "\n".join(dims))
+    # version >= 13 需要 postProcessParams（7 个值，见 desc.cpp:2528）。
+    # 用 KataGo 的默认值（ModelPostProcessParams 构造函数）。
+    # version 用**原文件的 KataGo 版本**（不是 sidecar 的 10008）。
+    # 引擎按 KataGo 版本解析：>=13 需要 postProcessParams，>=15 需要 metaEncoderVersion。
+    orig_ver = raw.split(b"\n", 2)[1].decode("latin1").strip()
+    try:
+        vnum = int(orig_ver)
+    except ValueError:
+        vnum = 0
+    # version 10008：主解析（desc.cpp）会失败（>=15 分支读 trunkNormKind），
+    # 然后 litertbackend 回退到 SidecarDesc::readHeader（只读 4 个字段）。
+    # 这是 BadukAI sidecar 的标准做法。
+    orig_ver = "10008"
+    vnum = 10008
+    # version 10008（sidecar）：主解析失败 -> 回退 SidecarDesc（只读 4 字段）。
+    # 写 postProcessParams 会让第 4 个字段变成 20.0，SidecarDesc 解析失败。
+    pp = "20.0\n20.0\n20.0\n20.0\n40.0\n0.25\n30.0\n" if (vnum >= 13 and vnum < 10000) else ""
+    # pp 已含结尾换行；空 pp 时不能多出一行
+    mid = (pp + "trunk") if pp else "trunk"
+    header = "%s\n%s\n%s\n%s\n%s\n%s\n%s\n" % (
+        name, orig_ver, in_ch, glob_ch, mid, num_blocks, "\n".join(dims))
 
     # ---- head start: the ginputw block (standard) or the norm marker (nbt).
     # nbt files (b18/b28, version 14) have no ginputw at all -- the trunk
@@ -83,6 +102,15 @@ def make_stub(src_path, dst_path):
         t_off = raw.find(b"\nmodel.norm_trunkfinal\n", search_from)
     if t_off < 0:
         raise ValueError("no trunk/norm (or nbt norm_trunkfinal) marker found")
+    # version < 10: desc.cpp 的 TrunkDesc 无条件解析 initialConv（conv1, 6 值 + 权重），
+    # 所以 tail 必须从 conv1 开始（保留 initialConv），不能从 trunk/norm 开始。
+    # version >= 10: 主解析跳过 initialConv，tail 从 trunk/norm 开始即可。
+    # 用**新** version（10008）判断：sidecar 格式不含 conv1。
+    _vnum = int(SIDECAR_VERSION)
+    if _vnum < 10:
+        c_off = raw.find(b"\nconv1\n", search_from)
+        if c_off >= 0:
+            t_off = c_off
     have_g = g_off >= 0 and g_off < t_off
     ginputw_block = b""
     ic = oc = 0
@@ -124,10 +152,16 @@ def make_stub(src_path, dst_path):
     # ---- tail: from the norm marker to EOF (norm + actv + heads)
     t_off += 1
     tail = raw[t_off:]
-    if not (tail.startswith(b"trunk/norm\n") or tail.startswith(b"model.norm_trunkfinal\n")):
+    if not (tail.startswith(b"trunk/norm\n") or tail.startswith(b"model.norm_trunkfinal\n")
+            or tail.startswith(b"conv1\n")):
         raise ValueError("tail does not start at a norm marker: %r" % tail[:40])
 
-    out = header.encode("ascii") + ginputw_block + tail
+    # version < 10: ginputw 在 tail 里（conv1 -> blocks -> trunk/norm -> ginputw），
+    # 不能重复拼接。
+    if tail.startswith(b"conv1\n"):
+        out = header.encode("ascii") + tail
+    else:
+        out = header.encode("ascii") + ginputw_block + tail
     with gzip.GzipFile(dst_path, "wb", compresslevel=6, mtime=0) as f:
         f.write(out)
 

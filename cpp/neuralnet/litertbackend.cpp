@@ -260,6 +260,8 @@ struct TfApi {
   void* (*TensorData)(const void*) = nullptr;
   const char* (*TensorName)(const void*) = nullptr;
   int (*TensorType)(const void*) = nullptr;
+  int32_t (*TensorNumDims)(const void*) = nullptr;
+  int32_t (*TensorDim)(const void*, int32_t) = nullptr;
   TfQuantParams (*QuantParams)(const void*) = nullptr;
   void* (*PluginCreateDelegate)(const char**, const char**, size_t) = nullptr;
   // TfLiteInterpreterOptionsSetUseNNAPI(bool)：启用 TFLite 内置的
@@ -433,6 +435,9 @@ static bool initTfExec(ComputeContext* ctx, const std::string& graphPath,
   ok &= tfSym(api->hLib, "TfLiteTensorData", &api->TensorData);
   ok &= tfSym(api->hLib, "TfLiteTensorName", &api->TensorName);
   ok &= tfSym(api->hLib, "TfLiteTensorType", &api->TensorType);
+  // shape 接口：用来自动判断 NHWC/NCHW（QNN delegate 要求 NHWC）。
+  ok &= tfSym(api->hLib, "TfLiteTensorNumDims", &api->TensorNumDims);
+  ok &= tfSym(api->hLib, "TfLiteTensorDim", &api->TensorDim);
   ok &= tfSym(api->hLib, "TfLiteTensorQuantizationParams", &api->QuantParams);
   // 释放函数「取到就用、取不到就跳过」：个别版本没导出（2.16.1 就没有
   // TfLiteDelegateDelete），不该让整个执行层起不来。进程退出时系统会回收。
@@ -745,6 +750,11 @@ void createSlot(ComputeContext* ctx, int index, bool isInput, BufferSlot& slot,
   if (t == nullptr) throw std::runtime_error("TFLite: 张量取不到");
   slot.elementType = (TfElementType)api->TensorType(t);
   slot.size = api->TensorByteSize(t);
+  if (api->TensorNumDims != nullptr && api->TensorDim != nullptr) {
+    const int32_t nd = api->TensorNumDims(t);
+    slot.numDims = (nd > 0 && nd <= 4) ? (int)nd : 0;
+    for (int k = 0; k < slot.numDims; k++) slot.dims[k] = api->TensorDim(t, k);
+  }
   slot.host = api->TensorData(t);
   const char* nm = api->TensorName(t);
   if (nm != nullptr) slot.name = nm;
@@ -836,6 +846,14 @@ void packRaw(ComputeHandle* h) {
     h->raw[kOptimisticPolicyOffset + area] = pass;
     copyInto(kValueOffset, iValue, 3);
     copyInto(kScoreOffset, iScore, 6);
+    fprintf(stderr, "LITE-DBG iPol=%d iPass=%d iValue=%d iScore=%d iOwn=%d | raw724=%.3f %.3f %.3f\n",
+            iPol, iPass, iValue, iScore, iOwn,
+            h->raw[kValueOffset], h->raw[kValueOffset+1], h->raw[kValueOffset+2]);
+    fprintf(stderr, "LITE-POL raw[0..9]=");
+    for (int q = 0; q < 10; q++) fprintf(stderr, "%.2f ", h->raw[kPolicyOffset + q]);
+    fprintf(stderr, "| pol[0..9]=");
+    for (int q = 0; q < 10 && q < (int)polCount; q++) fprintf(stderr, "%.2f ", pol[q]);
+    fprintf(stderr, "\n");
     copyInto(kOwnershipOffset, iOwn, (size_t)area);
     return;
   }
@@ -915,11 +933,15 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
     SidecarDesc::Header hdr;
     std::string sidecarErr;
     if(!SidecarDesc::readHeader(file, hdr, sidecarErr)) {
+      { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
+        if (fp) { fprintf(fp, "FAILED: %s | fullErr: %s\n", sidecarErr.c_str(), fullErr.c_str()); fclose(fp); } }
       throw std::runtime_error(
         "Neural net: cannot parse descriptor " + file + ": " + fullErr +
         " | sidecar read failed: " + sidecarErr
       );
     }
+    { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
+      if (fp) { fprintf(fp, "OK: name=%s ver=%d in=%d glob=%d\n", hdr.name.c_str(), hdr.version, hdr.numInputChannels, hdr.numInputGlobalChannels); fclose(fp); } }
 
     model->sidecarVersion = hdr.version;
     model->desc.name = hdr.name;
@@ -1164,12 +1186,12 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     std::string headErr;
     if (kago::loadNNHeadWeights(loadedModel->descriptorPath, &h->headWeights, &headErr)) {
       h->hasHead = true;
-      fprintf(stderr, "LiteRT: split model detected, head weights loaded: %s\n",
-              kago::describeNNHead(h->headWeights).c_str());
+      FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
+      if (fp) { fprintf(fp, "HEAD OK: %s\n", kago::describeNNHead(h->headWeights).c_str()); fclose(fp); }
     }
     else {
-      fprintf(stderr, "LiteRT: no CPU head available (%s): %s\n",
-              loadedModel->descriptorPath.c_str(), headErr.c_str());
+      FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
+      if (fp) { fprintf(fp, "HEAD FAIL: %s\n", headErr.c_str()); fclose(fp); }
     }
   }
   h->useNHWC = inputsUseNHWC;
@@ -1227,6 +1249,20 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
         else h->gEmbedInputIdx = (int)i;
       } else {
         unknown.push_back(i);
+      }
+    }
+
+    // 自动判断 NHWC/NCHW：QNN 的 TFLite delegate 要求 NHWC，但引擎默认按 NCHW 喂。
+    // 从 spatial 输入的 shape 判断：NHWC 是 [1,19,19,22]，NCHW 是 [1,22,19,19]。
+    if (h->spatialInputIdx >= 0) {
+      const BufferSlot& sp = h->inputs[h->spatialInputIdx];
+      if (sp.numDims == 4 && sp.dims[1] == h->nnYLen && sp.dims[2] == h->nnXLen) {
+        h->useNHWC = true;
+        fprintf(stderr, "LiteRT: spatial input is NHWC %dx%d, enabling NHWC feed\n",
+                sp.dims[1], sp.dims[2]);
+      } else if (sp.numDims == 4 && sp.dims[1] == h->numSpatialFeatures) {
+        h->useNHWC = false;
+        fprintf(stderr, "LiteRT: spatial input is NCHW, using NCHW feed\n");
       }
     }
 

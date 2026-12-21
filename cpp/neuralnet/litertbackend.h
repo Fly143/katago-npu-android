@@ -149,6 +149,11 @@ struct BufferSlot {
   // (mask_sum_hw_sqrt and inv_mask_sum_hw), so element count alone cannot tell
   // them apart and they must not be zeroed.
   std::string name;
+  // Tensor shape (from TfLiteTensorNumDims/TfLiteTensorDim). Used to detect
+  // NHWC vs NCHW: QNN's TFLite delegate requires NHWC, so the engine must
+  // feed NHWC when the graph expects it.
+  int dims[4] = {0, 0, 0, 0};
+  int numDims = 0;
 };
 
 struct ComputeHandle {
