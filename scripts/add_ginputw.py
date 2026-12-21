@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""add_ginputw.py -- 给 nbt 存根（b18/b28）补 ginputw 块。
+
+引擎的 computeGlobalEmbedding 需要存根里的 ginputw（19 x cTrunk 的投影矩阵）
+才能算 ginputresult。但 make_stub.py 对 nbt 格式（b18/b28）故意不生成 ginputw
+（注释说「nbt files have no ginputw at all」），需要手工补。
+
+ginputw 的数据来自 ONNX 的 model.linear_global.W（shape [cTrunk, 19, 1, 1]）。
+
+用法：
+  python scripts/add_ginputw.py <full.onnx> <stub.bin.gz> <out.bin.gz>
+
+参数：
+  full.onnx     完整图 ONNX（dumponnx 导出，含 model.linear_global）
+  stub.bin.gz   make_stub.py 生成的存根（无 ginputw）
+  out.bin.gz    输出（含 ginputw）
+
+验证：
+  存根第 11 行应该是 ginputw，第 12-13 行是 ic/oc（19 / cTrunk）。
+"""
+import gzip
+import sys
+
+import numpy as np
+import onnx
+from onnx import numpy_helper
+
+
+def main():
+    if len(sys.argv) != 4:
+        print(__doc__)
+        raise SystemExit(1)
+    onnx_path, stub_in, stub_out = sys.argv[1], sys.argv[2], sys.argv[3]
+
+    # 1. 从 ONNX 提取 linear_global.W
+    m = onnx.load(onnx_path, load_external_data=False)
+    W = None
+    for i in m.graph.initializer:
+        if i.name == "model.linear_global.W":
+            W = numpy_helper.to_array(i)
+            break
+    if W is None:
+        raise SystemExit("ONNX 里找不到 model.linear_global.W")
+    W = W.reshape(W.shape[0], W.shape[1])  # [cTrunk, 19]
+    oc, ic = W.shape
+    print(f"ginputw: {ic} -> {oc}")
+
+    # 2. 读存根
+    d = gzip.decompress(open(stub_in, "rb").read())
+    lines = d.split(b"\n")
+
+    # 3. 找插入点：trunk 结构之后（行 0-3 头，4=trunk，5=blocks，6-10=dims，11=下一段）
+    insert_at = 11
+    if len(lines) < insert_at:
+        raise SystemExit(f"存根格式不对（只有 {len(lines)} 行）")
+
+    # 4. 构造 ginputw 块
+    blk = b"ginputw\n%d\n%d\n@BIN@" % (ic, oc)
+    blk += W.astype("<f4").tobytes()
+    blk += b"\n"
+
+    out = b"\n".join(lines[:insert_at]) + b"\n" + blk + b"\n".join(lines[insert_at:])
+    with gzip.open(stub_out, "wb", compresslevel=9) as f:
+        f.write(out)
+    print(f"wrote {stub_out} ({len(out)} bytes decompressed)")
+
+
+if __name__ == "__main__":
+    main()

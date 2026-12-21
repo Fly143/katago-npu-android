@@ -433,10 +433,14 @@ snpe-tensorflow-to-dlc --input_network frozen.pb -o f32.dlc \
     -d InputSpatial 1,19,19,22 -d InputMask 1,19,19,1 -d ginputresult 1,1,1,<cTrunk> \
     --out_node PartitionedCall/OUTP1 --out_node PartitionedCall/OUTG1 --out_node PartitionedCall/OUTV1
 
-# 7. 采集校准数据（用 b28 的 DLC 转储 gembed）
+# 7. 补 ginputw 到存根（make_stub.py 对 nbt 不生成，必须手工补）
+python scripts/make_stub.py <full.bin.gz> stub.bin.gz
+python scripts/add_ginputw.py <full.onnx> stub.bin.gz stub_g.bin.gz
+
+# 8. 采集校准数据（用带 ginputw 的 DLC 转储 gembed）
 #    见 docs/Pitfalls.md §3.12
 
-# 8. 量化
+# 9. 量化
 qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
     --input_list input_list.txt ...（见 §2.4）
 ```
