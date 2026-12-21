@@ -220,8 +220,8 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 | 文档 | 内容 |
 | --- | --- |
 | `README.md`（本文） | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
-| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、转换与量化工具链、`.dlc`/`.tflite` 产出、精度与速度实测 |
-| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、量化踩坑（mask 乘删不得、输出层名、输入顺序、缓存失效等）、实测无收益的方向 |
+| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、`.dlc`/`.tflite` 产出、精度与速度实测 |
+| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、量化踩坑（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五坑等）、实测无收益的方向 |
 | [`docs/architecture.md`](docs/architecture.md) | 引擎与被测 App 的进程/后端架构 |
 | [`docs/building.md`](docs/building.md) | 构建细节 |
 | [`docs/NetworkArchitectures.md`](docs/NetworkArchitectures.md) | 各 b* 网络架构 |

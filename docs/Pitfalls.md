@@ -223,6 +223,78 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 
 ---
 
+### 3.10 TF 直转的五个坑（`onnx_to_tf_pb.py` 已处理）
+
+ONNX → TF → DLC 的精度比 ONNX → DLC 高 0.18，但中间有五个坑。
+
+**坑 1：saved_model 的 graph_def 是空的**
+
+onnx2tf 生成的 saved_model 把计算逻辑包在 `FunctionDef` 里，`graph_def` 只剩
+249 个 `Placeholder`。QAIRT 只读 `graph_def`，看不到计算节点。
+
+```python
+# 错：graph_def 只有 Placeholder
+gd = sig.graph.as_graph_def()          # 249 节点，245 个 Placeholder
+
+# 对：展开 FunctionDef
+frozen = convert_to_constants.convert_variables_to_constants_v2(sig)
+gd = frozen.graph.as_graph_def()       # 1656 节点，含全部计算
+```
+
+**坑 2：QAIRT 不支持 Softplus**
+
+Mish 的标准分解是 `Softplus(x) -> Tanh`，但 QAIRT 的 TF 转换器不认 `Softplus`：
+
+```
+ERROR_TF_LAYER_NO_INPUT_FOUND: Tanh layer .../Tanh requires at least one input layer
+```
+
+改写成 `Log(1 + Exp(x))`（114 个节点）。
+
+**坑 3：输入节点名大小写**
+
+onnx2tf 生成的是小写（`inputspatial`），引擎要求 `InputSpatial`/`InputMask`：
+
+```
+Neural net: SNPE input layer 'inputmask:0' does not match a KataGo export input
+```
+
+**坑 4：biasg 的 Conv 名字丢失**
+
+onnx2tf 把 `biasg` 的 Conv 命名成 `tf.nn.convolution_N`，引擎按 `conv1g` 识别：
+
+```
+SNPE: cannot identify the three tap outputs by name
+```
+
+**关键**：`--out_node` 要指向**实际计算节点**（Conv2D），不是 `Identity` 或
+`output/_24x` —— QAIRT 会把 `biasg` 的 Add 融进前面的 Conv2D，输出名取的是 Conv2D。
+
+反查方法：`Identity_1` -> `biasg/bias/921/Add` -> `multiply_541/Mul` -> `convolution_120`。
+
+**坑 5：Func/ 命名空间前缀**
+
+`convert_variables_to_constants_v2` 产生的节点名带 `Func/` 前缀，导致引用断裂：
+
+```
+ValueError: Node 'PartitionedCall/model/tf.math.tanh/Tanh': Unknown input node
+```
+
+去掉前缀即可。
+
+### 3.11 TF 直转的 input_list 列序不同
+
+ONNX 路径：`spatial gembed mask`
+**TF 路径：`spatial mask gembed`**
+
+列序错了会报：
+
+```
+populateInputTensorFromFiles failed for input tensor with name inputmask_0
+```
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |

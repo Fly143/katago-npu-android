@@ -16,8 +16,11 @@
 | tflite b60 | `.tflite` + `.bin.gz` | 0.8835 | — |
 | **DLC b18（完整图）** | `.dlc` + `.bin.gz` | 与 float 一致 | **356.74** |
 | **DLC b28（完整图）** | `.dlc` + `.bin.gz` | 0.9076 | **180.60** |
+| **DLC b18（TF 直转）** | `.dlc` + `.bin.gz` | **1.0000** | **405.10** |
 
 验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
+
+**TF 直转是精度最高的路径**（见「三之二」），比 ONNX 中转高 0.18。
 
 ---
 
@@ -402,6 +405,86 @@ b28 精度（60 局面）：meanCorr **0.9076**、top1 47/60、最差 0.0410。
 b28 的 gpsum 量程更极端（`blocks.17` 达 `[-95, 3954]`），16-bit 覆盖的收益比 b18 更明显。
 
 产物：`.dlc` 77.2 MB，`whiteWin 0.946962`，180.60 nnEvals/s（4 线程）。
+
+---
+
+## 三之二、TF 直转（精度最高的路径）
+
+### 为什么需要它
+
+`snpe-onnx-to-dlc`（ONNX 中转）的精度明显低于 `snpe-tensorflow-to-dlc`（TF 直转）：
+
+| 路径 | mean（60 局面） | 平均差 vs 参考实现 |
+| --- | --- | --- |
+| **TF 直转** | **1.0000** | **0.0011** |
+| 参考实现 | 0.9989 | — |
+| ONNX 中转 | 0.8198 | 0.1791 |
+
+速度也更快：**405.10 nnEvals/s**（参考实现 398.9）。
+
+**根因**：TF 的 Grappler 优化器做了大量算子融合（参考实现 508 节点 / 67 Conv，
+ONNX 路径 767 节点 / 122 Conv），中间张量更少，量化误差更小。
+
+### 流程
+
+```bash
+# 1. ONNX -> TF frozen graph
+ONNX2TF_PY=<venv-quant 的 python> python scripts/onnx_to_tf_pb.py \
+    --onnx taps_pool_c.onnx --out frozen.pb --cal-dir calib_set --n-calib 50
+
+# 2. TF -> f32 DLC
+snpe-tensorflow-to-dlc --input_network frozen.pb -o f32.dlc \
+    -d InputSpatial 1,19,19,22 -d InputMask 1,19,19,1 -d ginputresult 1,1,1,384 \
+    --out_node PartitionedCall/OUTP1 \
+    --out_node PartitionedCall/OUTG1 \
+    --out_node PartitionedCall/OUTV1
+
+# 3. 量化（注意 input_list 顺序与 ONNX 路径不同）
+qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
+    --input_list input_list_tf.txt \
+    --act_quantizer_calibration min-max --act_quantizer_schema asymmetric \
+    --param_quantizer_calibration min-max --param_quantizer_schema asymmetric \
+    --apply_algorithms cle --use_per_channel_quantization \
+    --target_backend HTP --act_bitwidth 8 --weights_bitwidth 8 \
+    --bias_bitwidth 8 --float_bitwidth 32
+```
+
+**`input_list_tf.txt` 的列序**：`spatial mask gembed`（ONNX 路径是
+`spatial gembed mask`）。列序错了会报
+`populateInputTensorFromFiles failed for input tensor with name inputmask_0`。
+
+### `onnx_to_tf_pb.py` 解决的五的问题
+
+| # | 问题 | 解法 |
+| --- | --- | --- |
+| 1 | onnx2tf 的 saved_model 把计算逻辑包在 FunctionDef 里，`graph_def` 只剩 249 个 Placeholder。QAIRT 只读 `graph_def` | `convert_variables_to_constants_v2` 展开成 1656 节点扁平图 |
+| 2 | QAIRT 的 TF 转换器不支持 `Softplus`（Mish 的标准分解） | 改写成 `Log(1 + Exp(x))`，114 个节点 |
+| 3 | 输入节点名是小写（`inputspatial`），引擎要求 `InputSpatial` | 重命名 |
+| 4 | biasg 的 Conv 被 onnx2tf 命名成 `tf.nn.convolution_N`，引擎按 `conv1g` 识别 | 从 `Identity_1` 反向追到 Conv2D 并改名 |
+| 5 | frozen 产生 `Func/` 命名空间前缀，节点引用断裂 | 去掉前缀 |
+
+### 输出节点命名
+
+引擎按名字识别三个 tap：
+
+| 输出 | 名字 | 引擎匹配规则 |
+| --- | --- | --- |
+| policy 局部 | `PartitionedCall/OUTP1` | 含 `conv1p` |
+| policy 全局 | `PartitionedCall/OUTG1` | 含 `conv1g` |
+| value | `PartitionedCall/OUTV1` | 含 `value_head` |
+
+`--out_node` 必须指向**实际计算节点**（Conv2D），不是 `Identity` 或
+`output/_24x` —— QAIRT 会把 `biasg` 的 Add 融进前面的 Conv2D，输出名取的是 Conv2D。
+
+### 环境要求
+
+| 组件 | 版本 | 用途 |
+| --- | --- | --- |
+| Python 3.10 或 3.12 | — | QAIRT 的 `libPyIrGraph310/312.pyd` 只支持这两个 |
+| TensorFlow | 2.16.1 | `snpe-tensorflow-to-dlc` 需要 |
+| onnx2tf | — | ONNX → saved_model（用独立环境，如 venv-quant） |
+
+`ONNX2TF_PY` 环境变量指定 onnx2tf 用的 Python（默认与当前解释器相同）。
 
 ---
 
