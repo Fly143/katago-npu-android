@@ -54,8 +54,10 @@ QPY = os.environ.get("QUANT_PY", r"D:\DS\venv312\Scripts\python.exe")
 BIN = SDK + r"\bin\x86_64-windows-msvc"
 TMP = os.environ.get("KATAGO_TMP", r"D:\DS\_tmp")
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ONNX = os.environ.get("FULL_ONNX", r"D:\DS\_e2e_b28v2\full.onnx")
-IL = os.environ.get("CALIB_IL", r"D:\DS\_e2e_b28v2\calib_global.txt")
+# 校准集在仓库里（模型无关，任何 19x19 convnet 都能用），默认走相对路径
+IL = os.environ.get("CALIB_IL", os.path.join(REPO, "calib", "conv-19x19-60", "input_list.txt"))
 MODEL_NAME = os.environ.get("MODEL_NAME", "b28full16")
 OUT_DIR = os.environ.get("OUT_DIR", r"D:\DS\_e2e_b28v2")
 
