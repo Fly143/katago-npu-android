@@ -137,6 +137,34 @@ def main():
     run(cmd)
     print(f"[{tag}] i8 size:", os.path.getsize(I8))
 
+    # ---- HTP 离线缓存（必须，否则运行期 HTP 算不出结果）----
+    # 实测：不跑这一步时 SNPE Build 会返回 OK，但 HTP 执行后三个 tap 输出
+    # 恒为量化零点（OUTG1=128 / OUTP1=185 / OUTV1=135），CPU runtime 下
+    # 数值正常。表现为 winrate 恒为 0、policy 均匀。缺这一步的典型日志：
+    #   ValidateCache -> FAIL  error 1700
+    #   QnnDsp <E> unexpected GraphHtpSettings option 66
+    # --htp_socs 必须覆盖目标 SoC（SM8550 -> v73，SM8850 -> v81）。
+    HTP = TMP + rf"\exp_{tag}_i8c_htp.dlc"
+    if os.path.exists(HTP):
+        os.remove(HTP)
+    socs = os.environ.get("HTP_SOCS", "sm8550")
+    vtcm = os.environ.get("VTCM_OVERRIDE")
+    prep = [BIN + r"\snpe-dlc-graph-prepare.exe",
+            "--input_dlc", I8, "--output_dlc", HTP,
+            "--htp_socs", socs]
+    for t in TAPS:
+        prep += ["--set_output_layers", t]
+    if vtcm:
+        prep += ["--vtcm_override", vtcm]
+    run(prep)
+    if not os.path.exists(HTP):
+        raise SystemExit(f"[{tag}] HTP prepare failed (no {HTP})")
+    print(f"[{tag}] htp size:", os.path.getsize(HTP), "socs:", socs)
+    # 引擎按同基名找 .dlc，这里直接把 prepared 版本作为交付物
+    if os.path.exists(I8):
+        os.remove(I8)
+    os.rename(HTP, I8)
+
 
 if __name__ == "__main__":
     main()

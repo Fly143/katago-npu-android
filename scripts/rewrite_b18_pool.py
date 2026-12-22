@@ -100,7 +100,8 @@ for _i in m.graph.input:
     if _i.name == "ginputresult":
         _d = [x.dim_value for x in _i.type.tensor_type.shape.dim]
         if len(_d) == 4: _gdim = _d[1]
-print(f"ginputresult dim = {_gdim}")
+_has_gembed = any(i.name == "ginputresult" for i in m.graph.input)
+print(f"ginputresult dim = {_gdim}, has_ginputresult={_has_gembed}")
 
 CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
 files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
@@ -110,6 +111,9 @@ worst = 0.0
 for sp in picks:
     gpath = sp.replace("spatial_", "gembed_")
     mpath = sp.replace("spatial_", "mask_")
+    if not _has_gembed:
+        print("跳过验证: 模型无 ginputresult（完整图用 InputGlobal）")
+        break
     _graw = np.fromfile(gpath, dtype=np.float32)
     if _graw.size != _gdim:
         print(f"跳过验证: gembed 维度 {_graw.size} != 模型 {_gdim}")

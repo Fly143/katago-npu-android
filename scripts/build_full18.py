@@ -144,6 +144,32 @@ def main():
     run(cmd)
     print(f"[{tag}] i8 size:", os.path.getsize(I8))
 
+    # ---- HTP 离线缓存（必须）----
+    # 不跑这一步时 SNPE Build 仍返回 OK，但 HTP 执行后输出恒为量化零点
+    # （winrate 恒 0、policy 均匀），CPU runtime 下正常。典型日志：
+    #   ValidateCache -> FAIL  error 1700
+    #   QnnDsp <E> unexpected GraphHtpSettings option 66
+    # 产物必须与交付 dlc 同基名，引擎按同名配对。
+    HTP = os.path.join(OUT_DIR, MODEL_NAME + "_htp.dlc")
+    if os.path.exists(HTP):
+        os.remove(HTP)
+    socs = os.environ.get("HTP_SOCS", "sm8550")
+    prep = [BIN + r"\snpe-dlc-graph-prepare.exe",
+            "--input_dlc", I8, "--output_dlc", HTP,
+            "--htp_socs", socs]
+    for o in OUTS:
+        prep += ["--set_output_layers", o]
+    vtcm = os.environ.get("VTCM_OVERRIDE")
+    if vtcm:
+        prep += ["--vtcm_override", vtcm]
+    run(prep)
+    if not os.path.exists(HTP):
+        raise SystemExit(f"[{tag}] HTP prepare failed (no {HTP})")
+    print(f"[{tag}] htp size:", os.path.getsize(HTP), "socs:", socs)
+    if os.path.exists(I8):
+        os.remove(I8)
+    os.rename(HTP, I8)
+
     # ---- 生成配套存根（.bin.gz）----
     # 引擎从存根读模型结构 + SNPE_OUTPUT_LAYERS。后者必须填 NODE 名，
     # 填 tensor 名会报 error 204（One or more specified output layers don't exist）。

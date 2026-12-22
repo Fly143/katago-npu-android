@@ -97,14 +97,13 @@ namespace {
 
 // ---- SNPE runtime enums (values match snpeapi.h; repeated here for readability) ----
 constexpr unsigned int kRtGpu = 1;
-// A/B tested against the SNPE that ships in BadukAI's APK (SNPE 2.51):
-// RuntimeListAdd(3) makes SNPE target "GPU16_A740" (GPU fp16) and validate the
-// network on GPU/CPU only, while RuntimeListAdd(2) targets
-// "HTP_V73_SM8550_8MB" correctly. So on this library DSP really is 2
-// (0=CPU, 1=GPU, 2=DSP, 3=GPU-fp16) and snpeapi.h's kRuntimeDsp=3 is wrong
-// for it -- keep the id local here rather than "fixing" the header, since
-// the header's other values were checked against the same binary.
-constexpr unsigned int kRtDsp = 2;
+// 2026-12-22 重新实测（SM8550 / SNPE 2.51 / b28 tap-split dlc）：
+//   RuntimeListAdd(2) -> HTP 执行后输出恒为量化零点（winrate 0、policy 均匀）
+//   RuntimeListAdd(3) -> 输出正常（min -29.16 / max 18.10，与 CPU runtime 一致）
+// 早先注释说 2 才是 HTP、3 是 GPU16，那是 b18 完整图上的结论；b28 的
+// tap-split 图（3 个空间 tap 输出）在 2 上会静默算错。snpeapi.h 的
+// kRuntimeDsp=3 才是对的。
+constexpr unsigned int kRtDsp = 3;
 
 std::string lastSnpeError() {
   SnpeApi* api = getApi();
@@ -607,6 +606,11 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
     struct stat st;
     haveCacheFile = (::stat(cachePath.c_str(), &st) == 0 && st.st_size > 0);
   }
+  // KATAGO_SNPE_NO_CACHE=1：强制 InitCacheMode(false)，不在 Build 阶段回写 cache。
+  // 部分设备/上下文下 SNPE 保存 cache record 会失败（error 1501），此时图本身
+  // 已经编译成功，只是持久化这一步失败；关掉持久化即可正常推理（代价是每次
+  // 启动重新编译）。
+  if (getenv("KATAGO_SNPE_NO_CACHE") != nullptr) haveCacheFile = true;
   if (api->SNPEBuilderSetInitCacheMode != nullptr) {
     bool initOk = api->SNPEBuilderSetInitCacheMode(builder, !haveCacheFile);
     fprintf(stderr, "SNPE: SetInitCacheMode(%s) -> %s\n",
@@ -1480,6 +1484,9 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         return false;
       }
       computeHandle->ioBuffers.push_back(ub);
+      // 注意：这里必须用 GetOutputTensorNames 返回的原始名字（带 ":0"）。
+      // 剥掉 ":0" 后 UserBufferMap_Add 仍返回 0，但 Execute 会直接失败
+      // （"SNPE inference execution failed"），实测两种写法都试过。
       const int rc = api->UserBufferMapAdd(map, name.c_str(), ub);
       if (rc != 0) {
         fprintf(stderr, "SNPE: UserBufferMap_Add rc=%d name=%s (%s)\n", rc, name.c_str(),

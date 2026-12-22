@@ -134,7 +134,8 @@ def load_sess(path):
 sa = load_sess(SRC)
 sb = load_sess(DST)
 outs = [o.name for o in sa.get_outputs()]
-print("inputs b:", [i.name for i in sb.get_inputs()])
+_in_names = [i.name for i in sb.get_inputs()]
+print("inputs b:", _in_names)
 random.seed(9)
 CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
 _gdim = 384
@@ -147,12 +148,17 @@ files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
 worst = 0.0
 for sp in random.sample(files, 8):
     gp = sp.replace("spatial_", "gembed_")
-    feed_a = {
-        "InputSpatial": np.fromfile(sp, dtype=np.float32).reshape(19, 19, 22).transpose(2, 0, 1)[None],
-        "ginputresult": np.fromfile(gp, dtype=np.float32).reshape(1, _gdim, 1, 1),
-        "InputMask": np.ones((1, 1, 19, 19), dtype=np.float32),
-    }
-    feed_b = dict(feed_a)   # InputMask is still an input in v4
+    feed_a = {}
+    for _n in _in_names:
+        if _n == "InputSpatial":
+            feed_a[_n] = np.fromfile(sp, dtype=np.float32).reshape(19, 19, 22).transpose(2, 0, 1)[None]
+        elif _n == "InputMask":
+            feed_a[_n] = np.ones((1, 1, 19, 19), dtype=np.float32)
+        elif _n == "ginputresult":
+            feed_a[_n] = np.fromfile(gp, dtype=np.float32).reshape(1, _gdim, 1, 1)
+        elif _n == "InputGlobal":
+            feed_a[_n] = np.fromfile(sp.replace("spatial_", "global_"), dtype=np.float32).reshape(1, 19, 1, 1)
+    feed_b = dict(feed_a)
     ao = sa.run(outs, feed_a)
     bo = sb.run(outs, feed_b)
     for name, a, b in zip(outs, ao, bo):

@@ -933,15 +933,11 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
     SidecarDesc::Header hdr;
     std::string sidecarErr;
     if(!SidecarDesc::readHeader(file, hdr, sidecarErr)) {
-      { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
-        if (fp) { fprintf(fp, "FAILED: %s | fullErr: %s\n", sidecarErr.c_str(), fullErr.c_str()); fclose(fp); } }
       throw std::runtime_error(
         "Neural net: cannot parse descriptor " + file + ": " + fullErr +
         " | sidecar read failed: " + sidecarErr
       );
     }
-    { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
-      if (fp) { fprintf(fp, "OK: name=%s ver=%d in=%d glob=%d\n", hdr.name.c_str(), hdr.version, hdr.numInputChannels, hdr.numInputGlobalChannels); fclose(fp); } }
 
     model->sidecarVersion = hdr.version;
     model->desc.name = hdr.name;
@@ -1186,12 +1182,6 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     std::string headErr;
     if (kago::loadNNHeadWeights(loadedModel->descriptorPath, &h->headWeights, &headErr)) {
       h->hasHead = true;
-      FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
-      if (fp) { fprintf(fp, "HEAD OK: %s\n", kago::describeNNHead(h->headWeights).c_str()); fclose(fp); }
-    }
-    else {
-      FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_sidecar.txt", "a");
-      if (fp) { fprintf(fp, "HEAD FAIL: %s\n", headErr.c_str()); fclose(fp); }
     }
   }
   h->useNHWC = inputsUseNHWC;
@@ -1228,16 +1218,9 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     std::vector<size_t> scalars;
     std::vector<size_t> unknown;
 
-    { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_in.txt", "a");
-      if (fp) { fprintf(fp, "hasHead=%d cTrunk=%d spatialCount=%zu\n", (int)h->hasHead,
-        h->hasHead ? h->headWeights.cTrunk : -1, spatialCount); fclose(fp); } }
     for (size_t i = 0; i < h->inputs.size(); i++) {
       const size_t esize = elementSize(h->inputs[i].elementType);
       const size_t count = esize > 0 ? h->inputs[i].size / esize : 0;
-      { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_in.txt", "a");
-        if (fp) { fprintf(fp, "in[%zu] name=%s elemType=%d size=%zu esize=%zu count=%zu\n",
-          i, h->inputs[i].name.c_str(), (int)h->inputs[i].elementType,
-          h->inputs[i].size, esize, count); fclose(fp); } }
       if (spatialCount > 0 && count == spatialCount) {
         if (h->spatialInputIdx >= 0) unknown.push_back(i);
         else h->spatialInputIdx = (int)i;
@@ -1621,13 +1604,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
           if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
             writeFloats(h->inputs[h->gEmbedInputIdx], emb.data(), emb.size());
           }
-          { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_gemb.txt", "a");
-            if (fp) { fprintf(fp, "OK nGlobal=%d emb[0..3]=%.4f %.4f %.4f %.4f\n", nGlobal,
-              emb.size()>0?emb[0]:0.0f, emb.size()>1?emb[1]:0.0f,
-              emb.size()>2?emb[2]:0.0f, emb.size()>3?emb[3]:0.0f); fclose(fp); } }
         } else {
-          { FILE* fp = fopen("/data/data/net.kir.baduk_ai/files/app/kt_gemb.txt", "a");
-            if (fp) { fprintf(fp, "FAIL: %s\n", err.c_str()); fclose(fp); } }
           if (h->inputs[h->gEmbedInputIdx].host != nullptr) {
             memset(h->inputs[h->gEmbedInputIdx].host, 0, h->inputs[h->gEmbedInputIdx].size);
           }
@@ -1717,35 +1694,6 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
       h->outputTensors[i].resize(count);
       std::fill(h->outputTensors[i].begin(), h->outputTensors[i].end(), 0.0f);
       readFloats(h->outputs[i], h->outputTensors[i].data(), count);
-    }
-    // 一次性把「delegate 准备之后」的输出张量元信息 + 原始字节 + 本引擎转换结果
-    // 落盘。同一个模型在 PC 解释器上算得对、在设备上算得偏时，差别只可能在
-    // delegate 把 IO 张量改成了什么类型 / 量化参数上，光看日志里的 float 值查不出来。
-    {
-      static std::atomic<int> dumped{0};
-      if (dumped.fetch_add(1) < 4) {
-        FILE* df = fopen("/data/data/net.kir.baduk_ai/files/app/kt_litert_dump.txt", "a");
-        if (df == nullptr) df = fopen("/data/local/tmp/kt_litert_dump.txt", "a");
-        if (df != nullptr) {
-          for (size_t i = 0; i < h->outputs.size(); i++) {
-            const BufferSlot& sl = h->outputs[i];
-            fprintf(df, "LITERT-DUMP out%zu name=%s elemType=%d bytes=%zu scale=%.8f zp=%d "
-                        "quant=%d rawbytes=",
-                    i, sl.name.empty() ? "?" : sl.name.c_str(), (int)sl.elementType,
-                    sl.size, (double)sl.scale, (int)sl.zeroPoint,
-                    sl.perTensorQuantized ? 1 : 0);
-            const size_t nraw = sl.size < 16 ? sl.size : 16;
-            for (size_t k = 0; k < nraw; k++)
-              fprintf(df, "%d%s", (int)((const uint8_t*)sl.host)[k], k + 1 < nraw ? "," : "");
-            fprintf(df, " converted=");
-            const size_t nconv = h->outputTensors[i].size() < 8 ? h->outputTensors[i].size() : 8;
-            for (size_t k = 0; k < nconv; k++)
-              fprintf(df, "%.5f%s", (double)h->outputTensors[i][k], k + 1 < nconv ? "," : "");
-            fprintf(df, "\n");
-          }
-          fclose(df);
-        }
-      }
     }
     accRead.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - tMark).count(),
                       std::memory_order_relaxed);
