@@ -449,6 +449,101 @@ SNPE_OUTPUT_LAYERS=PartitionedCall/OUTP1,PartitionedCall/OUTG1,PartitionedCall/O
 
 ---
 
+### 3.16 tap-split 图在 HTP 上输出恒为零（完整图才行）
+
+**症状**：b28 的 tap-split dlc（3 个输出：`OUTP1`/`OUTG1` 各 23104 元素、
+`OUTV1` 46208 元素）在 GPU 上输出正确，换到 HTP（runtime=2）后：
+
+```
+SNPE: Build -> OK
+QnnHtpGraph_execute done. status 0x0     <- 图确实执行了
+STATS n=23104 min=0.0000 max=0.0000 mean=0.0000
+```
+
+三个输出全是量化零点。用设备上的 `snpe-net-run --use_dsp` 直接跑同一份 dlc
+结果相同（`uniq 3`，不是有效分布），所以不是引擎的问题。
+
+**同一份量化数据、同一台设备、同一个 runtime**，把图换成完整图
+（head 在图内，5 个输出：361/722/2/6/3 元素）就完全正常。
+
+**结论**：HTP 对**大元素数的多通道输出**支持有问题（23104 = 361×64、
+46208 = 361×128）。完整图的输出最大只有 722 元素，全部正常。
+所以 b28 必须走完整图，不能走 tap-split。
+
+**排查时走过的弯路**（都无效，别再试）：
+
+| 尝试 | 结果 |
+| --- | --- |
+| 删 `.cache` 让设备运行时编译 | 仍全零 |
+| `--htp_socs sm8550` / `--htp_archs v73` / `--vtcm_override 8` | 仍全零 |
+| 换 `libhta_hexagon_runtime_snpe.so`（aqeng 版） | 仍全零 |
+| 补全 `ADSP_LIBRARY_PATH` 里的 `/vendor/lib/rfsa/adsp` | 仍全零 |
+| 把 hexagon 加进 `LD_LIBRARY_PATH`（修 skel 符号） | skel 能加载，输出仍全零 |
+
+---
+
+### 3.17 ownership 头必须 16-bit，否则恒为常数偏置
+
+**症状**：完整图在 HTP 上 policy / value / score 都对（corr 0.985 / 0.997 /
+0.989），唯独 **ownership 完全不相关**（corr −0.055）。用 float ONNX 对拍：
+
+| 张量 | float 均值/标准差 | HTP | CPU runtime |
+| --- | --- | --- | --- |
+| ownership | 0.032 / 0.060 | **0.135 / 0.082** | 0.039 / 0.057 |
+
+HTP 的 ownership 整片偏高 +0.10，且只有 19 个离散值（量化台阶 0.0307），
+空间上是块状噪声。
+
+**根因**：value head 的 v1 支路动态范围太大，int8 步长吃掉了 ownership 的
+有效位。实测（`snpe-dlc-info`）：
+
+| 张量 | 8-bit 编码范围 | 步长 |
+| --- | --- | --- |
+| `model.value_head.bias1/bias/1469`（conv1 融合 BN 的输出） | −48.77 … 50.73 | **0.390** |
+| `model.value_head.act1/1472` | −0.399 … 50.47 | **0.199** |
+| `model.value_head/v1/mask/1473` | −0.399 … 50.47 | **0.199** |
+
+`conv1` 的输出在校准集上**真的**到 ±50（p99.9 ≈ 28…33，不是离群点），
+所以 min-max 校准给的就是 0.39 的步长。ownership 是 128 通道 1×1 卷积，
+权重最大的 8 个通道在 ±0.2…±1.0，0.39 的输入误差直接放大成 0.1…0.3 的输出误差。
+
+**为什么 value 头没事**：value 走 `v1/mask → gpsum → gpmean`，是**空间平均**，
+逐元素误差在平均里被抵消了。ownership 不做平均，所以只有它崩。
+
+**修复**：把 v1 支路升到 16-bit（`--quantization_overrides` 里给这几个张量
+`bitwidth: 16`）。实测（b28 full，HTP，同一局面 vs float ONNX）：
+
+| 方案 | policy | ownership | value | score | nnEvals/s |
+| --- | --- | --- | --- | --- | --- |
+| 全 8-bit | 0.9848 | **−0.0551** | 0.9973 | 0.9885 | 181.3 |
+| v1 支路 16-bit（4 个） | 0.9841 | 0.7191 | 0.9993 | 0.9339 | 180.1 |
+| **v1 + gp 支路 16-bit（10 个，定案）** | 0.9841 | **0.7191** | 0.9935 | 0.9661 | 180.1 |
+| 整个 value head 16-bit（14 个） | 0.9841 | 0.7191 | 0.8432 | 0.6440 | — |
+
+**16-bit 激活在 HTP 上不花时间**（180.1 vs 181.3，噪声内）——与 §3.9 里
+「act16 只有 0.32 倍速」不矛盾：那是**整图** 16-bit，这里只升 10 个张量。
+
+**定案的 10 个张量**（`build_full18.py` 的 `subs` 参数按子串匹配）：
+
+```
+model.value_head.bias1/bias/1469
+model.value_head.act1/softplus/1470
+model.value_head.act1/tanh/1471
+model.value_head.act1/1472
+model.value_head/v1/mask/1473
+model.value_head/v/gpsum/1474
+model.value_head/v/gpmean/1475
+model.value_head/v/gpmeanscale/1476
+model.value_head/v/gpmeanquad/1477
+model.value_head/v/gpconcat/1478
+```
+
+**不要**把 `act2` / `bias2` / `linear_*` 也升 16-bit —— 实测 value 掉到
+0.843、score 掉到 0.644（`--apply_algorithms cle` 在混合精度下重新分配了
+这些层的编码，反而更差）。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |
@@ -466,6 +561,9 @@ SNPE_OUTPUT_LAYERS=PartitionedCall/OUTP1,PartitionedCall/OUTG1,PartitionedCall/O
 | 主干单输出 + 引擎 CPU 算头 | 本地验证 +0.022，但设备端三种切点全部低于整图 |
 | b60 的 gpsum 归一化 | gpsum 步长降 18 倍，但精度反而从 0.8835 降到 0.8771 |
 | b60 全 16-bit / 权重 16-bit | HTP 后端直接拒绝 |
+| tap-split 图跑 HTP | 输出恒为零点，见 §3.16 |
+| 完整图 act 校准 mse | ownership −0.055 → 0.151，但 policy 0.985 → 0.961，不划算 |
+| 整个 value head 16-bit | ownership 有改善，但 value 0.843 / score 0.644，见 §3.17 |
 
 ---
 

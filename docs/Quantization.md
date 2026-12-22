@@ -828,6 +828,104 @@ python scripts/build_tap_sel16.py gpsum16 gpsum
 
 ---
 
+## 七之二、b28 完整图 + value head 16-bit（HTP 定案）
+
+b28c512nbt 在 HTP 上**只能用完整图**（head 在图内），tap-split 会输出恒为零点
+（见 `Pitfalls.md` §3.16）。完整图的 ownership 头在 8-bit 下完全不相关
+（corr −0.055），必须把 value head 的 v1 支路升到 16-bit（见 §3.17）。
+
+### 为什么是这 10 个张量
+
+`conv1` 融合 BN 后的输出量程是 ±50（校准集 p99.9 ≈ 28…33，不是离群点），
+min-max 校准给 0.39 的步长。ownership 是 128 通道 1×1 卷积，权重最大的 8 个
+通道在 ±0.2…±1.0，0.39 的输入误差直接放大成 0.1…0.3 的输出误差。
+value 头走 `gpsum → gpmean` 空间平均，误差被抵消，所以只有 ownership 崩。
+
+### 步骤
+
+```bash
+# 1) 先跑一遍量化器 dump 出逐张量编码（作为 override 的基底）
+qairt-quantizer --input_dlc <f32.dlc> --output_dlc /tmp/probe.dlc \
+  --input_list <calib.txt> --act_quantizer_calibration min-max \
+  --act_quantizer_schema asymmetric --param_quantizer_calibration min-max \
+  --param_quantizer_schema asymmetric --apply_algorithms cle \
+  --use_per_channel_quantization --target_backend HTP \
+  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32 \
+  --dump_encoding_json
+
+# 2) 把下面 10 个张量的 bitwidth 改成 16，其余不动，写成 override json
+#    （注意前缀是 model.value_head. 和 model.value_head/ 两种，别只匹配一种）
+
+# 3) 带 override 重新转换 + 量化
+python _tmp/conv_wrap.py --input_network full.onnx --output_path v16_f32.dlc \
+  -d InputSpatial 1,22,19,19 -d InputMask 1,1,19,19 -d InputGlobal 1,19,1,1 \
+  --out_name OutputPolicy --out_name OutputValue --out_name OutputScoreValue \
+  --out_name OutputOwnership --out_name OutputPolicyPass \
+  --quantization_overrides v16_ovr.json
+qairt-quantizer --input_dlc v16_f32.dlc --output_dlc v16.dlc \
+  --input_list <calib.txt> --act_quantizer_calibration min-max \
+  --act_quantizer_schema asymmetric --param_quantizer_calibration min-max \
+  --param_quantizer_schema asymmetric --apply_algorithms cle \
+  --use_per_channel_quantization --target_backend HTP \
+  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
+```
+
+`build_full18.py` 的第二个参数就是子串列表（`subs`），但它按
+`BASE_ENC` 的名字匹配，b28 完整图的张量名与 b18 tap 的不同（后缀编号不一样），
+所以要么先 dump b28 自己的编码，要么手工写 override。
+
+### 定案的 10 个张量
+
+```
+model.value_head.bias1/bias/1469
+model.value_head.act1/softplus/1470
+model.value_head.act1/tanh/1471
+model.value_head.act1/1472
+model.value_head/v1/mask/1473
+model.value_head/v/gpsum/1474
+model.value_head/v/gpmean/1475
+model.value_head/v/gpmeanscale/1476
+model.value_head/v/gpmeanquad/1477
+model.value_head/v/gpconcat/1478
+```
+
+### 指标（单局面 vs float ONNX，HTP）
+
+| 方案 | policy | ownership | value | score | nnEvals/s |
+| --- | --- | --- | --- | --- | --- |
+| 全 8-bit | 0.9848 | **−0.0551** | 0.9973 | 0.9885 | 181.3 |
+| v1 支路 16-bit（4 个） | 0.9841 | 0.7191 | 0.9993 | 0.9339 | 180.1 |
+| **v1 + gp 支路 16-bit（10 个，定案）** | 0.9841 | **0.7191** | 0.9935 | 0.9661 | 180.1 |
+| 整个 value head 16-bit（14 个） | 0.9841 | 0.7191 | 0.8432 | 0.6440 | — |
+
+**16-bit 激活在 HTP 上不花时间**（180.1 vs 181.3，噪声内）。这与
+`Pitfalls.md` §3.9 的「act16 只有 0.32 倍速」不矛盾：那是**整图** 16-bit。
+
+**不要**把 `act2` / `bias2` / `linear_*` 也升 16-bit —— `cle` 在混合精度下
+重新分配了这些层的编码，value 掉到 0.843、score 掉到 0.644。
+
+### 存根
+
+完整图用 9 字段元数据存根（第 5 行**不是** `trunk`），第 9 个 token 是 5 个
+输出**层名**（不是张量名）：
+
+```
+kata1-b28c512nbt-s13255194368-d5935380940
+10008
+22
+19
+3
+6
+1
+1
+model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+```
+
+注意 pass 头是 `linear_pass2`，不是 `linear_pass`（后者是 192→64 的中间层，
+取到它会让 pass 输出变成 64 元素的偏置张量）。
+
+---
+
 ## 八、量化模型的三个适用边界
 
 固定形状 + 定范围量化必然会带来一些「这条模型只在这个范围里有效」的限制。
