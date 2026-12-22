@@ -482,7 +482,7 @@ STATS n=23104 min=0.0000 max=0.0000 mean=0.0000
 
 ---
 
-### 3.17 ownership 头必须 16-bit，否则恒为常数偏置
+### 3.17 ownership 头在 int8 下恒为常数偏置；16-bit 能修 ownership 但会毁掉胜率
 
 **症状**：完整图在 HTP 上 policy / value / score 都对（corr 0.985 / 0.997 /
 0.989），唯独 **ownership 完全不相关**（corr −0.055）。用 float ONNX 对拍：
@@ -507,40 +507,49 @@ HTP 的 ownership 整片偏高 +0.10，且只有 19 个离散值（量化台阶 
 所以 min-max 校准给的就是 0.39 的步长。ownership 是 128 通道 1×1 卷积，
 权重最大的 8 个通道在 ±0.2…±1.0，0.39 的输入误差直接放大成 0.1…0.3 的输出误差。
 
-**为什么 value 头没事**：value 走 `v1/mask → gpsum → gpmean`，是**空间平均**，
+**为什么 value 头看起来没事**：value 走 `v1/mask → gpsum → gpmean`，是**空间平均**，
 逐元素误差在平均里被抵消了。ownership 不做平均，所以只有它崩。
 
-**修复**：把 v1 支路升到 16-bit（`--quantization_overrides` 里给这几个张量
-`bitwidth: 16`）。实测（b28 full，HTP，同一局面 vs float ONNX）：
+**但「相关性」是个会骗人的指标** —— 见下面的胜率对拍。
+
+**修复尝试**：把 v1 支路升到 16-bit（`--quantization_overrides` 里给这几个张量
+`bitwidth: 16`）。相关性确实上去了：
 
 | 方案 | policy | ownership | value | score | nnEvals/s |
 | --- | --- | --- | --- | --- | --- |
-| 全 8-bit | 0.9848 | **−0.0551** | 0.9973 | 0.9885 | 181.3 |
+| 全 8-bit | 0.9848 | −0.0551 | 0.9973 | 0.9885 | 181.3 |
 | v1 支路 16-bit（4 个） | 0.9841 | 0.7191 | 0.9993 | 0.9339 | 180.1 |
-| **v1 + gp 支路 16-bit（10 个，定案）** | 0.9841 | **0.7191** | 0.9935 | 0.9661 | 180.1 |
+| v1 + gp 支路 16-bit（10 个） | 0.9841 | 0.7191 | 0.9935 | 0.9661 | 180.1 |
 | 整个 value head 16-bit（14 个） | 0.9841 | 0.7191 | 0.8432 | 0.6440 | — |
 
-**16-bit 激活在 HTP 上不花时间**（180.1 vs 181.3，噪声内）——与 §3.9 里
-「act16 只有 0.32 倍速」不矛盾：那是**整图** 16-bit，这里只升 10 个张量。
+**但胜率对拍打穿了它**（空盘，komi 7.5，中国规则，800 访，`analysis` 命令）：
 
-**定案的 10 个张量**（`build_full18.py` 的 `subs` 参数按子串匹配）：
+| 方案 | winrate（黑） | scoreLead（黑） | 基准 = CPU runtime |
+| --- | --- | --- | --- |
+| CPU runtime（float） | **0.3403** | −0.840 | — |
+| 全 8-bit | **0.3385** | −1.164 | 胜率误差 −0.2% |
+| v1 支路 16-bit（4 个） | 0.1714 | −3.376 | 胜率误差 **−17%** |
+| v1 + gp 支路 16-bit（10 个） | 0.1773 | −1.416 | 胜率误差 **−16%** |
 
-```
-model.value_head.bias1/bias/1469
-model.value_head.act1/softplus/1470
-model.value_head.act1/tanh/1471
-model.value_head.act1/1472
-model.value_head/v1/mask/1473
-model.value_head/v/gpsum/1474
-model.value_head/v/gpmean/1475
-model.value_head/v/gpmeanscale/1476
-model.value_head/v/gpmeanquad/1477
-model.value_head/v/gpconcat/1478
-```
+**结论：不要用 16-bit 修 ownership。** 相关性 0.72 掩盖了胜率 −16% 的事实 ——
+value 头的 logit 被系统性压低（空盘 win logit：float 2.467，8-bit 3.178，
+16-bit 1.408），而 winrate 是 logit 的非线性函数，0.5 的 logit 误差就是十几个
+百分点的胜率误差。
 
-**不要**把 `act2` / `bias2` / `linear_*` 也升 16-bit —— 实测 value 掉到
-0.843、score 掉到 0.644（`--apply_algorithms cle` 在混合精度下重新分配了
-这些层的编码，反而更差）。
+**定案：全 8-bit，接受 ownership 不准。** 8-bit 在空盘上胜率误差只有 −0.2%，
+在其它局面最坏 −5%；ownership 的 −0.055 只影响「形势」图，不影响选点。
+
+**如果以后一定要修 ownership**，正确的方向不是 16-bit，而是：
+1. 把空盘/开局局面加进校准集（当前 50 个校准局面里没有空盘，导致
+   `OutputValue` 编码上限 3.178 低于空盘的 3.240，8-bit 直接截断）；
+2. 或者把 ownership 头单独切出来在 CPU 上算 float —— 但它需要
+   `v1/mask`（128×361 = 46208 元素）作为输出，HTP 对大输出会恒为零点（§3.16），
+   所以这条路目前走不通。
+
+**验证 winrate 视角的方法**（`reportAnalysisWinratesAs` 未配置时 perspective =
+`C_EMPTY`，`flipFactor = -1`，所以 `winrate` 是**轮到走的那一方**的）：
+构造一个黑棋明显优势的局面（黑 9 子 + 白全 pass），实测
+`currentPlayer=B, scoreLead=+23.6, winrate=0.9925` —— 确认 `winrate` 是黑棋的。
 
 ---
 
