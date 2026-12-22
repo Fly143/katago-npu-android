@@ -7,7 +7,11 @@
 
 ## 结论速览
 
-| 方案 | 产物 | 精度（meanCorr） | 速度（nnEval/s） |
+> ⚠️ **本表当前不可作为「端到端精度」引用。** 表内 meanCorr 全部来自 PC 侧
+> ORT 对拍，**不是设备实测**。真正的端到端口径见 §0.2。下表保留仅作历史
+> 转换质量参考，新增数据请按 §0.2 在设备上测。
+
+| 方案 | 产物 | 精度（meanCorr，PC 侧） | 速度（nnEval/s） |
 | --- | --- | --- | --- |
 | tflite b10 | `.tflite` + `.bin.gz` | 0.9641 | — |
 | tflite b15 | `.tflite` + `.bin.gz` | **0.9765** | — |
@@ -18,9 +22,39 @@
 | **DLC b28（完整图）** | `.dlc` + `.bin.gz` | 0.9076 | **180.60** |
 | **DLC b18（TF 直转）** | `.dlc` + `.bin.gz` | **1.0000** | **405.10** |
 
-验证口径：60 个独立局面（与校准集不重叠），policy 分布与 ORT float32 的皮尔逊相关。
-
 **TF 直转是精度最高的路径**（见「三之二」），比 ONNX 中转高 0.18。
+
+### 0.2 端到端精度的正确口径（设备侧）
+
+**端到端 = 手机上跑出 policy → 与 float32 参考比对。** 链路必须包含设备 NPU，
+否则不叫端到端。
+
+| | 口径 | 能证明什么 | 不能证明什么 |
+| --- | --- | --- | --- |
+| **PC 侧对拍**（现状） | PC 上跑 ORT vs 引擎 `kata-raw-nn` | 切图/折叠/量化没引入误差 | 设备能否正确执行 |
+| **设备侧端到端**（应有） | 设备上跑引擎 → dump policy → vs ORT float32 | 转换 + HTP 执行整体正确 | — |
+
+**实测反例（2026-12-22，b28）**：PC 侧 `1.0000`，设备侧三个 tap 输出恒为量化
+零点、winrate 恒 0。同一份 dlc，两条链路结论完全相反。
+
+设备侧验证步骤（`scripts/validate_positions.py` 的 `--dumps` 就用设备转储）：
+
+```bash
+# 1) 设备上采集真实局面输入（root）
+export KATAGO_DUMP_INPUTS=/data/local/tmp/val
+./katago gtp -model m.bin.gz -config gtp.cfg < positions.gtp
+
+# 2) 同一批局面上跑 kata-raw-nn，拿引擎 policy
+./katago gtp -model m.bin.gz -config gtp.cfg < raw_nn.gtp > sweep.txt
+
+# 3) 拉回 PC，与 float32 ONNX 比对
+adb pull /data/local/tmp/val ./val_mid
+python scripts/validate_positions.py --dumps ./val_mid \
+    --sweep ./sweep.txt --onnx ./full.onnx --limit 60
+```
+
+这样 `meanCorr` 才是设备端到端精度。**报告精度时必须注明口径**，
+写「meanCorr 0.98（设备侧）」或「0.98（PC 侧）」，不能混。
 
 ---
 
@@ -320,6 +354,18 @@ ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
 # 4b) 基线 + 10 个 gpsum 张量升 16-bit
 python scripts/build_tap_sel16.py gpsum16 gpsum
 
+# 4c) HTP 离线缓存（必须！缺了设备端会输出全零，见 §2.10）
+#     build_tap_sel16.py 已内置这一步，产物即最终的 i8c.dlc；
+#     若手工调用 qairt-quantizer，则量化后必须补跑：
+snpe-dlc-graph-prepare.exe \
+    --input_dlc exp_gpsum16_i8c.dlc --output_dlc exp_gpsum16_i8c_htp.dlc \
+    --htp_socs sm8550 \
+    --set_output_layers model.policy_head.conv1p/918 \
+    --set_output_layers model.policy_head.biasg/bias/921 \
+    --set_output_layers model.value_head.conv1/944
+# --htp_socs 必须覆盖目标 SoC：SM8550 -> sm8550（HTP v73）、SM8850 -> sm8850（v81）
+# 产物体积会明显变大（b28: 77 MB -> 152 MB），这是缓存记录，正常
+
 # 5) 设备端采集真实局面（root 运行）
 adb push scripts/collect_calib.sh /data/local/tmp/
 adb shell su 0 sh /data/local/tmp/collect_calib.sh \
@@ -346,6 +392,8 @@ python scripts/validate_positions.py --dumps ./val_mid \
 | `MODEL_NAME` | 产物名（默认从 onnx 名推） | `build_full18.py` |
 | `OUT_DIR` | 产物目录（默认 `KATAGO_TMP`） | 同上 |
 | `STUB_BASE` | 存根骨架 | 同上 |
+| `HTP_SOCS` | 目标 SoC（逗号分隔） | `build_tap_sel16.py` / `build_full18.py`，默认 `sm8550` |
+| `VTCM_OVERRIDE` | VTCM 大小（MB） | 同上，不设则用 SoC 最大值 |
 
 示例：
 
@@ -357,7 +405,39 @@ export KATAGO_TMP=$PWD/work
 python scripts/build_full18.py full18 gpsum
 ```
 
-### 2.10 脚本清单
+### 2.10 HTP 离线缓存（最容易漏、后果最隐蔽的一步）
+
+`qairt-quantizer` 产出的 dlc 里**只有量化参数，没有 HTP 离线缓存**。
+设备端 `Snpe_DlContainer_Open` 能打开它、`Build` 也会返回 OK，
+但 HTP 执行后输出恒为量化零点（b28 实测：`OUTG1=128` / `OUTP1=185` / `OUTV1=135`），
+表现为 **winrate 恒为 0、policy 均匀分布**。
+
+必须补一步：
+
+```bash
+snpe-dlc-graph-prepare.exe --input_dlc i8.dlc --output_dlc i8_htp.dlc \
+    --htp_socs sm8550 --set_output_layers <每个输出节点>
+```
+
+**判断是否做了这一步**：dlc 体积会翻倍左右（b28 77 MB → 152 MB），
+`strings` 能搜到 `sm8550` / `vtcm`。
+
+**没做时的日志特征**：
+
+```
+SNPE: ValidateCache -> FAIL
+SNPE: ErrorCodeGetLastErrorCode -> 1700 (0x6a4)
+   error_message=Memory Corruption detected. Backend interface function pointer is NULL
+[E/SNPE-DebugLog] [USER_ERROR:DNN_RUNTIME] QnnDsp <E> unexpected GraphHtpSettings option 66
+SNPE: Build -> OK          <- 注意这里仍然 OK，极具误导性
+```
+
+**`--htp_socs` 必须与设备 SoC 一致**。SM8550 用 `sm8550`（HTP v73），
+SM8850 用 `sm8850`（v81）。用错 SoC 生成的缓存不会被设备接受。
+
+详见 `docs/Pitfalls.md` §3.13。
+
+### 2.11 脚本清单
 
 | 脚本 | 用途 |
 | --- | --- |
@@ -370,8 +450,9 @@ python scripts/build_full18.py full18 gpsum
 | `scripts/build_tap_exp.py` | 参数化试量化 |
 | `scripts/make_calib_gtp.py` | SGF → GTP 回放脚本 |
 | `scripts/collect_calib.sh` | 设备端采集真实局面（root） |
-| `scripts/validate_positions.py` | 60 局面验证 |
-| `scripts/quantize_dlc.py` | 通用 dlc 量化 |
+| `scripts/validate_positions.py` | 60 局面验证（**PC 侧 ORT 对拍，非设备实测**） |
+| `scripts/quantize_dlc.py` | 通用 dlc 量化（含 HTP prepare） |
+| `scripts/quantize_dlc_int8.py` | 端到端 int8 流程（含 HTP prepare） |
 | `scripts/verify_int8.py` | int8 与 float 的一致性抽查 |
 | `scripts/pool_rewrite.py` | `ReduceMean/Max/Sum(x,[2,3])` → `AveragePool/MaxPool` |
 | `scripts/mask_const.py` | 折叠 `mask_sum` 的 sqrt/div 为常量 |
@@ -441,6 +522,8 @@ b28 精度（60 局面）：meanCorr **0.9076**、top1 47/60、最差 0.0410。
 b28 的 gpsum 量程更极端（`blocks.17` 达 `[-95, 3954]`），16-bit 覆盖的收益比 b18 更明显。
 
 **b28 实测**（TF 直转）：`mean 1.0000`，**205.91 nnEvals/s**（4 线程）。
+> 注意：该 `1.0000` 是 PC 侧 ORT 对拍的结果（见 §0.1.2 的口径说明），
+> 不代表设备可运行。b28 在设备上必须额外做 HTP 离线缓存（第 10 步）。
 
 ### 3.6 完整流程（b18 / b28 通用）
 
@@ -479,7 +562,41 @@ python scripts/add_ginputw.py <full.onnx> stub.bin.gz stub_g.bin.gz
 # 9. 量化
 qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
     --input_list input_list.txt ...（见 §2.4）
+
+# 10. HTP 离线缓存（必须！见 §2.10）
+snpe-dlc-graph-prepare.exe --input_dlc i8.dlc --output_dlc i8_htp.dlc \
+    --htp_socs sm8550 \
+    --set_output_layers PartitionedCall/OUTP1 \
+    --set_output_layers PartitionedCall/OUTG1 \
+    --set_output_layers PartitionedCall/OUTV1
+mv i8_htp.dlc i8.dlc        # 引擎按同基名找 .dlc
+
+# 11. 存根尾部必须有输出层声明（否则引擎只拿到 1 个输出）
+#     SNPE_OUTPUT_LAYERS=PartitionedCall/OUTP1,PartitionedCall/OUTG1,PartitionedCall/OUTV1
+#     build_full18.py 的 write_stub() 会自动写；手工流程要自己追加
 ```
+
+### 3.7 设备侧验收（必做）
+
+转换精度达标（§0.1.2）只是必要条件。交付前必须在目标设备上确认：
+
+```bash
+# 1) 日志里这行必须出现（而不是 skipped）
+grep "SetOutputLayers" run.log
+#    OK 形式：SNPE: SetOutputLayers -> OK
+#    失败形式：SNPE: SetOutputLayers -> skipped (no output layer names)
+
+# 2) 输出必须是 3 个，且数值非零
+grep "I/O layers" run.log          # 期望 "3 in, 3 out"
+grep -A1 "STATS" run.log           # 期望 min/max 覆盖一定范围，不能全是 0.0000
+
+# 3) runtime 必须是 HTP（id=3），不是 2
+grep "RuntimeListAdd" run.log      # 期望 RuntimeListAdd(3) -> OK
+
+# 4) 实跑一局，winrate 合理（空盘 b28 约 0.95）
+```
+
+四项任一不满足，按 `docs/Pitfalls.md` §3.13 排查。
 
 ---
 

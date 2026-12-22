@@ -146,8 +146,18 @@ for _i in m.graph.input:
 print(f"ginputresult dim = {_gdim}")
 files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
 worst = 0.0
+checked = 0
 for sp in random.sample(files, 8):
     gp = sp.replace("spatial_", "gembed_")
+    if not os.path.exists(gp):
+        continue
+    # 校准集的 gembed 维度由**采集它的那个模型**决定（b18=384, b28=512）。
+    # 拿 b18 的校准集验证 b28 图时会 reshape 失败，这里按维度跳过：
+    # 本段只是可选的一致性抽查，不影响图改写结果。
+    if os.path.getsize(gp) != _gdim * 4:
+        print(f"跳过验证: gembed 维度不符 ({os.path.getsize(gp) // 4} != {_gdim})，"
+              f"校准集可能来自其他尺寸的模型")
+        continue
     feed_a = {}
     for _n in _in_names:
         if _n == "InputSpatial":
@@ -165,5 +175,9 @@ for sp in random.sample(files, 8):
         a = np.asarray(a, np.float64); b = np.asarray(b, np.float64)
         d = np.abs(a - b).max()
         worst = max(worst, d / max(np.abs(a).max(), 1.0))
-print(f"worst rel diff: {worst:.3e}")
-print("OK" if worst < 1e-4 else "MISMATCH")
+    checked += 1
+if checked:
+    print(f"worst rel diff: {worst:.3e} ({checked} samples)")
+    print("OK" if worst < 1e-4 else "MISMATCH")
+else:
+    print("跳过一致性抽查: 无可用的匹配维度校准数据")

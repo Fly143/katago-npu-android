@@ -97,13 +97,20 @@ namespace {
 
 // ---- SNPE runtime enums (values match snpeapi.h; repeated here for readability) ----
 constexpr unsigned int kRtGpu = 1;
-// 2026-12-22 重新实测（SM8550 / SNPE 2.51 / b28 tap-split dlc）：
-//   RuntimeListAdd(2) -> HTP 执行后输出恒为量化零点（winrate 0、policy 均匀）
-//   RuntimeListAdd(3) -> 输出正常（min -29.16 / max 18.10，与 CPU runtime 一致）
-// 早先注释说 2 才是 HTP、3 是 GPU16，那是 b18 完整图上的结论；b28 的
-// tap-split 图（3 个空间 tap 输出）在 2 上会静默算错。snpeapi.h 的
-// kRuntimeDsp=3 才是对的。
-constexpr unsigned int kRtDsp = 3;
+// SNPE 2.51 的 runtime id（用 SNPE 自己的日志
+//   "Target device backend record identifier: <id>"
+// 逐个实测确认，SM8550 / Android 17）：
+//   RuntimeListAdd(0) -> CPU
+//   RuntimeListAdd(1) -> GPU（float32）
+//   RuntimeListAdd(2) -> HTP_V73_SM8550_8MB   <- 真正的 HTP
+//   RuntimeListAdd(3) -> GPU16_A740           <- GPU fp16，不是 HTP
+//
+// 2026-12-22 曾把这里改成 3，理由是「b28 tap-split 在 2 上输出全零」。
+// 那是误判：3 能出正确数值是因为它跑在 GPU 上，不是因为 3 是 HTP。
+// 2 上输出全零的真实原因是 dlc 缺 HTP 离线缓存（见 docs/Pitfalls.md §3.13），
+// 补跑 snpe-dlc-graph-prepare 后 2 即正常。
+// snpeapi.h 里的 kRuntimeDsp=3 在这台设备的 SNPE 2.51 上不成立，以日志为准。
+constexpr unsigned int kRtDsp = 2;
 
 std::string lastSnpeError() {
   SnpeApi* api = getApi();
@@ -394,7 +401,9 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
       // RuntimeListAdd returns 0 on success (non-zero on failure) in the
       // SNPE C API.
       // Diagnostic override: KATA_SNPE_RUNTIMES is a comma-separated list of
-      // runtime ids ("3,1,0"), or "none" to skip the runtime order entirely
+      // runtime ids (SM8550/SNPE 2.51: 2=HTP, 3=GPU16, 1=GPU, 0=CPU; confirm
+      // with the "Target device backend record identifier" line in SNPE's own
+      // debug log), or "none" to skip the runtime order entirely
       // (SNPE then uses its own default order, as the reference engine does
       // when no list is supplied).
       std::vector<unsigned int> order;
@@ -412,13 +421,10 @@ SnpeBundle* buildSnpeHandle(SnpeApi* api, const std::string& dlcPath,
         }
       }
       if (skipOrder || order.empty()) {
-        // DSP only by default. Measured on the V73 test machine: with the
-        // {DSP,GPU,CPU} list SNPE silently offloads part of the graph to the GPU
-        // and the int8 user-buffer outputs come back as all zeros (identical to
-        // forcing GPU only); with DSP alone the graph runs on the HTP and the
-        // outputs are real. A silent fallback to a runtime that cannot fill our
-        // buffers is worse than a loud failure, so do not offer GPU/CPU unless
-        // KATA_SNPE_RUNTIMES asks for them.
+        // HTP only by default. 用 {HTP,GPU,CPU} 列表时 SNPE 会把部分图分到 GPU，
+        // int8 user-buffer 输出会变成全零（与强制 GPU 同样症状）；只留 HTP 才能
+        // 保证输出是真实值。宁可硬失败也不要静默降级——降级的图照样能出数，
+        // 但精度已经不对了。要 A/B 其他 runtime 用 KATA_SNPE_RUNTIMES。
         order = {kRtDsp};
       }
       // KATAGO_SNPE_CPU=1 restricts the runtime list to the CPU. The CPU path is

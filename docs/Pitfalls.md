@@ -108,6 +108,21 @@ ln -s /data/local/tmp/bench/hexagon <运行目录>/hexagon
 7 局面集上 `mid` 变体 0.9413 最好，换到 60 局面只有 0.9547。
 **任何「更优」结论必须先在 60 局面上复现。**
 
+### 2.4 「精度 1.0000」必须先问口径（PC 侧 vs 设备侧）
+
+`docs/Quantization.md` 里的 meanCorr 有**两种完全不同的来源**，混用会得出相反结论：
+
+| 口径 | 怎么测 | 证明什么 |
+| --- | --- | --- |
+| **PC 侧** | PC 上跑 ORT vs 引擎 `kata-raw-nn` | 转换链路（切图/折叠/量化）无误差 |
+| **设备侧** | 设备上跑引擎 dump policy vs ORT float32 | 转换 + HTP 执行整体正确 |
+
+**反例（2026-12-22，b28）**：同一份 dlc，PC 侧 `meanCorr 1.0000`，
+设备侧三个 tap 输出恒为量化零点、winrate 恒 0（根因见 §3.13）。
+
+**规矩**：报告精度必须写明「（PC 侧）」或「（设备侧）」。看到「端到端 1.0000」
+先确认是不是设备实测 —— 很多历史数据其实是 PC 侧对拍，只是被叫成了端到端。
+
 ---
 
 ## 三、量化踩坑
@@ -332,6 +347,105 @@ adb pull /data/local/tmp/cal ./calib
 **关键**：存根必须有 `ginputw` 块（`19 × cTrunk`）。`make_stub.py` 对 nbt 格式（b18/b28）**不生成** `ginputw`，需要手工补（从 ONNX 的 `model.linear_global.W` 提取）。
 
 **验证**：`cTrunk` 必须匹配（b18=384, b28=512），否则引擎走 `Global` 分支（喂 19 维），DLC 收到错误数据。
+
+### 3.13 dlc 缺 HTP 离线缓存 → 设备端输出恒为量化零点（最贵的坑）
+
+**症状**：模型能加载、`Build -> OK`、`I/O layers: 3 in, 3 out` 正常，
+但**三个 tap 输出全是量化零点**：
+
+```
+SNPE-DUMP layer=PartitionedCall/OUTG1:0 rawbytes=128,128,128,... converted=0.0000
+  STATS n=23104 min=0.0000 max=0.0000 mean=0.0000 std=0.0000
+SNPE-DUMP layer=PartitionedCall/OUTP1:0 rawbytes=185,185,185,...
+SNPE-DUMP layer=PartitionedCall/OUTV1:0 rawbytes=135,135,135,...
+```
+
+`winrate` 恒为 `0.000000`、`policy` 均匀分布（每点 0.00277）。
+128 / 185 / 135 分别是三个输出的量化零点（`stepFor0`），即"算出来就是 0"。
+
+**根因**：`qairt-quantizer` 产出的 dlc 只含量化参数，**不含 HTP 离线缓存**。
+`Snpe_DlContainer_Open` 能打开、`Build` 也返回 OK，但 HTP 执行时图没有对应的
+离线编译产物，结果写回零点。
+
+**日志特征**（有两条，缺一条都可能误判）：
+
+```
+SNPE: ValidateCache -> FAIL
+SNPE: ErrorCodeGetLastErrorCode -> 1700 (0x6a4)
+   error_message=Memory Corruption detected. Backend interface function pointer is NULL
+[E/SNPE-DebugLog] [USER_ERROR:DNN_RUNTIME] QnnDsp <E> unexpected GraphHtpSettings option 66
+SNPE: Build -> OK          <- 仍然是 OK，极具误导性
+```
+
+**修复**：量化后补一步
+
+```bash
+snpe-dlc-graph-prepare.exe --input_dlc i8.dlc --output_dlc i8_htp.dlc \
+    --htp_socs sm8550 --set_output_layers <每个输出节点>
+```
+
+`--htp_socs` 必须与设备 SoC 一致（SM8550→`sm8550`/v73，SM8850→`sm8850`/v81）。
+产物体积会翻倍左右（b28：77 MB → 152 MB），`strings` 能搜到 `sm8550` / `vtcm`。
+
+**误判教训（本次实际踩到）**：
+
+1. **先看 `Build -> OK` 就以为没问题** —— 它确实 OK，但输出是零。
+   必须看 `STATS` 的 min/max。
+2. **只查量化精度** —— PC 侧 ORT 对拍 `1.0000`，与设备能否运行无关（见
+   `docs/Quantization.md` §0.1.2 口径说明）。
+3. **怀疑模型/权重坏了** —— 同一份 dlc 用 CPU runtime（`KATAGO_SNPE_CPU=1`）
+   跑数值完全正常，说明图与权重都没问题，纯粹是 HTP 缓存缺失。
+4. **怀疑 skel 版本** —— 换 v73/v81 skel 都不改变结果。
+
+**A/B 对照方法**（定位时最有用）：
+
+```bash
+# CPU runtime：数值正常 -> 图与权重没问题
+export KATAGO_SNPE_CPU=1
+
+# 仅 HTP：数值为零 -> 问题在 HTP 路径
+export KATA_SNPE_RUNTIMES=3
+```
+
+### 3.14 SNPE runtime id：2 与 3 不可混用
+
+`snpebackend.cpp` 里 `kRtDsp` 曾长期设为 `2`（旧注释称 2=HTP、3=GPU16）。
+这在 **b18 完整图**上成立，但在 **b28 tap-split 图**（3 个空间 tap 输出）上
+会让 HTP 静默算出量化零点（与 §3.13 症状一致，但根因不同）。
+
+实测（SM8550 / SNPE 2.51 / b28）：
+
+| `RuntimeListAdd(n)` | 结果 |
+| --- | --- |
+| `2` | Build OK，`OUTV1` 恒为 135（零点），winrate 0 |
+| `3` | 输出正常（min -29.16 / max 18.10），与 CPU runtime 一致 |
+
+**结论**：`kRtDsp = 3`（`snpeapi.h` 的 `kRuntimeDsp` 原本就是对的）。
+诊断手段：日志里 `RuntimeListAdd(2)` 还是 `(3)`，一眼可辨。
+
+### 3.15 存根缺 `SNPE_OUTPUT_LAYERS` → 只拿到 1 个输出
+
+**症状**：
+
+```
+SNPE: SetOutputLayers -> skipped (no output layer names)
+SNPE: I/O layers: 3 in, 1 out
+ERROR: no policy tensor among 1 output(s) (sizes: 46208)
+```
+
+**根因**：`.bin.gz` 尾部没有 `SNPE_OUTPUT_LAYERS=` 行。引擎在
+`snpebackend.cpp` 里因此跳过 `SetOutputLayers`，SNPE 只暴露图的第一个输出
+（`PartitionedCall/OUTV1:0`，128 通道 = 46208 元素），引擎按元素数找不到
+policy 张量（期望 `area*cTrunk = 361*512 = 184832`）而抛异常。
+
+**修复**：存根尾部追加（必须是**节点名**，不是张量名，否则报 error 204）
+
+```
+SNPE_OUTPUT_LAYERS=PartitionedCall/OUTP1,PartitionedCall/OUTG1,PartitionedCall/OUTV1
+```
+
+**注意**：`make_stub.py` / `build_full18.py` 的 `write_stub()` 会自动写这一行；
+从别处拷来的存根要手工检查。
 
 ---
 
