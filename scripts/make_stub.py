@@ -47,7 +47,7 @@ def read_lines(raw, pos, n):
     return out, pos
 
 
-def make_stub(src_path, dst_path):
+def make_stub(src_path, dst_path, name_override=None):
     with gzip.open(src_path, "rb") as f:
         raw = f.read()
 
@@ -57,6 +57,12 @@ def make_stub(src_path, dst_path):
     pos = 0
     lines, pos = read_lines(raw, pos, 4)
     name, version_s, in_ch, glob_ch = lines
+    # 官方发布包（如 aki65 release）里的第一行是完整名 `kata1-b10c128-...`，
+    # 而 katagotraining.org 的 .txt.gz 第一行只有 `b10c128-...`。存根的第一行
+    # 会被引擎当作模型名，为了和 `go/newfolder/3/` 的产物逐字节一致，
+    # 用 --name 强制成完整名。
+    if name_override:
+        name = name_override
     trunk_at = raw.find(b"\ntrunk\n", pos - 1)
     if trunk_at < 0:
         raise ValueError("no 'trunk' marker after the header")
@@ -175,10 +181,16 @@ def make_stub(src_path, dst_path):
 
 
 def main():
-    if len(sys.argv) != 3:
+    args = [a for a in sys.argv[1:] if not a.startswith("--name=")]
+    name_override = None
+    for a in sys.argv[1:]:
+        if a.startswith("--name="):
+            name_override = a.split("=", 1)[1]
+    if len(args) != 2:
         print(__doc__)
+        print("\n  --name=<full model name>  覆盖存根第一行的模型名")
         sys.exit(2)
-    make_stub(sys.argv[1], sys.argv[2])
+    make_stub(args[0], args[1], name_override)
 
 
 if __name__ == "__main__":

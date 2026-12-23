@@ -36,6 +36,11 @@ def main() -> None:
     ap.add_argument("--in", dest="inp", required=True)
     ap.add_argument("--out", dest="outp", required=True)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--gemm", action="store_true",
+                    help="用 Gemm 而不是 MatMul 表达 ginputw 投影。"
+                         "b20 的 go/newfolder/3/ 产物用的是 Gemm"
+                         "（Gemm 会多出一个 RESHAPE，MatMul 不会），"
+                         "要逐字节复现就必须用 Gemm。")
     args = ap.parse_args()
 
     model = onnx.load(args.inp, load_external_data=True)
@@ -79,10 +84,22 @@ def main() -> None:
 
     mm_out = base + "/mm"
     final = target.output[0]
-    new_nodes = [
-        helper.make_node("MatMul", ["InputGlobal", w2.name], [mm_out], name=base + "/matmul"),
-        helper.make_node("Reshape", [mm_out, s2.name], [final], name=base + "/reshape"),
-    ]
+    if args.gemm:
+        # Gemm(InputGlobal[1,19], W[19,C]) -> [1,C]，onnx2tf 会转成
+        # FULLY_CONNECTED + 一个额外的 RESHAPE。
+        new_nodes = [
+            helper.make_node("Gemm", ["InputGlobal", w2.name], [mm_out],
+                             name=base + "/gemm"),
+            helper.make_node("Reshape", [mm_out, s2.name], [final],
+                             name=base + "/reshape"),
+        ]
+    else:
+        new_nodes = [
+            helper.make_node("MatMul", ["InputGlobal", w2.name], [mm_out],
+                             name=base + "/matmul"),
+            helper.make_node("Reshape", [mm_out, s2.name], [final],
+                             name=base + "/reshape"),
+        ]
     pos = list(g.node).index(target)
     g.node.remove(target)
     for k, nn in enumerate(new_nodes):
@@ -90,7 +107,8 @@ def main() -> None:
 
     onnx.checker.check_model(model)
     onnx.save(model, args.outp)
-    print("rewrote InputGlobal -> [batch,19] + MatMul (Cin=%d Cout=%d)" % (cin, cout))
+    print("rewrote InputGlobal -> [batch,19] + %s (Cin=%d Cout=%d)"
+          % ("Gemm" if args.gemm else "MatMul", cin, cout))
     print("saved", args.outp)
 
     if args.check:

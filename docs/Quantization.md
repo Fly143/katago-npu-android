@@ -361,7 +361,7 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 | **完整图 int8** | `.dlc`，head 在图内 | **convnet 推荐**（b18/b28/b20/b40/b60） | `scripts/build_b28full16.py` |
 | **完整图 fp16** | `.dlc`，head 在图内 | **transformer 必用**（TF3） | `scripts/build_tf3_fp16.py` |
 | tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
-| tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/quantize_tflite.py` |
+| tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/build_tflite.py` |
 
 **TF3 为什么不能走 int8**：换新引擎后 int8 其实更快（41.37 vs fp16 32.40），
 但精度救不回来 —— 主干 11 层误差线性累积（每层 0.5% → 最终 0.717），
@@ -380,6 +380,16 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 | b28 | 77.2 MB | 完整图 int8 | policy corr 1.0000 | 338.7 |
 | **TF3 b11c768** | 179 MB | 完整图 fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
 | **TF3 b10c512** | 80.6 MB | 完整图 fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
+
+tflite 路线（非高通平台 / LiteRT，精度为 60 局面 meanCorr，详见 §4.4）：
+
+| 模型 | 大小 | 路线 | meanCorr | top1 |
+| --- | --- | --- | --- | --- |
+| b10 | 3.1 MB | tflite int8 | 0.9641 | 49/60 |
+| b15 | 10.1 MB | tflite int8 | **0.9765** | 53/60 |
+| b20 | 23.8 MB | tflite int8 | 0.9518 | 44/60 |
+| b40 | 47.3 MB | tflite int8 | 0.9144 | 43/60 |
+| b60 | 109.7 MB | tflite int8 | 0.8835 | 40/60 |
 
 **TF3 两个尺寸的对比**（同一设备、同一条件）：
 
@@ -898,6 +908,99 @@ qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
 ## 四、tflite 产物
 
 统一流水线：`fold_norm → pool_rewrite → mask_const → onnx2tf → 量化 → 重排`。
+
+### 4.1 一键构建（唯一入口）
+
+```bash
+# b10 / b15 / b40 / b60：InputGlobal 是 rank4，不要 flatten
+python scripts/build_tflite.py \
+    --onnx  work/b10/kata1-b10c128-s1141046784-d204142634.onnx \
+    --out   out/kata1-b10c128-s1141046784-d204142634.tflite \
+    --cal-dir calib/cal_rep
+
+# b40 额外要 --keep-shape-input：保留 InputGlobal 的 [1,19,1,1]
+python scripts/build_tflite.py \
+    --onnx  work/b40/kata1-b40c256-s12860905472-d3197353276.onnx \
+    --out   out/kata1-b40c256-s12860905472-d3197353276.tflite \
+    --cal-dir calib/cal_rep --keep-shape-input InputGlobal
+
+# b20：InputGlobal 是 rank4，必须先 flatten 成 rank2
+# --flatten-gemm 是为了逐字节复现（Gemm 比 MatMul 多一个 RESHAPE）
+python scripts/build_tflite.py \
+    --onnx  work/b20/kata1-b20c256x2-s5303129600-d1228401921.onnx \
+    --out   out/kata1-b20c256x2-s5303129600-d1228401921.tflite \
+    --cal-dir calib/cal_rep --flatten --flatten-gemm
+```
+
+需要 `.bin.gz` 存根时加 `--stub <官方模型>`：
+
+```bash
+python scripts/build_tflite.py ... \
+    --stub work/kata1-b10c128-s1141046784-d204142634.txt.gz
+```
+
+脚本内部依次调用（每一步都可以单独跑，便于排查）：
+
+| 步 | 脚本 | 作用 |
+| --- | --- | --- |
+| 0 | `flatten_global_input.py` | `InputGlobal` rank4 → rank2（**仅 b20**） |
+| 1 | `fold_norm.py` | `Conv → Mul(scale) → Add(bias)` 合成带偏置 Conv |
+| 2 | `pool_rewrite.py` | `ReduceMean/Max/Sum(axes=[2,3])` → `AveragePool/MaxPool` |
+| 3 | `mask_const.py` | `Sqrt(mask_sum)`/`Div(mask_sum)` 折成常量 19 / 1/361 |
+| 4 | `onnx2tf -osd` | ONNX → SavedModel（NHWC） |
+| 5 | `quantize_tflite_rep.py` | SavedModel + 代表数据集 → int8 tflite |
+| 6 | `reorder_tflite_outputs.py` | 输出顺序改成 `3,1,4,2,0` |
+| 7 | `make_stub.py` | 官方模型 → `.bin.gz` 存根（可选） |
+
+### 4.2 可复现性验证
+
+同一份源 ONNX 重跑，产物与 `go/newfolder/3/` **逐字节一致**（md5 相同）：
+
+| 模型 | md5 | 状态 |
+| --- | --- | --- |
+| b10 | `aba889827eb8e9fa665048b045187b24` | ✅ 逐字节一致 |
+| b15 | `d75082fb59544cdafc1854c5cb36b127` | ✅ 逐字节一致 |
+| b20 | `6439ec590f9125c548950cd64526999e` | ✅ 逐字节一致 |
+| b40 | `6dfa3cb3562f722fe6e7e80aa87da570` | ✅ 逐字节一致 |
+| b60 | `973e56a4f3035ded81ca23866b65f128` | ✅ 逐字节一致 |
+
+复现要点：
+
+1. **源 ONNX 必须由 `katago dumponnx` 导出**，且带 `-transformer-nhwc true`
+   （见 §0.2）。导出参数不同，图结构就不同，后面每一步都会跟着变。
+2. **b20 必须 `--flatten --flatten-gemm`**。它的 `InputGlobal` 是 rank4
+   `[1,19,1,1]`，不 flatten 会让 `ginputw` 的 1x1 Conv 被当成 NHWC 读
+   （`Cin=1`），报 `input_channel % filter_input_channel != 0`。
+   `--flatten-gemm` 用 Gemm 而不是 MatMul 表达 `ginputw` 投影 ——
+   Gemm 会被 onnx2tf 转成 `FULLY_CONNECTED` + 一个额外的 `RESHAPE`，
+   不加这个参数产物少 664 字节，和 `3/` 对不上。
+3. **b20 不要手工把 `ginputw` 的 Gemm 转成 Conv**。onnx2tf 自己会转，
+   手工转会掉 0.026 精度（0.9518 → 0.9257）。
+4. **b40 必须 `--keep-shape-input InputGlobal`**。不加的话 onnx2tf 会把
+   `InputGlobal` 从 `[1,19,1,1]` 转成 `[1,1,1,19]`，产物多 352 字节，
+   和 `3/` 对不上。b10/b15/b60 不需要这个参数。
+5. **量化必须用代表数据集**（`quantize_tflite_rep.py`），不能手填 min/max。
+   校准集用 `calib/cal_rep`（300 局，NCHW），脚本内部会按需转 NHWC。
+6. **不要加 `_experimental_disable_per_channel`**。保持 TF 默认即可，
+   加了反而和 `3/` 的产物对不上。
+
+### 4.3 存根（.bin.gz）
+
+`make_stub.py` 从官方完整模型生成存根：保留头部 + `ginputw` + `trunk/norm`
+到 EOF，丢掉 ~93 MB 的 trunk 卷积块。
+
+```bash
+python scripts/make_stub.py --name=<完整模型名> <官方模型> <输出.bin.gz>
+```
+
+- `--name` 用于对齐 `3/` 的产物：katagotraining.org 的 `.txt.gz` 第一行只有
+  `b10c128-...`，而引擎期望 `kata1-b10c128-...`。
+- 存根的**解压内容**与 `3/` 逐字节一致（b10/b15/b20/b40/b60 五个全部验证过）；
+  压缩后的字节会因 gzip 的 `mtime`/`level` 不同而不同（`3/` 是 level 9 +
+  当时时间戳，脚本用 level 6 + `mtime=0` 保证可复现）。引擎只读解压后的
+  内容，不影响加载。
+
+### 4.4 精度实测
 
 | 源模型 | 大小 | meanCorr | top1 | L1(TV) | 最差局面 | FC |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -774,6 +774,71 @@ int8 的 0.5%/层 × 11 层 = 5% 的累积误差，这就是主干 0.717 的来�
    但 sv 的 0.9669 和 qkvproj 的 0.9974 仍在，修完 V 也到不了 0.99
 2. 等 HTP 驱动/SDK 支持 MatMul 16-bit（硬件层面，我们改不了）
 
+### 3.23 tflite 路线的坑（b10/b15/b20/b40/b60）
+
+tflite 路线和 DLC 路线是两套完全不同的工具链，踩的坑也不一样。
+入口统一是 `scripts/build_tflite.py`，下面每一条都是实际踩过的。
+
+#### 3.23.1 b20 的 InputGlobal 必须先 flatten
+
+b20 的 `InputGlobal` 是 rank4 `[1,19,1,1]`，而 TFLite 的 PTQ 会把
+`[batch,19,1,1]` + Conv1x1 误读成 NHWC（`C=1`），直接报：
+
+```
+input_channel % filter_input_channel != 0 (1 != 0)
+```
+
+加 `--flatten` 走 `flatten_global_input.py`，把 `InputGlobal` 改成
+rank2 `[batch,19]`、`ginputw` 改成 `MatMul + Reshape`。
+
+b10/b15/b40/b60 的 `InputGlobal` 是 rank4 但**不需要** flatten
+（它们的 Conv1x1 输入通道数能被正确识别）。判断方法：看
+`onnx2tf` 后 SavedModel 的签名，`InputGlobal` 是 `(1,19)` 才需要 flatten。
+
+#### 3.23.2 不要手工把 ginputw 的 Gemm 转成 Conv
+
+`pipeline.py` 里有一段注释写得很清楚：手工转 `ginputw` 的 Gemm 会让
+b20 掉 0.026 精度（meanCorr 0.9518 → 0.9257），分区数还不变。
+onnx2tf 自己会把 Gemm 转成 `FULLY_CONNECTED`，这是 b20 唯一保留的
+一个 FC 算子，精度最好。
+
+#### 3.23.3 量化必须用代表数据集
+
+不要手填 min/max。KataGo 的输入分布跨度很大（`InputMask` 是 0/1，
+`InputSpatial` 是归一化后的 ±1 左右），手填范围会把有效位浪费在空区间。
+用 `calib/cal_rep`（300 局真实局面）跑一遍，让 TFLite 自己统计。
+
+#### 3.23.4 不要加 `_experimental_disable_per_channel`
+
+保持 TF 默认（per-tensor）。加了之后产物和 `go/newfolder/3/` 对不上。
+（早期实验记录里写过"这是关键参数"，那是错的，已推翻。）
+
+#### 3.23.5 输出顺序必须是 3,1,4,2,0
+
+onnx2tf 出来的输出顺序是
+`[PartitionedCall:0..4]`，引擎期望的是
+`[OutputPolicyPass, OutputPolicy, OutputValue, OutputScoreValue, OutputOwnership]`
+对应的旧位置 `[3,1,4,2,0]`。顺序错了引擎会读出乱码，但不报错。
+
+#### 3.23.6 onnx2tf 必须带 `-osd`
+
+`-osd`（output signature detection）让 onnx2tf 正确识别 5 个输出。
+不带的话输出签名会错，后面 `reorder` 找不到 `PartitionedCall:*`。
+
+#### 3.23.7 fold_norm 留下的死节点无害
+
+`fold_norm.py` 只做局部重连，不做 dead-code elimination，会留下
+已经没人用的 `Mul`/`Add`（b20 会多 22 个 `norm2/scale`）。
+onnx2tf 会忽略死节点，最终 tflite 逐字节不变。**不要**为了"干净"
+去加 DCE —— 那反而会改变图，得不偿失。
+
+#### 3.23.8 存根的 gzip 字节对不上是正常的
+
+`go/newfolder/3/` 的 `.bin.gz` 是 gzip level 9 + 当时的时间戳压的，
+`make_stub.py` 用 level 6 + `mtime=0`（为了可复现）。
+**解压后的内容逐字节一致**，引擎只读解压内容，不影响加载。
+如果一定要字节一致，用 `--name=` 对齐模型名后自己压一遍即可。
+
 ---
 
 ## 四、实测无收益的方向（不要重试）

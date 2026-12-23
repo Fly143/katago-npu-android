@@ -103,3 +103,7 @@ build-android/
 *.a
 
 tmpwwj7fd6w/
+
+# onnx_to_tflite.py 的临时目录（tempfile.mkdtemp 前缀）
+onnx2tfl_*/
+build_tflite_*/
