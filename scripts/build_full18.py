@@ -61,8 +61,17 @@ PY = os.environ.get(
     os.path.abspath(os.path.join(REPO, "..", "venv310", "Scripts", "python.exe")))
 BIN = os.path.join(SDK, "bin", "x86_64-windows-msvc")
 
+# qairt-quantizer / snpe-dlc-info 都 `import qti.*`，需要 $QAIRT_SDK/lib/python
+# 在 sys.path 上。conv_wrap.py 自己会加，但 quantizer 是独立进程，得靠环境变量。
+_pp = os.path.join(SDK, "lib", "python")
+if os.path.isdir(_pp):
+    _old = os.environ.get("PYTHONPATH", "")
+    os.environ["PYTHONPATH"] = _pp + (os.pathsep + _old if _old else "")
+
 ONNX = os.environ.get("FULL_ONNX", os.path.join(TMP, "bf2.onnx"))
 IL = os.environ.get("CALIB_IL", os.path.join(REPO, "calib", "conv-19x19-60", "input_list.txt"))
+# 混合精度才需要基准编码 JSON（全 8-bit 不需要）。
+# 外部用户从零跑全 8-bit 时**不要**设这个变量。
 BASE_ENC = os.environ.get("BASE_ENC", os.path.join(TMP, "b18_taps_c_i8c_encoding.json"))
 
 # 产物名（DLC 与存根都用这个名字，与最终模型文件名一致）
@@ -92,6 +101,43 @@ def run(cmd):
     return p
 
 
+def make_abs_input_list(il_path, work_dir):
+    """把 input_list 里的相对路径改写成绝对路径。
+
+    qairt-quantizer 按**进程 CWD** 解析 input_list 里的路径，而脚本可能从
+    仓库根、也可能从别处调用。相对路径会直接导致
+    `Netrun failure while generating activations!`（Pitfalls §3.20）。
+    这里把每个路径解析成绝对路径再交给量化器。
+    """
+    roots = [REPO, os.getcwd(), os.path.dirname(os.path.abspath(il_path))]
+    out = []
+    for ln in open(il_path, encoding="utf-8").read().splitlines():
+        if not ln.strip():
+            continue
+        parts = []
+        for p in ln.split():
+            if os.path.isabs(p):
+                parts.append(p)
+                continue
+            hit = None
+            for r in roots:
+                cand = os.path.join(r, p)
+                if os.path.exists(cand):
+                    hit = cand
+                    break
+            if hit is None:
+                raise SystemExit(
+                    f"校准文件找不到：{p}\n"
+                    f"  已尝试：{roots}\n"
+                    f"  检查 {il_path} 里的路径是否与仓库布局一致")
+            parts.append(hit)
+        out.append(" ".join(parts))
+    dst = os.path.join(work_dir, "input_list_abs.txt")
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    return dst
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
@@ -100,35 +146,47 @@ def main():
 
     F32 = os.path.join(OUT_DIR, rf"{MODEL_NAME}_f32.dlc")
     I8 = os.path.join(OUT_DIR, MODEL_NAME + ".dlc")
-    OVR = TMP + rf"\full_{tag}_override.json"
 
-    base = json.load(open(BASE_ENC))["activation_encodings"]
-    act = {}
-    n16 = 0
-    for name, v in base.items():
-        v = v[0] if isinstance(v, list) else v
-        lo, hi = v["min"], v["max"]
-        hit = any(s in name for s in subs)
-        bw = 16 if (hit and hi > lo) else 8
-        if bw == 16:
-            n16 += 1
-        scale = (hi - lo) / float((1 << bw) - 1)
-        act[name] = [{"bitwidth": bw, "min": lo, "max": hi,
-                      "scale": scale, "offset": round(-lo / scale)}]
-    json.dump({"activation_encodings": act, "param_encodings": {}},
-              open(OVR, "w"), indent=2)
-    print(f"[{tag}] 16-bit tensors: {n16}  substrings={subs}")
+    # 只有混合精度（带 subs）才需要 quantization_overrides。
+    # 全 8-bit 不需要基准编码 JSON —— 外部用户从零跑时不会/也不该有这个文件。
+    OVR = None
+    if subs:
+        if not os.path.exists(BASE_ENC):
+            raise SystemExit(
+                f"[{tag}] 混合精度需要基准编码 JSON：{BASE_ENC}\n"
+                "  全 8-bit 不需要，去掉 subs 参数即可；\n"
+                "  或者用 BASE_ENC 指向一份已有的 encoding json。")
+        base = json.load(open(BASE_ENC))["activation_encodings"]
+        act = {}
+        n16 = 0
+        for name, v in base.items():
+            v = v[0] if isinstance(v, list) else v
+            lo, hi = v["min"], v["max"]
+            hit = any(s in name for s in subs)
+            bw = 16 if (hit and hi > lo) else 8
+            if bw == 16:
+                n16 += 1
+            scale = (hi - lo) / float((1 << bw) - 1)
+            act[name] = [{"bitwidth": bw, "min": lo, "max": hi,
+                          "scale": scale, "offset": round(-lo / scale)}]
+        OVR = os.path.join(TMP, rf"full_{tag}_override.json")
+        json.dump({"activation_encodings": act, "param_encodings": {}},
+                  open(OVR, "w"), indent=2)
+        print(f"[{tag}] 16-bit tensors: {n16}  substrings={subs}")
+    else:
+        print(f"[{tag}] 全 8-bit，不需要 quantization_overrides")
 
     if os.path.exists(F32):
         os.remove(F32)
-    args = [PY, TMP + r"\conv_wrap.py",
+    args = [PY, os.path.join(REPO, "scripts", "conv_wrap.py"),
             "--input_network", ONNX, "--output_path", F32,
             "-d", "InputSpatial", "1,22,19,19",
             "-d", "InputMask", "1,1,19,19",
             "-d", "InputGlobal", "1,19,1,1"]
     for o in OUTS:
         args += ["--out_name", o]
-    args += ["--quantization_overrides", OVR]
+    if OVR:
+        args += ["--quantization_overrides", OVR]
     run(args)
     print("f32 size:", os.path.getsize(F32))
 
@@ -136,7 +194,7 @@ def main():
         os.remove(I8)
     cmd = [PY, BIN + r"\qairt-quantizer",
            "--input_dlc", F32, "--output_dlc", I8,
-           "--input_list", IL,
+           "--input_list", make_abs_input_list(IL, OUT_DIR),
            "--act_quantizer_calibration", "min-max",
            "--act_quantizer_schema", "asymmetric",
            "--param_quantizer_calibration", "min-max",
@@ -151,31 +209,36 @@ def main():
     run(cmd)
     print(f"[{tag}] i8 size:", os.path.getsize(I8))
 
-    # ---- HTP 离线缓存（必须）----
-    # 不跑这一步时 SNPE Build 仍返回 OK，但 HTP 执行后输出恒为量化零点
-    # （winrate 恒 0、policy 均匀），CPU runtime 下正常。典型日志：
-    #   ValidateCache -> FAIL  error 1700
-    #   QnnDsp <E> unexpected GraphHtpSettings option 66
-    # 产物必须与交付 dlc 同基名，引擎按同名配对。
-    HTP = os.path.join(OUT_DIR, MODEL_NAME + "_htp.dlc")
-    if os.path.exists(HTP):
-        os.remove(HTP)
-    socs = os.environ.get("HTP_SOCS", "sm8550")
-    prep = [BIN + r"\snpe-dlc-graph-prepare.exe",
-            "--input_dlc", I8, "--output_dlc", HTP,
-            "--htp_socs", socs]
-    for o in OUTS:
-        prep += ["--set_output_layers", o]
-    vtcm = os.environ.get("VTCM_OVERRIDE")
-    if vtcm:
-        prep += ["--vtcm_override", vtcm]
-    run(prep)
-    if not os.path.exists(HTP):
-        raise SystemExit(f"[{tag}] HTP prepare failed (no {HTP})")
-    print(f"[{tag}] htp size:", os.path.getsize(HTP), "socs:", socs)
-    if os.path.exists(I8):
-        os.remove(I8)
-    os.rename(HTP, I8)
+    # ---- HTP 离线缓存（可选，默认不做）----
+    # 引擎首次启动会现场编译（约 20 秒），之后走缓存几秒。`go/newfolder/3/`
+    # 的 b18/b28 就是**没做** HTP 预处理的版本（28.7 MB / 77.3 MB），
+    # 设备上加载正常。
+    #
+    # 需要预先离线编译时设 HTP_PREPARE=1。注意这一步会把 dlc 撑大近一倍
+    # （b28 77 MB -> 152 MB），且需要 hexagon/ skel 目录，否则报
+    #   SNPE HTP Offline Prepare: Htp Offline Prepare Initialization failed.
+    if os.environ.get("HTP_PREPARE") == "1":
+        HTP = os.path.join(OUT_DIR, MODEL_NAME + "_htp.dlc")
+        if os.path.exists(HTP):
+            os.remove(HTP)
+        socs = os.environ.get("HTP_SOCS", "sm8550")
+        prep = [BIN + r"\snpe-dlc-graph-prepare.exe",
+                "--input_dlc", I8, "--output_dlc", HTP,
+                "--htp_socs", socs]
+        for o in OUTS:
+            prep += ["--set_output_layers", o]
+        vtcm = os.environ.get("VTCM_OVERRIDE")
+        if vtcm:
+            prep += ["--vtcm_override", vtcm]
+        run(prep)
+        if not os.path.exists(HTP):
+            raise SystemExit(f"[{tag}] HTP prepare failed (no {HTP})")
+        print(f"[{tag}] htp size:", os.path.getsize(HTP), "socs:", socs)
+        if os.path.exists(I8):
+            os.remove(I8)
+        os.rename(HTP, I8)
+    else:
+        print(f"[{tag}] 跳过 HTP 预处理（设 HTP_PREPARE=1 可开启）")
 
     # ---- 生成配套存根（.bin.gz）----
     # 引擎从存根读模型结构 + SNPE_OUTPUT_LAYERS。后者必须填 NODE 名，
@@ -214,54 +277,46 @@ def dlc_output_nodes(dlc_path):
 
 
 def write_stub(dlc_path, tag, out_tensors):
-    """生成 .bin.gz 存根（与 DLC 同名）。
+    """生成 .bin.gz 存根（与 DLC 同名），**从 DLC 自身推导，不依赖外部骨架**。
 
-    结构（引擎 snpebackend 的解析顺序）：
-      行 0-3 : name / modelVersion / numInputChannels / numInputGlobalChannels
-      行 4   : trunk            <- 完整模型标记，引擎据此走 fullModelSidecar 分支
-      行 5-10: trunk 结构（块数 + 各 stage 通道）
-      ...    : 主干权重 + ginputw + trunk/norm + 头部权重
-      尾部   : SNPE_OUTPUT_LAYERS=<节点名,...>
+    结构（引擎 snpebackend 的解析顺序，9 行）：
+      行 0    : name            = DLC 文件名（不含扩展名）
+      行 1    : modelVersion    = 10008（sidecar 格式，主解析失败后回退）
+      行 2-7  : 通道数          22 / 19 / 3 / 6 / 1 / 1
+      行 8    : 5 个输出**节点**名，逗号分隔
 
-    这里的权重直接从 onnx 里搬不现实（要按 KataGo 文本格式序列化），
-    所以复用现成的官方存根骨架，只替换末尾的 SNPE_OUTPUT_LAYERS。
+    通道数对 b18/b28 都一样，用环境变量可覆盖（STUB_NUM_VALUE 等）。
+    输出层名从 DLC 里自动提取（dlc_output_nodes），避免手工查 qairt-dlc-info
+    时填错 —— b18 是 linear_pass，b28 是 linear_pass2，填错报 error 204。
 
     输出文件名**与 DLC 同名**（<name>.dlc -> <name>.bin.gz），
     引擎按同名配对找 tflite/dlc，名字不一致会加载失败。
     """
     import gzip
-    import re
 
     nodes = dlc_output_nodes(dlc_path)
     if not nodes:
         raise SystemExit(
             f"[{tag}] 无法从 DLC 提取输出节点名 -- 检查 qairt-dlc-info 是否可用")
 
-    base = os.environ.get("STUB_BASE", TMP + r"\aki\b18_off2.bin.gz")
-    if not os.path.exists(base):
-        raise SystemExit(
-            f"[{tag}] 找不到存根骨架 {base}；"
-            "用 STUB_BASE 环境变量指定一个官方 b18 存根")
-
-    raw = gzip.decompress(open(base, "rb").read())
-    line = ("SNPE_OUTPUT_LAYERS=" + ",".join(nodes) + "\n").encode()
-
-    if b"SNPE_OUTPUT_LAYERS=" in raw:
-        i = raw.rindex(b"SNPE_OUTPUT_LAYERS=")
-        j = raw.find(b"\n", i)
-        raw = raw[:i] + line + (raw[j + 1:] if j >= 0 else b"")
-    else:
-        raw = raw.rstrip(b"\n") + b"\n\n" + line
-
-    # 模型名 = DLC 文件名（不含扩展名）
     name = os.path.splitext(os.path.basename(dlc_path))[0]
-    # 存根首行也必须是这个名字
-    nl = raw.find(b"\n")
-    raw = name.encode() + raw[nl:]
+    lines = [
+        name,
+        os.environ.get("STUB_MODEL_VERSION", "10008"),
+        os.environ.get("STUB_NUM_INPUT", "22"),
+        os.environ.get("STUB_NUM_GLOBAL", "19"),
+        os.environ.get("STUB_NUM_VALUE", "3"),
+        os.environ.get("STUB_NUM_SCORE", "6"),
+        os.environ.get("STUB_NUM_POLICY", "1"),
+        os.environ.get("STUB_NUM_OWNERSHIP", "1"),
+        ",".join(nodes),
+    ]
+    raw = ("\n".join(lines) + "\n").encode("ascii")
 
     dst = os.path.join(os.path.dirname(dlc_path), name + ".bin.gz")
-    with gzip.open(dst, "wb", compresslevel=9) as f:
-        f.write(raw)
+    # mtime=0 保证同一份 DLC 每次生成逐字节相同（gzip 默认会写当前时间戳）
+    with open(dst, "wb") as f:
+        f.write(gzip.compress(raw, compresslevel=9, mtime=0))
     return dst
 
 

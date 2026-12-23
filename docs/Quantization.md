@@ -1206,6 +1206,57 @@ snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
 - 第 4 步必须做：b18 的 pass 层是 `linear_pass`，b28 是 `linear_pass2`，
   写错报 `error_code=204`（`Pitfalls §3.19`）。
 
+### 一键脚本
+
+```bash
+# b18 / b28 通用（全 8-bit）
+FULL_ONNX=<dumponnx 导出的 onnx> \
+MODEL_NAME=<完整模型名> \
+OUT_DIR=<输出目录> \
+python scripts/build_full18.py plain
+```
+
+脚本会依次做：`conv_wrap.py` → `qairt-quantizer` → 查输出层名 → 写存根。
+`BASE_ENC`（混合精度的基准编码）和 `STUB_BASE`（旧版存根骨架）**都不需要**，
+存根现在直接从 DLC 自身推导。
+
+需要混合精度时传第二个参数（逗号分隔的子串），并设 `BASE_ENC`：
+
+```bash
+BASE_ENC=<encoding.json> python scripts/build_full18.py mix "value_head"
+```
+
+### 可复现性验证
+
+**从官方 `.bin.gz` 开始**（gunzip → `dumponnx` → `build_full18.py`），
+与 `go/newfolder/3/` 逐字节对比：
+
+| 模型 | ONNX | f32 dlc | i8 dlc（网络数据） | 存根 |
+| --- | --- | --- | --- | --- |
+| b18 | ✅ md5 相同 | ✅ 同尺寸 | ✅ 前 26.4 MB 相同 | ✅ **md5 相同** |
+| b28 | ✅ md5 相同 | ✅ 同尺寸 | ✅ 前 73.0 MB 相同 | ✅ **md5 相同** |
+
+**DLC 的 md5 不会相同，这是正常的**：DLC 尾部有一段 `dlc.metadata` JSON，
+里面存了 `timestamp` 和 `input_list` 的绝对路径，每次跑都不一样。
+差异全部落在文件 92%/94% 之后的元数据区，**网络权重和量化编码逐字节一致**。
+判断复现是否成功，看「首个差异字节的位置」而不是 md5：
+b18 在 26422936/28712536（92.0%），b28 在 73026380/77315744（94.5%），
+都在元数据区。
+
+### 三个容易踩的点
+
+1. **convnet 的 `dumponnx` 不要加 `-skip-scale8`**。
+   b18/b28 的官方 `.bin.gz` 是 `scale8Applied=true`，加了会得到不同的图
+   （b18 105514063 vs 105548950 字节）。`-skip-scale8` 是 tflite 路线
+   （§四）才需要的。
+2. **不需要 HTP 离线缓存**。`go/newfolder/3/` 的 b18/b28 都没做过
+   `snpe-dlc-graph-prepare`，引擎首次启动现场编译（约 20 秒），之后走缓存。
+   脚本里这一步默认跳过，需要时设 `HTP_PREPARE=1`（会把 dlc 撑大近一倍，
+   且需要 `hexagon/` skel 目录）。
+3. **`input_list` 必须绝对路径**。量化器按进程 CWD 解析相对路径，
+   从别的目录调用会报 `Netrun failure while generating activations!`。
+   `build_full18.py` 现在会自动转成绝对路径。
+
 ### 已有 ONNX 时的快捷方式
 
 ```bash
