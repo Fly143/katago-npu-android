@@ -250,8 +250,10 @@ struct ComputeHandle {
   AlignedBytes ioScalarQ;   // staging for the original app's 1-element inputs
   AlignedBytes ioScalarQ2;  // (inv_mask_sum_hw / mask_sum_hw_sqrt) -- separate
                             // stores: each input's user buffer wraps its own
+  AlignedBytes ioMetaQ;     // staging for InputMeta (version 15 + metaEncoder)
   std::vector<float> scalarBuf{0.0f, 0.0f};  // [0]=1/maskSum, [1]=sqrt(maskSum)
   std::vector<float> gEmbedBuf;  // float form of that embedding (persistent)
+  std::vector<float> metaBuf;    // InputMeta 内容（全 0 = 无 SGF 元数据）
   std::vector<AlignedBytes> ioOutQ;  // raw int8 output codes
 };
 

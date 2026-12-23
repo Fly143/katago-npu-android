@@ -1549,6 +1549,20 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         data = maskBuf.data();
         count = maskBuf.size();
         qStore = &computeHandle->ioMaskQ;
+      } else if (li.name.find("Meta") != std::string::npos) {
+        // InputMeta（version 15 + metaEncoderVersion=1 的模型，如 humanv0）。
+        // 引擎没有 SGF 元数据通路，喂全 0 —— 等价于"无元数据"，
+        // 编码器输出退化成常量偏置（已验证与折掉编码器逐字节一致）。
+        // 通道数从 dlc 自己的 InputMeta dims 读，不写死。
+        if (computeHandle->metaBuf.empty()) {
+          size_t n = 1;
+          for (size_t d : li.dims) n *= d;
+          if (n == 0) n = 1;
+          computeHandle->metaBuf.assign(n, 0.0f);
+        }
+        data = computeHandle->metaBuf.data();
+        count = computeHandle->metaBuf.size();
+        qStore = &computeHandle->ioMetaQ;
       } else if (computeHandle->hasHead &&
                  li.count == (size_t)computeHandle->headWeights.cTrunk) {
         // Hoisted global embedding (the original app's `ginputresult` input):

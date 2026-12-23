@@ -199,10 +199,14 @@ def main():
 
     if os.path.exists(F32):
         os.remove(F32)
+    # BOARD 从环境变量读（默认 19）。50 路版用 BOARD=50，
+    # 配合 -DUSE_BIGGER_BOARDS_EXPENSIVE=1 编译的引擎。
+    board = int(os.environ.get("BOARD", "19"))
+    print(f"[{tag}] 棋盘 {board}x{board}")
     args = [PY, os.path.join(REPO, "scripts", "conv_wrap.py"),
             "--input_network", ONNX, "--output_path", F32,
-            "-d", "InputSpatial", "1,22,19,19",
-            "-d", "InputMask", "1,1,19,19",
+            "-d", "InputSpatial", f"1,22,{board},{board}",
+            "-d", "InputMask", f"1,1,{board},{board}",
             "-d", "InputGlobal", "1,19,1,1"]
     # version 15 的模型（humanv0 / M2 等）多一个 InputMeta，
     # 由 model.sgf_metadata_encoder.mul1 消费，缺了会报 KeyError: 'InputMeta'。
