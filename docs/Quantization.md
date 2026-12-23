@@ -1583,26 +1583,23 @@ python scripts/make_calib_meta.py \
 | `b18c384nbt-humanv0` | 29,211,424 | 128 | 4（含 InputMeta） |
 | `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
 
-### 7.4.6 App 侧的限制（不是引擎的问题）
+### 7.4.6 引擎选择
 
-**引擎侧已完全验证通过**：大棋盘引擎能加载 M2 的 50×50 DLC，实测
-`nnXLen 50 nnYLen 50`，50/13/9 路全部正常走子（`AZ50` / `N12` / `A5`）。
+| 棋盘 | 用哪个引擎 |
+| --- | --- |
+| ≤19 路 | `libkatago.so`（标准，`Board::MAX_LEN = 19`） |
+| 20–50 路 | `libkatago_large_boards.so`（大棋盘，`Board::MAX_LEN = 50`） |
 
-限制在 **App 的引擎路由**。`lzwrapper.pyc` 的 `choose_kg_binary()`：
+仓库提供两个变体，都已打进 APK：
 
-```
-startedWithDlc    -> libkatago.so                  (MAX_LEN=19)
-startedWithTflite -> libkatago_without_snpe.so     (MAX_LEN=19)
-其它              -> libkatago_cpu.so              (MAX_LEN=19)
-大棋盘            -> libkatago_large_boards_cpu.so (EIGEN，跑不了 DLC)
-```
+| 文件 | 大小 | 用途 |
+| --- | --- | --- |
+| `libkatago.so` | 8,492,216 | 标准棋盘（HYBRID：Eigen + LiteRT + SNPE） |
+| `libkatago_large_boards.so` | 8,507,192 | 20–50 路（HYBRID） |
+| `libkatago_cpu.so` | 7,840,424 | 纯 EIGEN 回退 |
+| `libkatago_large_boards_cpu.so` | 7,855,400 | 纯 EIGEN + 大棋盘 |
 
-App 的大棋盘分支写死用 `libkatago_large_boards_cpu.so`（纯 EIGEN），
-而 DLC 需要 HYBRID。仓库已提供 `libkatago_large_boards.so`（HYBRID 大棋盘，
-已打进 APK），但 App 代码没有引用它。
-
-**结论：引擎和 DLC 都没问题，是 App 的引擎选择逻辑需要改。**
-改法见 `Pitfalls.md` §3.24.7。
+M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全部正常。
 
 ---
 
