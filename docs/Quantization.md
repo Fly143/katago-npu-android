@@ -381,6 +381,14 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 | **TF3 b11c768** | 179 MB | 完整图 fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
 | **TF3 b10c512** | 80.6 MB | 完整图 fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
 
+其他模型（§7.4）：
+
+| 模型 | 大小 | 路线 | 棋盘 | 备注 |
+| --- | --- | --- | --- | --- |
+| `M2-b28c512nbt-s40190750-…` | 77.3 MB | 完整图 int8 | **1–50** | 大棋盘模型，需大棋盘引擎 |
+| `b18c384nbt-humanv0` | 29.2 MB | 完整图 int8 | 1–19 | 人谱权重，需 `humanSLProfile` |
+| `kata9x9-…-s6603587840-…` | 28.7 MB | 完整图 int8 | 1–19 | 9 路模型，按 19×19 构建 |
+
 tflite 路线（非高通平台 / LiteRT，精度为 60 局面 meanCorr，详见 §4.4）：
 
 | 模型 | 大小 | 路线 | meanCorr | top1 |
@@ -1398,6 +1406,180 @@ int8 CPU : [-0.2664, 0.4439, -9.9441]   量化本身正确
 - **不要用旧 `katago.exe`** —— 导出 swap-Gather，fp16 慢 5 倍
 - **不要把存根 modelVersion 写成 40017** —— 引擎解析失败
 - **不要照抄 aki65 的字段顺序** —— 两家顺序相反
+
+---
+
+## 七之四、其他模型：M2 / humanv0 / kata9x9
+
+`go/newfolder/2/` 里除了 b18/b28/tf3，还有三个模型。它们和 b18/b28 同构
+（nbt 架构），但各有各的注意点。
+
+### 7.4.1 M2（b28c512nbt，50 路版）
+
+`M2-b28c512nbt-s40190750-d164645490.bin.gz`，内部名 `Model1-M2-…`（不是
+`kata1-` 开头）。28 块 / 512 通道，和 kata1-b28 同构。
+
+**关键：50×50 的 DLC 支持 1–50 全部棋盘**，不是只支持 19–50。
+
+| 层 | 行为 |
+| --- | --- |
+| DLC 输入 | 固定 `[1,22,50,50]`，内部 reshape 全是 2500 |
+| `gtpForceMaxNNSize = true` | `nnXLen = nnYLen = Board::MAX_LEN`（大棋盘引擎 = 50） |
+| 小棋盘 | padding 进 50×50，`InputMask` 标实际棋盘 |
+
+实测（SM8550，大棋盘引擎）：
+
+```
+Loaded neural net with nnXLen 50 nnYLen 50
+= AZ50    (50×50)
+= N12     (13×13)
+= A5      (9×9)
+```
+
+构建：
+
+```bash
+# 1) 必须用大棋盘版 exe 导出（build-win 是 19 路上限）
+./build-onnx-big/katago.exe dumponnx -model m2.bin -out m2_50.onnx \
+    -nn-x-len 50 -nn-y-len 50
+
+# 2) 校准数据要 50×50：把 19×19 的 padding 到 50×50（居中，offset 15）
+#    见下面 7.4.4
+
+# 3) 构建 DLC
+BOARD=50 CALIB_IL=<50x50 的 input_list> \
+FULL_ONNX=m2_50.onnx OUT_DIR=out MODEL_NAME=M2-b28c512nbt-s40190750-d164645490 \
+    python scripts/build_full18.py plain
+```
+
+`build_full18.py` 的 `BOARD` 环境变量控制输入尺寸（默认 19）。
+
+**部署注意**：50×50 的图需要**大棋盘引擎**（`libkatago_large_boards.so`），
+标准版引擎的 `Board::MAX_LEN = 19` 会拒绝。
+
+### 7.4.2 humanv0（b18c384nbt-humanv0，人谱权重）
+
+`b18c384nbt-humanv0.bin.gz`，version 15 + `metaEncoderVersion = 1`。
+
+**这是唯一带 `InputMeta` 的模型**：ONNX 多一个 `InputMeta [1,192,1,1]`，
+经 `model.sgf_metadata_encoder` 三层 Conv+Softplus+Tanh 后加到
+`trunk/initmetabias`。
+
+#### 必须配 humanSLProfile
+
+`NNEvaluator::fillRowBufs`（`nneval.cpp:545`）：
+
+```cpp
+const int rowMetaLen = numInputMetaChannels;
+if(rowMetaLen > 0) {
+  if(sgfMeta == NULL)
+    Global::fatalError("SGFMetadata is required for " + modelName + " but was not provided");
+  if(!sgfMeta->initialized)
+    Global::fatalError("... Did you specify humanSLProfile=... in katago's config?");
+  SGFMetadata::fillMetadataRow(sgfMeta, buf.rowMetaBuf.data(), ...);
+  buf.hasRowMeta = true;
+}
+```
+
+`SGFMetadata::getProfile()`（`sgfmetadata.cpp:265`）支持的档位：
+
+| 格式 | 范围 | 含义 |
+| --- | --- | --- |
+| `proyear_YYYY` | 1800 – 2023 | 历史/现代职业 |
+| `rank_Xd` / `rank_Xk` | 9d – 20k | 段位/级位 |
+| `preaz_Xd` | 9d – 20k | AlphaGo 之前 |
+| `rank_5d_3k` | 任意两档 | 黑白不同档 |
+
+```ini
+# gtp.cfg
+humanSLProfile = proyear_2020
+```
+
+不配的话 `fillRowBufs` 直接 `fatalError`，模型加载失败。
+
+#### 引擎侧
+
+SNPE 后端原来不认 `InputMeta`，会走到
+`does not match a KataGo export input` 直接失败。现在（`snpebackend.cpp`）：
+
+- Stage 1 从 `inputBufs[row]->rowMetaBuf` 拷 meta（NNEvaluator 已按 profile 算好）
+- 输入绑定按名字匹配 `"Meta"`，通道数从 DLC 自己的 dims 读
+
+```cpp
+auto& meta = computeHandle->metaBuf;
+meta.clear();
+if (in->hasRowMeta && !in->rowMetaBuf.empty()) {
+    meta.assign(in->rowMetaBuf.begin(), in->rowMetaBuf.end());
+}
+```
+
+#### 构建
+
+```bash
+# humanv0 有 InputMeta，校准数据要 4 列（mask spatial global meta）
+# meta 列可以用全 0（GTP 对局就是这样）
+FULL_ONNX=hv0.onnx CALIB_IL=<4 列 input_list> \
+OUT_DIR=out MODEL_NAME=b18c384nbt-humanv0 \
+    python scripts/build_full18.py plain
+```
+
+`build_full18.py` 会自动检测 ONNX 里的 `InputMeta` 并读出通道数（不写死 192）。
+
+**不要折掉 meta 编码器** —— 折掉就等于废掉元数据条件化，模型退化成普通 b18。
+
+### 7.4.3 kata9x9（9 路小棋盘）
+
+`kata9x9-b18c384nbt-20231025.bin.gz`，version 12，18 块 / 384 通道。
+
+**按 19×19 构建**，不要按 9×9。
+
+原因：DLC 输入形状固定，一个 DLC 只对应一个尺寸。按 19×19 构建 + 
+`gtpForceMaxNNSize`，9/13/17/19 路共用一个图（padding 进 19×19）。
+
+按 9×9 构建反而只能用于 9×9。
+
+```bash
+./build-win/katago.exe dumponnx -model k9.bin -out k9_19.onnx \
+    -nn-x-len 19 -nn-y-len 19
+FULL_ONNX=k9_19.onnx OUT_DIR=out MODEL_NAME=kata9x9-b18c384nbt-s6603587840-d252232394 \
+    python scripts/build_full18.py plain
+```
+
+### 7.4.4 50×50 校准数据
+
+`calib/conv-19x19-60/` 只有 19×19 的。50×50 需要 padding：
+
+```python
+N, OFF = 50, (50 - 19) // 2   # 15，KataGo 把小棋盘居中放进 NN buffer
+sp50 = np.zeros((22, N, N), dtype=np.float32)
+mk50 = np.zeros((1, N, N), dtype=np.float32)
+sp50[:, OFF:OFF+19, OFF:OFF+19] = sp19
+mk50[:, OFF:OFF+19, OFF:OFF+19] = mk19
+```
+
+`input_list.txt` 三列：`mask spatial global`（顺序不能换）。
+
+### 7.4.5 三个模型的产物
+
+| 模型 | dlc | 存根 | 输入 |
+| --- | --- | --- | --- |
+| `M2-b28c512nbt-s40190750-d164645490` | 77,313,088 | 140 | 3（50×50） |
+| `b18c384nbt-humanv0` | 29,211,424 | 128 | 4（含 InputMeta） |
+| `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
+
+### 7.4.6 App 侧的限制
+
+`lzwrapper.pyc` 的 `choose_kg_binary()`：
+
+```
+startedWithDlc    -> libkatago.so                  (MAX_LEN=19)
+startedWithTflite -> libkatago_without_snpe.so     (MAX_LEN=19)
+其它              -> libkatago_cpu.so              (MAX_LEN=19)
+大棋盘            -> libkatago_large_boards_cpu.so (EIGEN，跑不了 DLC)
+```
+
+**App 的大棋盘路径写死用 EIGEN 版**，而 DLC 需要 HYBRID。所以 M2 50×50
+在 App 里 >19 路时用不了 —— 引擎和 DLC 都没问题，是 App 的路由问题。
 
 ---
 

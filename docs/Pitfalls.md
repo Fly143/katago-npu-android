@@ -839,6 +839,74 @@ onnx2tf 会忽略死节点，最终 tflite 逐字节不变。**不要**为了"�
 **解压后的内容逐字节一致**，引擎只读解压内容，不影响加载。
 如果一定要字节一致，用 `--name=` 对齐模型名后自己压一遍即可。
 
+### 3.24 特殊模型的坑（M2 / humanv0 / kata9x9）
+
+#### 3.24.1 50×50 的 DLC 需要大棋盘引擎
+
+`build-win/katago.exe` 是 `COMPILE_MAX_BOARD_LEN=19`，导出 50×50 会报：
+
+```
+Board size must be between 2 and 19
+```
+
+要用 `build-onnx-big/katago.exe`（`-DUSE_BIGGER_BOARDS_EXPENSIVE=1` 编的）。
+
+反过来，50×50 的 DLC 也**只能**用大棋盘引擎加载 —— 标准版引擎的
+`Board::MAX_LEN = 19`，`nnXLen` 最多 19，撞上图要求的 2500：
+
+```
+SNPE input 'InputMask' expects 2500 elements, engine has 361
+```
+
+#### 3.24.2 50×50 的 DLC 支持 1–50 全部棋盘
+
+不是只支持 19–50。DLC 输入固定 50×50，配 `gtpForceMaxNNSize = true`
+（`nnXLen = nnYLen = Board::MAX_LEN`），小棋盘 padding 进 50×50。
+
+实测：50×50 走 `AZ50`、13×13 走 `N12`、9×9 走 `A5`，全部正常。
+
+#### 3.24.3 50×50 校准数据要单独造
+
+`calib/conv-19x19-60/` 只有 19×19。直接拿来量化 50×50 会报：
+
+```
+Netrun failure while generating activations!
+```
+
+把 19×19 的 padding 到 50×50（居中，offset 15）即可。
+
+#### 3.24.4 humanv0 必须配 humanSLProfile
+
+version 15 + `metaEncoderVersion = 1` 的模型（`b18c384nbt-humanv0`）有
+`InputMeta [1,192,1,1]`。不配 `humanSLProfile` 会直接 fatal：
+
+```
+SGFMetadata is required for b18c384nbt-humanv0 but was not initialized.
+Did you specify humanSLProfile=... in katago's config or via overrides?
+```
+
+档位：`proyear_1800..2023` / `rank_9d..20k` / `preaz_9d..20k` / `rank_5d_3k`。
+
+#### 3.24.5 不要折掉 humanv0 的 meta 编码器
+
+有人（包括我）会想把 `InputMeta` 折成常量，让 DLC 变回 3 输入。
+**不要这么做** —— 那等于废掉元数据条件化，模型退化成普通 b18。
+
+引擎的 SNPE 后端现在支持 `InputMeta`（从 `rowMetaBuf` 取，NNEvaluator
+已按 `humanSLProfile` 算好），不需要折。
+
+#### 3.24.6 kata9x9 要按 19×19 构建
+
+9 路模型按 9×9 构建 DLC 只能用于 9×9。按 19×19 构建 + `gtpForceMaxNNSize`
+才能 9/13/17/19 共用。
+
+#### 3.24.7 App 的大棋盘路径跑不了 DLC
+
+`lzwrapper.pyc` 的 `choose_kg_binary()` 在大棋盘时返回
+`libkatago_large_boards_cpu.so`（纯 EIGEN），而 DLC 需要 HYBRID。
+所以 M2 50×50 在 App 里 >19 路时用不了 —— 引擎和 DLC 都没问题，
+是 App 的路由问题。
+
 ---
 
 ## 四、实测无收益的方向（不要重试）
