@@ -99,8 +99,10 @@ Windows 上完成，不需要 Linux 虚拟机。
 
 #### 0.1.1 电脑版 KataGo 引擎（`dumponnx` 用）
 
-量化需要在本机跑 `katago dumponnx`，把官方 `.bin.gz` 导出成 ONNX。
-这需要**电脑版**引擎，从上游 KataGo 官方 release 下载：
+量化需要在本机跑 `katago dumponnx`，把 `.bin.gz` 导出成 ONNX。
+这需要**电脑版**引擎。**两条路，按模型选**：
+
+**路线 A：convnet（b18 / b28 / b20 / b40 / b60）—— 用上游 release**
 
 <https://github.com/lightvector/KataGo/releases>
 
@@ -111,14 +113,52 @@ Windows 上完成，不需要 Linux 虚拟机。
 | Windows | `katago-windows-x64-*.zip`（ONNX 版） | 含 `katago.exe` + `onnxruntime.dll` |
 | Linux | `katago-linux-x64-*.tgz`（ONNX 版） | 含 `katago` + `libonnxruntime.so` |
 
-**注意**：纯 CPU 版（`Eigen`）没有 `dumponnx` 子命令，跑了会报
+纯 CPU 版（`Eigen`）没有 `dumponnx` 子命令，跑了会报
 `unrecognized command: dumponnx`。下载时认准文件名里的 `onnx`。
 
-解压后验证：
+**路线 B：transformer（TF3）—— 必须自己构建**
+
+上游 release **不含** RoPE 的 split-half 修复（`onnxmodelbuilder.cpp`，
+2026-12-17）。用上游 exe 导出 TF3 会得到 swap-Gather 变体：
+
+| exe | ONNX 结构 | fp16 速度 |
+| --- | --- | --- |
+| 上游 release / 旧构建 | Conv 13 / Gather 66 / Split 0 | **6.15** |
+| 自己构建（含修复） | Conv 79 / Gather 0 / Split 33 | **32.40** |
+
+构建：
 
 ```bash
-katago.exe dumponnx -model <模型>.bin.gz -out test.onnx -nn-x-len 19 -nn-y-len 19 -skip-scale8
+cd <repo>
+build-win.bat          # 产出 build-win/katago.exe + zlib.dll
+```
+
+`build-win.bat` 会从 `%~dp0` 推导仓库根，依赖 VS2022 BuildTools、
+Eigen、protobuf、zlib（路径都可用环境变量覆盖，见脚本头部注释）。
+
+> **沙箱 / 受限环境**：`build-win.bat` 内部调 `reg.exe` 查 VS 路径，
+> 若被安全策略拦截，手工设好 INCLUDE/LIB 再 `ninja`：
+>
+> ```bash
+> cd build-win
+> export MSVC="C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\<ver>"
+> export INC="C:\Program Files (x86)\Windows Kits\10\Include\<ver>"
+> export LIBP="C:\Program Files (x86)\Windows Kits\10\Lib\<ver>"
+> export INCLUDE="$MSVC\include;$INC\ucrt;$INC\um;$INC\shared;$INC\winrt"
+> export LIB="$MSVC\lib\x64;$LIBP\ucrt\x64;$LIBP\um\x64"
+> export PATH="$MSVC\bin\Hostx64\x64:$PATH"
+> ninja
+> ```
+
+**部署提醒**：`katago.exe` 依赖同目录的 `zlib.dll`。只拷 exe 会报
+`rc=3221225781`（DLL 初始化失败），两个文件必须在一起。
+
+验证（两种路线通用）：
+
+```bash
+katago.exe dumponnx -model <模型>.bin.gz -out test.onnx -nn-x-len 19 -nn-y-len 19
 # 成功会输出：Wrote test.onnx (... bytes)
+# TF3 还要检查：导出后 Gather 数应为 0（scripts/build_tf3_fp16.py 会自动检查）
 ```
 
 ### 0.2 源模型
@@ -846,7 +886,7 @@ gunzip -c kata1-b28c512nbt-xxx.bin.gz > kata1-b28c512nbt-xxx.bin
   -model kata1-b28c512nbt-xxx.bin -out b28_orig.onnx -nn-x-len 19 -nn-y-len 19
 
 # 2) ONNX → f32 dlc
-python _tmp/conv_wrap.py --input_network b28_orig.onnx --output_path b28_f32.dlc \
+python scripts/conv_wrap.py --input_network b28_orig.onnx --output_path b28_f32.dlc \
   -d InputSpatial 1,22,19,19 -d InputMask 1,1,19,19 -d InputGlobal 1,19,1,1 \
   --out_name OutputPolicy --out_name OutputValue --out_name OutputScoreValue \
   --out_name OutputOwnership --out_name OutputPolicyPass
