@@ -914,6 +914,85 @@ model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_
 
 ---
 
+## 七之三、TF3（transformer）走 fp16，不走 int8
+
+TF3 是 transformer 架构（`kata1-tf3-b11c768`，11 block / 768 维），
+跟 convnet 的量化路径不同：**int8 精度不够，必须用 fp16**。
+
+原因与实测见 `Pitfalls.md` §3.22。这里只给配方。
+
+### 完整链路
+
+```bash
+# 0) 前置：katago.exe 必须是 RoPE split-half 修复之后的构建
+#    （onnxmodelbuilder.cpp, 2026-12-17）。旧 exe 导出的图 fp16 只有 6 nnEvals/s。
+cd <repo> && build-win.bat
+
+# 1) 一键构建（解压 → dumponnx → fp16 dlc → 查层名 → 写存根）
+python scripts/build_tf3_fp16.py /path/to/kata1-tf3-b11c768-xxx.bin.gz
+```
+
+脚本会：
+
+1. 解压 `.bin.gz`（`dumponnx` 不吃 gzip）
+2. `katago.exe dumponnx -transformer-nhwc true` 导出 ONNX
+3. **数 Gather/Split 验证 RoPE 修复**（正确：Conv 79 / Gather 0 / Split 33）
+4. `snpe-onnx-to-dlc --float_bitwidth 16` 转 fp16 dlc
+5. 从 dlc 里查 5 个输出层名（自动去掉中间层 `linear_pass`，只留 `linear_pass2`）
+6. 写 8 字段存根
+
+### 存根格式（TF3 专用）
+
+```
+kata1-tf3-b11c768-s12652M-d6659M
+8            <- modelVersion（必须 < 13）
+22           <- numInputChannels
+19           <- numInputGlobalChannels
+3            <- numValueChannels
+6            <- numScoreValueChannels
+2            <- numPolicyChannels
+1            <- numOwnershipChannels
+model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+```
+
+**两个坑**：
+
+1. `modelVersion` 必须 `< 13`。`>= 13` 时引擎会去读 7 个 `postProcessParams`，
+   而 9 字段存根只有 4 个通道数，报 `failed to parse varianceTimeMultiplier`。
+   aki65 的存根写 `40017`，在我们的引擎上就是这样失败的。
+2. 字段顺序是 `numValue / numScore / numPolicy / numOwnership`。
+   aki65 的存根是 `policy / value / score / ownership`（`2 3 6 1`），
+   顺序不同，**别照抄**。
+
+### 实测（SM8550 / HTP，-v 60 -t 2）
+
+| 版本 | Conv2d | nnEvals/s | value 精度 |
+| --- | --- | --- | --- |
+| **fp16（RoPE 修复后）** | **79** | **32.40** | ✅ 与 float 差 0.01–0.05 |
+| int8（qairt-quantizer） | 13 | 18.99 | ❌ 完全错乱 |
+| fp16（RoPE 修复前） | 13 | 6.15 | ✅ 正确但慢 5 倍 |
+| aki65 官方 fp16 | 79 | 32.56 | ✅（对照） |
+
+value 对拍（r2 局面，float32 基准 `[-0.2568, 0.4460, -9.7097]`）：
+
+```
+fp16 HTP : [-0.2678, 0.4546, -9.6562]   差 0.01-0.05
+int8 HTP : [ 1.1542, -0.9767, -9.9441]  前两个值反转
+int8 CPU : [-0.2664, 0.4439, -9.9441]   量化本身正确
+```
+
+胜率对拍（r2 局面，300 访）：fp16 HTP `0.7013` vs CPU float `0.7017`，
+误差 **0.0004**。
+
+### 不要做的事
+
+- **不要给 TF3 做 int8** —— 主干 corr 0.698，value 完全错乱（§3.22）
+- **不要用旧 `katago.exe`** —— 导出 swap-Gather，fp16 慢 5 倍
+- **不要把存根 modelVersion 写成 40017** —— 引擎解析失败
+- **不要照抄 aki65 的字段顺序** —— 两家顺序相反
+
+---
+
 ## 八、量化模型的三个适用边界
 
 固定形状 + 定范围量化必然会带来一些「这条模型只在这个范围里有效」的限制。

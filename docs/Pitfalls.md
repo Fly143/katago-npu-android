@@ -644,6 +644,58 @@ input_list 所在目录。从仓库根目录跑没问题，换个目录跑就找
 
 ---
 
+### 3.22 TF3（transformer）必须走 fp16，int8 精度不够
+
+**症状**：TF3 的 int8 版 Build OK、5 个输出都在，但 value head 的输出
+与 float 基准完全不符：
+
+```
+float32 基准 : [-0.2568, 0.4460, -9.7097]
+int8 CPU     : [-0.2664, 0.4439, -9.9441]   <- 量化本身是对的
+int8 HTP     : [ 1.1542, -0.9767, -9.9441]   <- 前两个值反转
+fp16 HTP     : [-0.2678, 0.4546, -9.6562]   <- 正确
+```
+
+**排查路径**（逐层 dump，`snpe-net-run --debug` 输出全部层为 float32）：
+
+| 张量 | CPU vs HTP 的 corr |
+| --- | --- |
+| `act_trunkfinal`（主干输出） | **0.698** |
+| `model.value_head.conv1` 之后 `act1` | 0.502 |
+| `model.value_head/v1/mask` | 0.502 |
+| `model.value_head/v/gpconcat` | 0.510 |
+| `OutputValue` | −0.156 |
+
+**根因**：不是 value head 的 bug，是 **transformer 主干在 int8 下精度不足**。
+主干输出 corr 只有 0.698，误差经 11 层 attention 逐层累积，到 value head
+已经完全没有相关性。convnet（b18/b28）没这个问题，因为它们的卷积层
+对 int8 友好；transformer 的 attention（Softmax + 大动态范围的 QKᵀ）不行。
+
+**排除过的假设**（都无效）：
+- 怀疑 `gpsum` 量程过大（−99…1486，int8 步长 6.22）→ 改图先除 `mask_sum`
+  再 reduce，`gpsum` 范围降到 −0.276…4.117（步长 0.017），value **仍然错乱**
+- 怀疑 `bias2.b` 的 param encoding 记错（实际 ±0.9，dump 出来是 ±36001）→
+  手工修正成对称 ±0.91，value **仍然错乱**
+- 怀疑 NCHW/NHWC 布局 → 两种布局都一样错
+- 怀疑 value head 的 `Concat` → 算子结构与 fp16 版逐项相同
+
+**结论**：TF3 用 fp16。速度不是代价 —— fp16 反而更快：
+
+| 版本 | Conv2d | nnEvals/s | value |
+| --- | --- | --- | --- |
+| **fp16（RoPE 修复后）** | **79** | **32.40** | ✅ 正确 |
+| int8 | 13 | 18.99 | ❌ 错乱 |
+| fp16（RoPE 修复前） | 13 | 6.15 | ✅ 正确 |
+
+**前提**：必须用**重新构建过的** `katago.exe`。RoPE 的 split-half 修复在
+`onnxmodelbuilder.cpp`（2026-12-17）；旧 exe（2026-11-18）导出 swap-Gather
+变体（Conv 13 / Gather 66 / Split 0），fp16 只有 6.15。新 exe 导出
+Conv 79 / Gather 0 / Split 33，fp16 32.40。
+
+`scripts/build_tf3_fp16.py` 会在导出后数 Gather/Split 并告警。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |
