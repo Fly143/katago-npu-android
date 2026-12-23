@@ -48,18 +48,26 @@ import os
 import subprocess
 import sys
 
-SDK = os.environ.get("QAIRT_SDK", r"D:\DS\tools\qairt\qairt\2.51.0.260929")
-PY = os.environ.get("KATAGO_PY", r"D:\DS\venv310\Scripts\python.exe")
-QPY = os.environ.get("QUANT_PY", r"D:\DS\venv312\Scripts\python.exe")
-BIN = SDK + r"\bin\x86_64-windows-msvc"
-TMP = os.environ.get("KATAGO_TMP", r"D:\DS\_tmp")
-
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ONNX = os.environ.get("FULL_ONNX", r"D:\DS\_e2e_b28v2\full.onnx")
-# 校准集在仓库里（模型无关，任何 19x19 convnet 都能用），默认走相对路径
+# 默认路径全部从仓库位置推导，换机器/换目录都能跑（要覆盖就设环境变量）
+SDK = os.environ.get(
+    "QAIRT_SDK",
+    os.path.abspath(os.path.join(REPO, "..", "tools", "qairt", "qairt",
+                                 "2.51.0.260929")))
+BIN = os.path.join(SDK, "bin", "x86_64-windows-msvc")
+PY = os.environ.get(
+    "KATAGO_PY",
+    os.path.abspath(os.path.join(REPO, "..", "venv310", "Scripts", "python.exe")))
+QPY = os.environ.get(
+    "QUANT_PY",
+    os.path.abspath(os.path.join(REPO, "..", "venv312", "Scripts", "python.exe")))
+TMP = os.environ.get("KATAGO_TMP", os.path.join(REPO, "build-tmp"))
+
+ONNX = os.environ.get("FULL_ONNX", os.path.join(TMP, "full.onnx"))
+# 校准集在仓库里（模型无关，任何 19x19 convnet 都能用）
 IL = os.environ.get("CALIB_IL", os.path.join(REPO, "calib", "conv-19x19-60", "input_list.txt"))
 MODEL_NAME = os.environ.get("MODEL_NAME", "b28full16")
-OUT_DIR = os.environ.get("OUT_DIR", r"D:\DS\_e2e_b28v2")
+OUT_DIR = os.environ.get("OUT_DIR", os.path.join(REPO, "build-b28"))
 
 # 存根头部（第 5 行是 numValueChannels，不能是 "trunk"）
 STUB_HEADER = [

@@ -13,6 +13,8 @@ from onnx import helper, TensorProto, numpy_helper
 
 import os
 import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if len(sys.argv) < 3:
     raise SystemExit("用法: python rewrite_b18_pool.py <输入.onnx> <输出.onnx>")
 SRC, DST = sys.argv[1], sys.argv[2]
@@ -103,7 +105,9 @@ for _i in m.graph.input:
 _has_gembed = any(i.name == "ginputresult" for i in m.graph.input)
 print(f"ginputresult dim = {_gdim}, has_ginputresult={_has_gembed}")
 
-CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
+CAL_DIR = os.environ.get(
+    "KATAGO_CAL_DIR",
+    os.path.join(REPO, "calib", "conv-19x19-60"))
 files = sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw")))
 random.seed(7)
 picks = random.sample(files, 12) + files[:3]

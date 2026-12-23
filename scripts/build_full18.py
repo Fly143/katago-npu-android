@@ -49,14 +49,21 @@ import os
 import subprocess
 import sys
 
-TMP = os.environ.get("KATAGO_TMP", r"D:\DS\_tmp")
-SDK = os.environ.get("QAIRT_SDK", r"D:\DS\tools\qairt\qairt\2.51.0.260929")
-PY = os.environ.get("KATAGO_PY", r"D:\DS\venv310\Scripts\python.exe")
-BIN = SDK + r"\bin\x86_64-windows-msvc"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 默认路径全部从仓库位置推导，换机器/换目录都能跑（要覆盖就设环境变量）
+TMP = os.environ.get("KATAGO_TMP", os.path.join(REPO, "build-tmp"))
+SDK = os.environ.get(
+    "QAIRT_SDK",
+    os.path.abspath(os.path.join(REPO, "..", "tools", "qairt", "qairt",
+                                 "2.51.0.260929")))
+PY = os.environ.get(
+    "KATAGO_PY",
+    os.path.abspath(os.path.join(REPO, "..", "venv310", "Scripts", "python.exe")))
+BIN = os.path.join(SDK, "bin", "x86_64-windows-msvc")
 
-ONNX = os.environ.get("FULL_ONNX", TMP + r"\bf2.onnx")
-IL = os.environ.get("CALIB_IL", TMP + r"\calib_set\input_list_c.txt")
-BASE_ENC = os.environ.get("BASE_ENC", TMP + r"\b18_taps_c_i8c_encoding.json")
+ONNX = os.environ.get("FULL_ONNX", os.path.join(TMP, "bf2.onnx"))
+IL = os.environ.get("CALIB_IL", os.path.join(REPO, "calib", "conv-19x19-60", "input_list.txt"))
+BASE_ENC = os.environ.get("BASE_ENC", os.path.join(TMP, "b18_taps_c_i8c_encoding.json"))
 
 # 产物名（DLC 与存根都用这个名字，与最终模型文件名一致）
 # 默认从 onnx 的文件名推，也可用 MODEL_NAME 覆盖

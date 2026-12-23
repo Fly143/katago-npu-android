@@ -40,6 +40,8 @@ from onnx import helper, TensorProto, numpy_helper
 
 import os
 import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if len(sys.argv) < 3:
     raise SystemExit("用法: python rewrite_mask_fold.py <输入.onnx> <输出.onnx>")
 SRC, DST = sys.argv[1], sys.argv[2]
@@ -137,7 +139,9 @@ outs = [o.name for o in sa.get_outputs()]
 _in_names = [i.name for i in sb.get_inputs()]
 print("inputs b:", _in_names)
 random.seed(9)
-CAL_DIR = os.environ.get("KATAGO_CAL_DIR", r"D:/DS/_tmp/calib_set")
+CAL_DIR = os.environ.get(
+    "KATAGO_CAL_DIR",
+    os.path.join(REPO, "calib", "conv-19x19-60"))
 _gdim = 384
 for _i in m.graph.input:
     if _i.name == "ginputresult":
