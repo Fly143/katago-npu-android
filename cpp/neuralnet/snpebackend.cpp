@@ -1288,6 +1288,16 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
                                               computeHandle->numGlobalFeatures, false, in->symmetry);
     }
 
+    // Meta input: version 15 + metaEncoderVersion=1 的模型（humanv0）需要
+    // SGF 元数据行。NNEvaluator::fillRowBufs 已经按 humanSLProfile 算好放在
+    // rowMetaBuf 里，这里直接拷。meta 是逐位置的（不含对称变换），
+    // 所以不做 copyInputsWithSymmetry。
+    auto& meta = computeHandle->metaBuf;
+    meta.clear();
+    if (in->hasRowMeta && !in->rowMetaBuf.empty()) {
+      meta.assign(in->rowMetaBuf.begin(), in->rowMetaBuf.end());
+    }
+
     tStage1End = snpeClk::now();
 
   // Stage 2: bind buffers by tensor name and run one inference.
@@ -1551,13 +1561,12 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         qStore = &computeHandle->ioMaskQ;
       } else if (li.name.find("Meta") != std::string::npos) {
         // InputMeta（version 15 + metaEncoderVersion=1 的模型，如 humanv0）。
-        // 引擎没有 SGF 元数据通路，喂全 0 —— 等价于"无元数据"，
-        // 编码器输出退化成常量偏置（已验证与折掉编码器逐字节一致）。
+        // 数据来自 computeHandle->metaBuf，由上面的 Stage 1 从
+        // in->rowMetaBuf（NNEvaluator 按 humanSLProfile 算好）拷过来。
         // 通道数从 dlc 自己的 InputMeta dims 读，不写死。
         if (computeHandle->metaBuf.empty()) {
           size_t n = 1;
           for (size_t d : li.dims) n *= d;
-          if (n == 0) n = 1;
           computeHandle->metaBuf.assign(n, 0.0f);
         }
         data = computeHandle->metaBuf.data();
