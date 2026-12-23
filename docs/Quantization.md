@@ -304,10 +304,16 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 **TF3（transformer）也在官方站上**，同一条路径，只是名字不同：
 
 ```bash
-# 当前可用的 TF3 检查点（2026-12 实测）
-#   tf3-b11c768-s12652M-d6659M    <- 本文档的实测基准
-#   tf3-b11c768-s12802M-d6703M    <- 更新的检查点
+# 官方站现有的 TF3 检查点（2026-12 实测）
+#   tf3-b10c512-s3203M-d5937M    <- 小的（10 block / 512 维），快 2 倍
+#   tf3-b11c768-s12652M-d6659M   <- 大的（11 block / 768 维），本文档实测基准
+#   tf3-b11c768-s12802M-d6703M   <- 更新的检查点
 
+# 小模型（手机端推荐）
+curl -L -o kata1-tf3-b10c512-s3203M-d5937M.bin.gz \
+  https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b10c512-s3203M-d5937M.bin.gz
+
+# 大模型
 curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
   https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12652M-d6659M.bin.gz
 ```
@@ -315,6 +321,11 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 > 注意 TF3 的命名是 `kata1-tf3-<block>c<dim>-s<steps>-d<data>`，
 > 不是 `kata1-b<block>c<dim>`。下载前先在 `https://katagotraining.org/networks/`
 > 确认最新检查点名（会随训练推进变化）。
+>
+> **bin.gz 的第一行不是完整模型名**（是架构描述，如
+> `b10c512h8nbt3tflrs-fson-silu-rsnh-swa`）。`build_tf3_fp16.py` 会优先
+> 从**文件名**推断完整名；如果文件名也不带 `kata1-` 前缀（比如你下载时
+> 改了名），它会警告并提示用第二个参数指定。
 
 后续：**DLC 路径**用 `katago dumponnx` 把 `.bin.gz` 导出成 ONNX 再转；
 **tflite 路径**还需要对应的 `.tflite`（官方不发，要用 onnx2tf 从 ONNX 转）。
@@ -363,20 +374,37 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 
 本流程已在 Windows + SM8550（Android 17 / HTP）上完整跑通：
 
-| 模型 | 路线 | 精度（对 fp32 基准） | 速度（nnEvals/s） |
-| --- | --- | --- | --- |
-| b18 | 完整图 int8 | policy corr 1.0000 | 530.6 |
-| b28 | 完整图 int8 | policy corr 1.0000 | 338.7 |
-| **TF3** | **完整图 fp16** | **policy corr 1.00000 / value 1.00000 / ownership 0.99788** | **32.40** |
+| 模型 | 大小 | 路线 | 精度（对 fp32 基准） | 速度（nnEvals/s） |
+| --- | --- | --- | --- | --- |
+| b18 | 28.7 MB | 完整图 int8 | policy corr 1.0000 | 530.6 |
+| b28 | 77.2 MB | 完整图 int8 | policy corr 1.0000 | 338.7 |
+| **TF3 b11c768** | 179 MB | 完整图 fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
+| **TF3 b10c512** | 80.6 MB | 完整图 fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
 
-TF3 的 value 对拍（r2 局面，float32 基准 `[-0.2568, 0.4460, -9.7097]`）：
+**TF3 两个尺寸的对比**（同一设备、同一条件）：
+
+| | b10c512 | b11c768 |
+| --- | --- | --- |
+| blocks / dim | 10 / 512 | 11 / 768 |
+| dlc 大小 | 80.6 MB | 179 MB |
+| nnEvals/s | **64.93** | 32.40 |
+| policy corr | 0.999996 | 1.000000 |
+| value corr | 0.999999 | 1.000000 |
+| ownership corr | 0.99511 | 0.99788 |
+| 胜率误差（r2，300 访） | **0.0007** | 0.009 |
+
+**b10 快 2 倍、体积小 55%、精度同档** —— 手机端首选。
+b11 棋力更高但慢一半，适合高性能设备。
+
+TF3 的 value 对拍（r2 局面，float32 基准 `[-0.2568, 0.4460, -9.7097]`，b11）：
 
 ```
 fp16 HTP : [-0.2678, 0.4546, -9.6562]   差 0.01-0.05
 int8 HTP : [ 1.1542, -0.9767, -9.9441]  前两个值反转（不可用）
 ```
 
-胜率对拍：fp16 `0.7013` vs fp32 `0.7102`（同检查点，300 访），差 0.009。
+胜率对拍：b11 fp16 `0.7013` vs fp32 `0.7102`（差 0.009）；
+b10 fp16 `0.6746` vs fp32 `0.6739`（差 0.0007）。
 
 **环境**：Windows 11、QAIRT 2.51.0.260929、Python 3.10.21、TF 2.16.1、
 SNPE 2.51、SM8550（HTP v73）。

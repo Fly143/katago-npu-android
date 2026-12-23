@@ -138,11 +138,36 @@ def gunzip_model(src, dst):
 
 
 def read_model_name(bin_path):
-    """bin.gz 第一行就是模型名。"""
+    """推断完整模型名，优先用文件名，其次 bin.gz 第一行。
+
+    为什么不能只读第一行：官方 TF3 权重的头部第一行是**架构描述**
+    （如 `b10c512h8nbt3tflrs-fson-silu-rsnh-swa`），不是完整模型名。
+    完整名（`kata1-tf3-b10c512-s3203M-d5937M`）在文件名里。
+
+    推断顺序：
+      1. 文件名（去掉 .bin.gz）如果以 kata1- 开头 -> 用它
+      2. bin.gz 第一行如果以 kata1- 开头 -> 用它
+      3. 都不是 -> 用第一行，并警告（产物名可能不对）
+    """
+    base = os.path.basename(bin_path)
+    for suf in (".bin.gz", ".bin"):
+        if base.endswith(suf):
+            base = base[: -len(suf)]
+            break
+
     with gzip.open(bin_path, "rb") as f:
         head = f.readline().decode("utf-8", "replace").strip()
+
+    if base.startswith("kata1-"):
+        return base
+    if head.startswith("kata1-"):
+        return head
     if not head:
-        die("bin.gz 第一行是空的，读不到模型名")
+        die("bin.gz 第一行是空的，且文件名也不是 kata1- 开头，读不到模型名")
+    print(f"[warn] 模型名推断不明确：文件名 {base!r} 与第一行 {head!r} 都不是"
+          f" kata1- 开头的完整名。")
+    print(f"       产物将用 {head!r}。要指定完整名，传第二个参数：")
+    print(f"         python scripts/build_tf3_fp16.py {bin_path} <完整模型名>")
     return head
 
 
