@@ -91,6 +91,27 @@ OUTS = [
 ]
 
 
+def onnx_input_dim(onnx_path, name):
+    """读 ONNX 里某个输入的通道数；不存在返回 0。
+
+    version 15 的模型（humanv0 / M2）有 InputMeta，通道数随模型变
+    （humanv0 是 192），不能写死。
+    """
+    try:
+        import onnx
+    except ImportError:
+        return 0
+    try:
+        m = onnx.load(onnx_path, load_external_data=False)
+    except Exception:
+        return 0
+    for i in m.graph.input:
+        if i.name == name:
+            dims = [d.dim_value for d in i.type.tensor_type.shape.dim]
+            return dims[1] if len(dims) >= 2 else 0
+    return 0
+
+
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
@@ -183,6 +204,13 @@ def main():
             "-d", "InputSpatial", "1,22,19,19",
             "-d", "InputMask", "1,1,19,19",
             "-d", "InputGlobal", "1,19,1,1"]
+    # version 15 的模型（humanv0 / M2 等）多一个 InputMeta，
+    # 由 model.sgf_metadata_encoder.mul1 消费，缺了会报 KeyError: 'InputMeta'。
+    # 通道数从 ONNX 里读，不写死。
+    meta_dim = onnx_input_dim(ONNX, "InputMeta")
+    if meta_dim:
+        args += ["-d", "InputMeta", "1,%d,1,1" % meta_dim]
+        print(f"[{tag}] 检测到 InputMeta，通道数 {meta_dim}")
     for o in OUTS:
         args += ["--out_name", o]
     if OVR:
