@@ -828,35 +828,20 @@ python scripts/build_tap_sel16.py gpsum16 gpsum
 
 ---
 
-## 七之二、b28 完整图（HTP 定案）
+## 七之二、从零量化流程（b28 为例，b18 同理）
 
-b28c512nbt 在 HTP 上**只能用完整图**（head 在图内），tap-split 会输出恒为零点
-（见 `Pitfalls.md` §3.16）。
+**为什么只能走完整图、为什么不做 16-bit —— 论证在 `Pitfalls.md` §3.16 / §3.17，
+这里只写配方。** 结论：全 8-bit，60 校准局面。
 
-**定案：全 8-bit，不做 16-bit。** 空盘（komi 7.5，中国规则，800 访）对拍：
-
-| 方案 | winrate（黑） | scoreLead（黑） | 基准 = CPU runtime |
-| --- | --- | --- | --- |
-| CPU runtime（float） | **0.3403** | −0.840 | — |
-| **全 8-bit（定案）** | **0.3385** | −1.164 | 胜率误差 −0.2% |
-| v1 支路 16-bit（4 个） | 0.1714 | −3.376 | 胜率误差 **−17%** |
-| v1 + gp 支路 16-bit（10 个） | 0.1773 | −1.416 | 胜率误差 **−16%** |
-
-16-bit 能把 ownership 的相关性从 −0.055 拉到 0.719，但**胜率会掉 16%** ——
-value 头的 logit 被系统性压低（空盘 win logit：float 2.467，8-bit 3.178，
-16-bit 1.408），而 winrate 是 logit 的非线性函数。
-
-**相关性是个会骗人的指标**，必须用胜率/目差对拍才能看出问题。
-
-### 步骤（全 8-bit）
-
-**完整链路（从零开始，含 ONNX 导出）**：
+### 完整链路（原始权重 → 可部署 dlc）
 
 ```bash
 # 0) 原始 .bin.gz 解压（导出工具不吃 gzip）
 gunzip -c kata1-b28c512nbt-xxx.bin.gz > kata1-b28c512nbt-xxx.bin
 
-# 1) 模型文件 → ONNX（只能用引擎自带的 dumponnx，不是 export_model_pytorch.py）
+# 1) 模型文件 → ONNX
+#    只能用引擎自带的 dumponnx。export_model_pytorch.py 是给 torch checkpoint 的，
+#    喂 KataGo 模型文件会报 invalid load key, 'k'（见 Pitfalls §3.18）
 ./build-win/katago.exe dumponnx \
   -model kata1-b28c512nbt-xxx.bin -out b28_orig.onnx -nn-x-len 19 -nn-y-len 19
 
@@ -874,60 +859,40 @@ qairt-quantizer --input_dlc b28_f32.dlc --output_dlc b28_i8.dlc \
   --use_per_channel_quantization --target_backend HTP \
   --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
 
-# 4) 查该模型的实际输出层名（别照抄 b28 的，b18 的 pass 层名不同）
+# 4) 查该模型的实际输出层名 —— 别照抄 b28 的（见 Pitfalls §3.19）
 snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
-# 再按查到的名字写存根（9 字段 + 第 9 行层名列表）
+
+# 5) 按查到的名字写存根（9 字段元数据 + 第 9 行层名列表）
 ```
 
-`--input_list` 用 `calib/conv-19x19-60/input_list.txt`（相对路径按 CWD 解析，
-本地跑建议生成绝对路径版本）。
+- 第 3 步的 `--input_list` 用 `calib/conv-19x19-60/input_list.txt`。
+  相对路径按**进程 CWD** 解析，本地跑建议生成绝对路径版本（`Pitfalls §3.20`）。
+- 第 4 步必须做：b18 的 pass 层是 `linear_pass`，b28 是 `linear_pass2`，
+  写错报 `error_code=204`（`Pitfalls §3.19`）。
 
-**已有 ONNX 时的快捷方式**：
+### 已有 ONNX 时的快捷方式
 
 ```bash
 python scripts/build_b28full16.py plain      # 不带 subs 参数 = 全 8-bit
 ```
 
-或手工：
-
-```bash
-python _tmp/conv_wrap.py --input_network full.onnx --output_path f32.dlc \
-  -d InputSpatial 1,22,19,19 -d InputMask 1,1,19,19 -d InputGlobal 1,19,1,1 \
-  --out_name OutputPolicy --out_name OutputValue --out_name OutputScoreValue \
-  --out_name OutputOwnership --out_name OutputPolicyPass
-qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
-  --input_list <calib.txt> --act_quantizer_calibration min-max \
-  --act_quantizer_schema asymmetric --param_quantizer_calibration min-max \
-  --param_quantizer_schema asymmetric --apply_algorithms cle \
-  --use_per_channel_quantization --target_backend HTP \
-  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
-```
-
-### 指标（单局面 vs float ONNX，HTP）
+### 精度指标（单局面 vs float ONNX，HTP）
 
 | 方案 | policy | ownership | value | score | nnEvals/s |
 | --- | --- | --- | --- | --- | --- |
 | **全 8-bit（定案）** | 0.9848 | −0.0551 | 0.9973 | 0.9885 | 181.3 |
-| v1 支路 16-bit（4 个） | 0.9841 | 0.7191 | 0.9993 | 0.9339 | 180.1 |
-| v1 + gp 支路 16-bit（10 个） | 0.9841 | 0.7191 | 0.9935 | 0.9661 | 180.1 |
-| 整个 value head 16-bit（14 个） | 0.9841 | 0.7191 | 0.8432 | 0.6440 | — |
 
-ownership 的 −0.055 只影响「形势」图，不影响选点，所以接受。
+16-bit 各方案的对照表在 `Pitfalls.md` §3.17（结论：ownership 能修到 0.72，
+但胜率掉 16%，不划算）。
 
-### 已知待修：校准集缺空盘
+### 空盘截断问题
 
-当前 50 个校准局面里**没有空盘**，导致 `OutputValue` 的编码上限 3.178 低于
-空盘实测的 3.240 —— 8-bit 在空盘上会截断 win logit（实测 3.178，真值 2.467）。
-把空盘/开局局面加进校准集应该能把空盘胜率误差从 −0.2% 再压小。
+`OutputValue` 的编码上限 3.178 低于空盘实测的 3.240，8-bit 在空盘上会截断
+win logit。60 校准局面（含空盘/开局）把范围撑到覆盖空盘，
+但输出头范围实测仍不变 —— 因为校准集里的极端值没超过原有范围。
+详细分析见 `Pitfalls.md` §3.17 末。
 
-### 验证 winrate 视角的方法
-
-`reportAnalysisWinratesAs` 未配置时 perspective = `C_EMPTY`，`flipFactor = -1`，
-所以 `analysis` 输出的 `winrate` 是**轮到走的那一方**的。构造一个黑棋明显优势的
-局面（黑 9 子 + 白全 pass），实测 `currentPlayer=B, scoreLead=+23.6,
-winrate=0.9925` —— 确认是黑棋的。
-
-### 存根
+### 存根格式
 
 完整图用 9 字段元数据存根（第 5 行**不是** `trunk`），第 9 个 token 是 5 个
 输出**层名**（不是张量名）：
@@ -944,8 +909,8 @@ kata1-b28c512nbt-s13255194368-d5935380940
 model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
 ```
 
-注意 pass 头是 `linear_pass2`，不是 `linear_pass`（后者是 192→64 的中间层，
-取到它会让 pass 输出变成 64 元素的偏置张量）。
+**命名**：`<model-name>.dlc` + `<model-name>.bin.gz` 同名成对，用模型自己的
+名字，不要另起短名（`Pitfalls §3.21`）。多变体用子目录区分。
 
 ---
 
