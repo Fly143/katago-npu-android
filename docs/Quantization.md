@@ -94,10 +94,51 @@ scripts/fetch-quant-tools.sh quantizer
 | 跑量化脚本（`build_*.py`） | 3.10 或 3.12 | QAIRT 的 `libPyIrGraph310/312.pyd` 只支持这两个 |
 | 跑 `onnx2tf` | 任意（3.10+） | 用独立 venv，避免依赖冲突 |
 
+#### 0.1.2 建两个 Python 环境（DLC 路线必需）
+
+`fetch-quant-tools.sh` 只建 `venv-quant`（tflite 路线用）。
+**DLC 路线还需要 venv310 和 venv312**，它们不装 `qti`（那个在 QAIRT SDK 里，
+靠 `PYTHONPATH` 引），只需要 `onnx`：
+
+```bash
+# venv310 —— 跑 snpe-onnx-to-dlc（ONNX → dlc 转换）
+python3.10 -m venv ../venv310
+../venv310/Scripts/python.exe -m pip install --upgrade pip
+../venv310/Scripts/python.exe -m pip install onnx
+
+# venv312 —— 跑 qairt-quantizer 和 snpe-dlc-info
+python3.12 -m venv ../venv312
+../venv312/Scripts/python.exe -m pip install --upgrade pip
+../venv312/Scripts/python.exe -m pip install onnx
+```
+
+`qti` / `snpe` 包**不用 pip 装** —— 它们在
+`<QAIRT_SDK>/lib/python/` 下，脚本会自动加进 `sys.path`
+（`scripts/conv_wrap.py` 做这件事）。
+
+验证：
+
+```bash
+# 转换工具能 import qti
+QAIRT_SDK=<sdk> ../venv310/Scripts/python.exe -c "
+import sys, os
+sys.path.insert(0, os.path.join(os.environ['QAIRT_SDK'], 'lib', 'python'))
+import qti; print('qti OK')"
+
+# 量化器能跑
+QAIRT_SDK=<sdk> ../venv312/Scripts/python.exe \
+  "$QAIRT_SDK/bin/x86_64-windows-msvc/qairt-quantizer" --help
+```
+
+> 为什么不用一个 venv：QAIRT 的 `libPyIrGraph310.pyd` / `libPyIrGraph312.pyd`
+> 是**按 Python 版本编译**的，3.10 的解释器加载不了 312 的 pyd。
+> 所以转换（310）和量化（312）必须分开。实测两者混用会报
+> `ImportError: DLL load failed`。
+
 **QAIRT 支持 Windows**（`bin/x86_64-windows-msvc/`），本项目的全部量化流程都在
 Windows 上完成，不需要 Linux 虚拟机。
 
-#### 0.1.1 电脑版 KataGo 引擎（`dumponnx` 用）
+#### 0.1.3 电脑版 KataGo 引擎（`dumponnx` 用）
 
 量化需要在本机跑 `katago dumponnx`，把 `.bin.gz` 导出成 ONNX。
 这需要**电脑版**引擎。**两条路，按模型选**：
@@ -108,13 +149,17 @@ Windows 上完成，不需要 Linux 虚拟机。
 
 **必须下载带 ONNX 后端的版本**（`dumponnx` 只在 ONNX/TensorRT 构建里存在）：
 
-| 平台 | 下载 | 说明 |
+| 平台 | 下载（v1.19.0 实测） | 说明 |
 | --- | --- | --- |
-| Windows | `katago-windows-x64-*.zip`（ONNX 版） | 含 `katago.exe` + `onnxruntime.dll` |
-| Linux | `katago-linux-x64-*.tgz`（ONNX 版） | 含 `katago` + `libonnxruntime.so` |
+| Windows | `katago-v1.19.0-onnx-openvino2026.2.1-windows-x64.zip` | 86.9 MB，含 `katago.exe` + OpenVINO DLL |
+| Linux | `katago-v1.19.0-onnx-openvino2026.2.1-linux-x64.zip` | 含 `katago` + `libopenvino.so` |
+
+> 命名规则是 `katago-v<版本>-onnx-<后端><日期>-<平台>-x64.zip`。
+> 旧文档写的 `katago-windows-x64-*.zip` 是更早的命名，现在 **404**。
+> 不确定的话去 release 页面看 `expanded_assets/<tag>` 里的实际文件名。
 
 纯 CPU 版（`Eigen`）没有 `dumponnx` 子命令，跑了会报
-`unrecognized command: dumponnx`。下载时认准文件名里的 `onnx`。
+`unrecognized command: dumponnx`。认准文件名里的 `onnx`。
 
 **路线 B：transformer（TF3）—— 必须自己构建**
 
@@ -133,8 +178,34 @@ cd <repo>
 build-win.bat          # 产出 build-win/katago.exe + zlib.dll
 ```
 
-`build-win.bat` 会从 `%~dp0` 推导仓库根，依赖 VS2022 BuildTools、
-Eigen、protobuf、zlib（路径都可用环境变量覆盖，见脚本头部注释）。
+#### 0.1.4 自建引擎的三个依赖（必须先装）
+
+`build-win.bat` 会自检并在缺失时报错，但**它不会帮你装**。三项都要自备：
+
+| 依赖 | 版本 | 获取 | 默认查找位置 |
+| --- | --- | --- | --- |
+| **Eigen** | 3.4.0 | <https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz> | `<repo>/../tools/eigen-3.4.0` |
+| **protobuf** | 3.x（含 `libprotobuf.lib`） | vcpkg 或源码编译 | `<repo>/../tools/protobuf/install` |
+| **zlib** | 任意 1.2+（含 `zlib.dll`） | vcpkg 或预编译包 | `C:\Program Files (x86)\zlib` |
+
+三种指定的方式（任选）：
+
+```bash
+# A. 放到默认位置（推荐，脚本开箱即用）
+<repo>/../tools/eigen-3.4.0/Eigen/...
+<repo>/../tools/protobuf/install/{include,lib}/...
+C:\Program Files (x86)\zlib\{include,lib,bin}/...
+
+# B. 用环境变量指到别处
+set EIGEN3_INCLUDE_DIRS=D:\deps\eigen-3.4.0
+set PROTOBUF_ROOT=D:\deps\protobuf\install
+set ZLIB_ROOT=D:\deps\zlib
+
+# C. 用 vcpkg 的用户，指到 vcpkg 的 installed 目录
+set ZLIB_ROOT=%VCPKG_ROOT%\installed\x64-windows
+```
+
+`build-win.bat` 的自检会明确报出缺哪一项、该设哪个变量，不会让 cmake 抛一堆看不懂的错。
 
 > **沙箱 / 受限环境**：`build-win.bat` 内部调 `reg.exe` 查 VS 路径，
 > 若被安全策略拦截，手工设好 INCLUDE/LIB 再 `ninja`：
@@ -186,6 +257,21 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 下载到的是**完整权重**（`.bin.gz`，200-300 MB，含全部主干 + 头部权重）。
 这就是量化的输入 —— 不需要别的东西。
 
+**TF3（transformer）也在官方站上**，同一条路径，只是名字不同：
+
+```bash
+# 当前可用的 TF3 检查点（2026-12 实测）
+#   tf3-b11c768-s12652M-d6659M    <- 本文档的实测基准
+#   tf3-b11c768-s12802M-d6703M    <- 更新的检查点
+
+curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
+  https://media.katagotraining.org/uploaded/networks/models/kata1/kata1-tf3-b11c768-s12652M-d6659M.bin.gz
+```
+
+> 注意 TF3 的命名是 `kata1-tf3-<block>c<dim>-s<steps>-d<data>`，
+> 不是 `kata1-b<block>c<dim>`。下载前先在 `https://katagotraining.org/networks/`
+> 确认最新检查点名（会随训练推进变化）。
+
 后续：**DLC 路径**用 `katago dumponnx` 把 `.bin.gz` 导出成 ONNX 再转；
 **tflite 路径**还需要对应的 `.tflite`（官方不发，要用 onnx2tf 从 ONNX 转）。
 
@@ -217,18 +303,32 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 
 | 路线 | 产物 | 适用 | 入口 |
 | --- | --- | --- | --- |
-| **完整图** | `.dlc`，head 在图内 | **推荐**，精度最好 | `scripts/build_full18.py` |
+| **完整图 int8** | `.dlc`，head 在图内 | **convnet 推荐**（b18/b28/b20/b40/b60） | `scripts/build_b28full16.py` |
+| **完整图 fp16** | `.dlc`，head 在图内 | **transformer 必用**（TF3） | `scripts/build_tf3_fp16.py` |
 | tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
 | tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/quantize_tflite.py` |
 
-### 0.1.2 端到端验证记录
+**TF3 为什么不能走 int8**：transformer 主干在 int8 下 corr 只有 0.698，
+value head 输出完全错乱；fp16 反而更快（32.40 vs 18.99）。见 `Pitfalls.md` §3.22。
 
-本流程已在 Windows + SM8550 上完整跑通（b18 与 b28）：
+### 0.6 端到端验证记录
 
-| 模型 | 精度（60 局面 mean） | 速度（nnEvals/s） |
-| --- | --- | --- |
-| b18 | **1.0000** | **405.10** |
-| b28 | **1.0000** | **205.91** |
+本流程已在 Windows + SM8550（Android 17 / HTP）上完整跑通：
+
+| 模型 | 路线 | 精度（对 fp32 基准） | 速度（nnEvals/s） |
+| --- | --- | --- | --- |
+| b18 | 完整图 int8 | policy corr 1.0000 | 530.6 |
+| b28 | 完整图 int8 | policy corr 1.0000 | 338.7 |
+| **TF3** | **完整图 fp16** | **policy corr 1.00000 / value 1.00000 / ownership 0.99788** | **32.40** |
+
+TF3 的 value 对拍（r2 局面，float32 基准 `[-0.2568, 0.4460, -9.7097]`）：
+
+```
+fp16 HTP : [-0.2678, 0.4546, -9.6562]   差 0.01-0.05
+int8 HTP : [ 1.1542, -0.9767, -9.9441]  前两个值反转（不可用）
+```
+
+胜率对拍：fp16 `0.7013` vs fp32 `0.7102`（同检查点，300 访），差 0.009。
 
 **环境**：Windows 11、QAIRT 2.51.0.260929、Python 3.10.21、TF 2.16.1、
 SNPE 2.51、SM8550（HTP v73）。
