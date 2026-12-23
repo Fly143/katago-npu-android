@@ -1323,10 +1323,26 @@ python scripts/build_tf3_fp16.py /path/to/kata1-tf3-b11c768-xxx.bin.gz
 
 1. 解压 `.bin.gz`（`dumponnx` 不吃 gzip）
 2. `katago.exe dumponnx -transformer-nhwc true` 导出 ONNX
-3. **数 Gather/Split 验证 RoPE 修复**（正确：Conv 79 / Gather 0 / Split 33）
+3. **数 Gather/Split 验证 RoPE 修复**（b11c768 正确值：Conv 79 / Gather 0 / Split 33；
+   b10c512 是 10 层，对应 Conv 73 / Split 30。**Gather 必须为 0**）
 4. `snpe-onnx-to-dlc --float_bitwidth 16` 转 fp16 dlc
 5. 从 dlc 里查 5 个输出层名（自动去掉中间层 `linear_pass`，只留 `linear_pass2`）
 6. 写 8 字段存根
+
+### 可复现性验证
+
+**从官方 `.bin.gz` 开始**（gunzip → `dumponnx -transformer-nhwc true` →
+`build_tf3_fp16.py`），与 `katago-npu-android/build-tf3/` 逐字节对比：
+
+| 模型 | ONNX | Conv/Gather/Split | dlc | 存根 |
+| --- | --- | --- | --- | --- |
+| b10c512 | 159,105,815 B | 73 / 0 / 30 | 同尺寸，**仅 13 字节不同**（98.47% 处） | ✅ **md5 相同** `ce726d46…` |
+| b11c768 | 355,597,311 B | 79 / 0 / 33 | 同尺寸，**仅 18 字节不同**（99.25% 处） | ✅ **md5 相同** `6479901c…` |
+
+dlc 的差异全部落在文件末尾的 `dlc.metadata` JSON（时间戳），
+**网络权重与 fp16 编码逐字节一致**。判断复现看「首个差异字节位置」，不看 md5。
+
+存根是 `gzip(mtime=0)` 写的，所以 md5 能完全相同。
 
 ### 存根格式（TF3 专用）
 
