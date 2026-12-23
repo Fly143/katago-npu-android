@@ -352,8 +352,12 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 | tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
 | tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/quantize_tflite.py` |
 
-**TF3 为什么不能走 int8**：transformer 主干在 int8 下 corr 只有 0.698，
-value head 输出完全错乱；fp16 反而更快（32.40 vs 18.99）。见 `Pitfalls.md` §3.22。
+**TF3 为什么不能走 int8**：换新引擎后 int8 其实更快（41.37 vs fp16 32.40），
+但精度救不回来 —— 主干 11 层误差线性累积（每层 0.5% → 最终 0.717），
+value 只有 3 个 logit，0.5 的误差就导致符号反转。11 种方案全试过
+（混合精度、per-row 量化、mse/percentile 校准、权重 16-bit、放宽编码……），
+value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是工程问题。**
+完整对照表见 `Pitfalls.md` §3.22.1–3.22.4。
 
 ### 0.6 端到端验证记录
 
@@ -1150,12 +1154,17 @@ model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_
 
 ### 实测（SM8550 / HTP，-v 60 -t 2）
 
-| 版本 | Conv2d | nnEvals/s | value 精度 |
-| --- | --- | --- | --- |
-| **fp16（RoPE 修复后）** | **79** | **32.40** | ✅ 与 float 差 0.01–0.05 |
-| int8（qairt-quantizer） | 13 | 18.99 | ❌ 完全错乱 |
-| fp16（RoPE 修复前） | 13 | 6.15 | ✅ 正确但慢 5 倍 |
-| aki65 官方 fp16 | 79 | 32.56 | ✅（对照） |
+| 版本 | Conv2d | nnEvals/s | policy corr | value |
+| --- | --- | --- | --- | --- |
+| **fp16（RoPE 修复后，定案）** | **79** | **32.40** | **1.00000** | ✅ 与 float 差 0.01–0.05 |
+| int8（新引擎，per-channel） | 79 | 41.37 | 0.9095 | ❌ 错乱 |
+| int8（新引擎，per-row） | 79 | 41.52 | 0.9614 | ❌ 错乱 |
+| int8（旧引擎） | 13 | 18.99 | — | ❌ 错乱 |
+| fp16（RoPE 修复前） | 13 | 6.15 | 1.00000 | ✅ 正确但慢 5 倍 |
+| aki65 官方 fp16 | 79 | 32.56 | — | ✅（对照） |
+
+**int8 更快（41.37，+28%）但精度不可用**：value 只有 3 个 logit，
+0.5 的误差就导致符号反转。11 种挽救方案全试过，见 `Pitfalls.md` §3.22.1。
 
 value 对拍（r2 局面，float32 基准 `[-0.2568, 0.4460, -9.7097]`）：
 
