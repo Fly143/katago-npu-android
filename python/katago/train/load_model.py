@@ -44,8 +44,13 @@ def load_swa_model_state_dict(state_dict):
 
 def load_checkpoint(checkpoint_file, map_location="cpu"):
     """Load a raw checkpoint state dict with a helpful error for defaultdict issues."""
+    # PyTorch 2.6 flipped torch.load's default to weights_only=True, which rejects
+    # the defaultdict / custom objects KataGo checkpoints carry (and the .bin.gz
+    # model files, which are pickled dicts). The engine's own export path has
+    # always loaded these with weights_only=False; keep that behaviour explicit
+    # instead of silently inheriting the stricter default.
     try:
-        return torch.load(checkpoint_file, map_location=map_location)
+        return torch.load(checkpoint_file, map_location=map_location, weights_only=False)
     except Exception as e:
         if "defaultdict" in str(e):
             raise RuntimeError(

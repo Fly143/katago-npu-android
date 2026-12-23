@@ -553,6 +553,97 @@ value 头的 logit 被系统性压低（空盘 win logit：float 2.467，8-bit 3
 
 ---
 
+### 3.18 从零量化：原始权重 → ONNX 只能用 `katago dumponnx`
+
+**症状**：用 `python/export_model_pytorch.py -checkpoint <xxx>.bin.gz` 导出，
+报 `_pickle.UnpicklingError: invalid load key, 'k'`（或先报 `\x1f`）。
+
+**根因**：`export_model_pytorch.py` 是给**训练 checkpoint**（torch pickle）用的。
+KataGo 发布的 `.bin.gz` 是**模型文件**（文本头 + `@BIN@` + 裸权重），不是 pickle。
+`\x1f` 是 gzip magic（没解压），`'k'` 是模型名首字母（解压了但格式不对）。
+
+**正确做法**：
+
+```bash
+# 1) .bin.gz 先解压（导出工具不吃 gzip）
+gunzip -c kata1-b18c384nbt-xxx.bin.gz > kata1-b18c384nbt-xxx.bin
+
+# 2) 用引擎自带的 dumponnx 子命令
+./build-win/katago.exe dumponnx \
+  -model kata1-b18c384nbt-xxx.bin \
+  -out b18_orig.onnx \
+  -nn-x-len 19 -nn-y-len 19
+```
+
+`dumponnx` 需要 `USE_ONNX_EXPORT=ON` 编译（`build-win.bat` 已带）。
+产物签名固定：`InputSpatial 1,22,19,19` / `InputMask 1,1,19,19` /
+`InputGlobal 1,19,1,1`，输出 5 个（Policy / PolicyPass / Value / ScoreValue / Ownership）。
+
+**顺带修的坑**：`python/katago/train/load_model.py` 的 `torch.load` 在 PyTorch 2.6+
+需要显式 `weights_only=False`（2.6 把默认改成了 `True`，KataGo checkpoint 里的
+defaultdict 会被拒）。已修。
+
+---
+
+### 3.19 pass 头的层名因模型而异：b18 是 `linear_pass`，b28 是 `linear_pass2`
+
+**症状**：b28 的存根直接套到 b18 上，`Build -> FAIL`，`error_code=204`。
+
+**根因**：存根第 9 行的 `SNPE_OUTPUT_LAYERS` 写的是**层名**，而两个模型的
+pass 头链表深度不同：
+
+| 模型 | pass 头最后一层 | 说明 |
+| --- | --- | --- |
+| b18 | `model.policy_head.linear_pass` | 单层，直接出 2 通道 |
+| b28 | `model.policy_head.linear_pass2` | 两层，`linear_pass` 是 192→64 的中间层 |
+
+b28 的 `linear_pass` 输出是 64 元素的偏置张量（`bias/1462`），拿它当 pass 输出
+会让 `OutputPolicyPass` 变成 64 维而不是 2 维 —— 引擎按元素数识别输出时会认错。
+
+**做法**：写存根前先查该模型的实际层名，别照抄：
+
+```bash
+snpe-dlc-info -i <model>.dlc | grep APP_READ | awk -F'|' '{print $3}'
+```
+
+b18 的 `SNPE_OUTPUT_LAYERS`：
+```
+model.policy_head.conv2p,model.policy_head.linear_pass,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+```
+b28 的：
+```
+model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+```
+
+---
+
+### 3.20 `qairt-quantizer --input_list` 的相对路径按 CWD 解析
+
+**症状**：`Failed to open input file: calib/conv-19x19-60/mask_0000.raw`，
+但文件明明存在。
+
+**根因**：`--input_list` 里的相对路径按**进程当前工作目录**解析，不是按
+input_list 所在目录。从仓库根目录跑没问题，换个目录跑就找不到。
+
+**做法**：本地跑用绝对路径版本，或者 `cd` 到仓库根目录再执行。
+仓库里的 `input_list.txt` 保持相对路径（可移植），临时用绝对路径版本。
+
+---
+
+### 3.21 产物命名要跟模型自己的名字一致
+
+**症状**：同一个 b28 出现 `b28c60`、`b28c512nbt`、`kata1-b28c512nbt-…` 三个名字，
+设备上三份文件并存，加载时选错。
+
+**根因**：图省事用了短名。存根第 1 行是模型名，引擎拿它做日志/缓存标识；
+文件名最好和它一致。
+
+**做法**：`<model-name>.dlc` + `<model-name>.bin.gz` 同名成对，`<model-name>`
+用模型自己的名字（`kata1-b28c512nbt-s13255194368-d5935380940`），
+不要另起短名。多个变体用**子目录**区分，不要改文件名。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |
