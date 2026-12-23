@@ -180,32 +180,76 @@ build-win.bat          # 产出 build-win/katago.exe + zlib.dll
 
 #### 0.1.4 自建引擎的三个依赖（必须先装）
 
-`build-win.bat` 会自检并在缺失时报错，但**它不会帮你装**。三项都要自备：
+`build-win.bat` 会自检并在缺失时报错，但**它不会帮你装**。
 
-| 依赖 | 版本 | 获取 | 默认查找位置 |
-| --- | --- | --- | --- |
-| **Eigen** | 3.4.0 | <https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz> | `<repo>/../tools/eigen-3.4.0` |
-| **protobuf** | 3.x（含 `libprotobuf.lib`） | vcpkg 或源码编译 | `<repo>/../tools/protobuf/install` |
-| **zlib** | 任意 1.2+（含 `zlib.dll`） | vcpkg 或预编译包 | `C:\Program Files (x86)\zlib` |
-
-三种指定的方式（任选）：
+**最省事的方式：跑依赖脚本**
 
 ```bash
-# A. 放到默认位置（推荐，脚本开箱即用）
+bash scripts/setup-native-deps.sh          # 装到 <repo>/../tools
+bash scripts/setup-native-deps.sh --check  # 只检查现状
+```
+
+它会：
+
+| 依赖 | 脚本行为 |
+| --- | --- |
+| **Eigen 3.4.0** | 自动下载 + 解压到 `<DEST>/eigen-3.4.0`（实测 2.7 MB，几秒完成） |
+| **zlib** | 自动找现有位置（`<DEST>/zlib`、`C:\Program Files (x86)\zlib`、`%VCPKG_ROOT%`），都没有才下载编译 |
+| **protobuf** | **不自动装** —— 编译要 15-25 分钟，脚本给出 A/B/C 三条明确指引 |
+
+实测输出：
+
+```
+==> Eigen 3.4.0  ->  /d/DS/tools/eigen-3.4.0
+  OK   eigen-3.4.0.tar.gz  2705005 bytes
+  OK   Eigen/Core 就位
+==> zlib  ->  /c/Program Files (x86)/zlib
+  OK   zlib.h 就位
+==> protobuf 3.21.12  ->  /d/DS/tools/protobuf/install
+  OK   已存在
+```
+
+**protobuf 怎么办**（脚本会打印同样内容）：
+
+| 方式 | 做法 |
+| --- | --- |
+| **A. vcpkg**（推荐，如果你已经有） | `vcpkg install protobuf:x64-windows`<br>然后 `set PROTOBUF_ROOT=%VCPKG_ROOT%\installed\x64-windows` |
+| **B. 源码编译** | 见下方命令，约 20 分钟 |
+| **C. 借现成的** | 从任何跑通 `build-win` 的机器上拷 `<repo>/../tools/protobuf/install` 整个目录 |
+
+B 方式的完整命令：
+
+```bash
+curl -L -o pb.tar.gz \
+  https://github.com/protocolbuffers/protobuf/releases/download/v3.21.12/protobuf-cpp-3.21.12.tar.gz
+tar -xzf pb.tar.gz
+cmake -S protobuf-3.21.12/cmake -B pb-build \
+      -DCMAKE_INSTALL_PREFIX="<repo>/../tools/protobuf/install" \
+      -Dprotobuf_BUILD_TESTS=OFF
+cmake --build pb-build --target install -j 8
+```
+
+三种指定位置的方式（任选）：
+
+```bash
+# A. 放到默认位置（脚本会自动用这个）
 <repo>/../tools/eigen-3.4.0/Eigen/...
 <repo>/../tools/protobuf/install/{include,lib}/...
-C:\Program Files (x86)\zlib\{include,lib,bin}/...
+<repo>/../tools/zlib/{include,lib,bin}/...   或  C:\Program Files (x86)\zlib
 
 # B. 用环境变量指到别处
 set EIGEN3_INCLUDE_DIRS=D:\deps\eigen-3.4.0
 set PROTOBUF_ROOT=D:\deps\protobuf\install
 set ZLIB_ROOT=D:\deps\zlib
 
-# C. 用 vcpkg 的用户，指到 vcpkg 的 installed 目录
+# C. vcpkg 用户
+set PROTOBUF_ROOT=%VCPKG_ROOT%\installed\x64-windows
 set ZLIB_ROOT=%VCPKG_ROOT%\installed\x64-windows
 ```
 
-`build-win.bat` 的自检会明确报出缺哪一项、该设哪个变量，不会让 cmake 抛一堆看不懂的错。
+> **脚本的查找顺序**（跟 `build-win.bat` 一致）：
+> `ZLIB_ROOT` 环境变量 → `<DEST>/zlib` → `C:\Program Files (x86)\zlib`
+> → `%VCPKG_ROOT%\installed\x64-windows`。找到就用，不重复装。
 
 > **沙箱 / 受限环境**：`build-win.bat` 内部调 `reg.exe` 查 VS 路径，
 > 若被安全策略拦截，手工设好 INCLUDE/LIB 再 `ninja`：
