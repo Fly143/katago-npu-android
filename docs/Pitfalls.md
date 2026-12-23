@@ -900,12 +900,48 @@ Did you specify humanSLProfile=... in katago's config or via overrides?
 9 路模型按 9×9 构建 DLC 只能用于 9×9。按 19×19 构建 + `gtpForceMaxNNSize`
 才能 9/13/17/19 共用。
 
-#### 3.24.7 App 的大棋盘路径跑不了 DLC
+#### 3.24.7 App 的引擎路由跑不了 DLC（不是引擎的问题）
 
-`lzwrapper.pyc` 的 `choose_kg_binary()` 在大棋盘时返回
-`libkatago_large_boards_cpu.so`（纯 EIGEN），而 DLC 需要 HYBRID。
-所以 M2 50×50 在 App 里 >19 路时用不了 —— 引擎和 DLC 都没问题，
-是 App 的路由问题。
+**先说清楚：引擎侧已验证通过。** 大棋盘引擎加载 M2 的 50×50 DLC 实测正常：
+
+```
+Loaded neural net with nnXLen 50 nnYLen 50
+= AZ50    (50×50)
+= N12     (13×13)
+= A5      (9×9)
+```
+
+问题在 **App 的引擎选择逻辑**。`lzwrapper.pyc` 的 `choose_kg_binary()`：
+
+```python
+startedWithDlc    -> libkatago.so                  (MAX_LEN=19)
+startedWithTflite -> libkatago_without_snpe.so     (MAX_LEN=19)
+其它              -> libkatago_cpu.so              (MAX_LEN=19)
+大棋盘            -> libkatago_large_boards_cpu.so (EIGEN，跑不了 DLC)
+```
+
+App 的大棋盘分支写死用 `libkatago_large_boards_cpu.so`（纯 EIGEN），
+而 DLC 需要 HYBRID。
+
+仓库已提供 `libkatago_large_boards.so`（HYBRID 大棋盘，已打进 APK），
+但 App 代码没有引用它。
+
+**修法**：改 `lzwrapper.pyc` 的 `choose_kg_binary()`，让 DLC 模型在大棋盘上
+也走 HYBRID：
+
+```python
+def choose_kg_binary(startedWithDlc, startedWithTflite, largeBoard=False):
+    if largeBoard:
+        return "libkatago_large_boards.so" if startedWithDlc \
+               else "libkatago_large_boards_cpu.so"
+    if startedWithDlc:
+        return "libkatago.so"
+    if startedWithTflite:
+        return "libkatago_without_snpe.so"
+    return "libkatago_cpu.so"
+```
+
+需要反编译 Kivy 的 pyc、改字节码、重新打包。
 
 ---
 

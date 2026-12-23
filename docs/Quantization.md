@@ -1545,19 +1545,35 @@ FULL_ONNX=k9_19.onnx OUT_DIR=out MODEL_NAME=kata9x9-b18c384nbt-s6603587840-d2522
     python scripts/build_full18.py plain
 ```
 
-### 7.4.4 50×50 校准数据
+### 7.4.4 校准数据
 
-`calib/conv-19x19-60/` 只有 19×19 的。50×50 需要 padding：
+`calib/conv-19x19-60/` 只有 19×19 的三列（`mask spatial global`）。
+两个脚本按需生成：
 
-```python
-N, OFF = 50, (50 - 19) // 2   # 15，KataGo 把小棋盘居中放进 NN buffer
-sp50 = np.zeros((22, N, N), dtype=np.float32)
-mk50 = np.zeros((1, N, N), dtype=np.float32)
-sp50[:, OFF:OFF+19, OFF:OFF+19] = sp19
-mk50[:, OFF:OFF+19, OFF:OFF+19] = mk19
+**50×50（M2 等）**：
+
+```bash
+python scripts/make_calib_board.py \
+    --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-60 --board 50
 ```
 
-`input_list.txt` 三列：`mask spatial global`（顺序不能换）。
+把 19×19 的 spatial/mask padding 到 50×50（**居中**，offset `(50-19)//2 = 15`，
+和引擎的 `NNPos::getLoc` 一致），global 原样复制。
+
+**4 列（humanv0 等带 InputMeta 的模型）**：
+
+```bash
+python scripts/make_calib_meta.py \
+    --cal-dir calib/conv-19x19-60 --out calib/conv-19x19-60-meta --channels 192
+```
+
+加一列全 0 的 `meta_NNNN.raw`（`[192]` float32）。GTP 对局没有 SGF 元数据，
+引擎喂的就是全 0。
+
+**两个都要（50×50 + meta）**：先 padding 再补 meta，或者反过来，
+`input_list.txt` 的列顺序始终是 `mask spatial global [meta]`。
+
+`input_list.txt` 的列顺序**不能换** —— 量化器按列顺序绑输入。
 
 ### 7.4.5 三个模型的产物
 
@@ -1567,9 +1583,12 @@ mk50[:, OFF:OFF+19, OFF:OFF+19] = mk19
 | `b18c384nbt-humanv0` | 29,211,424 | 128 | 4（含 InputMeta） |
 | `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
 
-### 7.4.6 App 侧的限制
+### 7.4.6 App 侧的限制（不是引擎的问题）
 
-`lzwrapper.pyc` 的 `choose_kg_binary()`：
+**引擎侧已完全验证通过**：大棋盘引擎能加载 M2 的 50×50 DLC，实测
+`nnXLen 50 nnYLen 50`，50/13/9 路全部正常走子（`AZ50` / `N12` / `A5`）。
+
+限制在 **App 的引擎路由**。`lzwrapper.pyc` 的 `choose_kg_binary()`：
 
 ```
 startedWithDlc    -> libkatago.so                  (MAX_LEN=19)
@@ -1578,8 +1597,12 @@ startedWithTflite -> libkatago_without_snpe.so     (MAX_LEN=19)
 大棋盘            -> libkatago_large_boards_cpu.so (EIGEN，跑不了 DLC)
 ```
 
-**App 的大棋盘路径写死用 EIGEN 版**，而 DLC 需要 HYBRID。所以 M2 50×50
-在 App 里 >19 路时用不了 —— 引擎和 DLC 都没问题，是 App 的路由问题。
+App 的大棋盘分支写死用 `libkatago_large_boards_cpu.so`（纯 EIGEN），
+而 DLC 需要 HYBRID。仓库已提供 `libkatago_large_boards.so`（HYBRID 大棋盘，
+已打进 APK），但 App 代码没有引用它。
+
+**结论：引擎和 DLC 都没问题，是 App 的引擎选择逻辑需要改。**
+改法见 `Pitfalls.md` §3.24.7。
 
 ---
 
