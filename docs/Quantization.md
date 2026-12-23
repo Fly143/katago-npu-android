@@ -943,7 +943,8 @@ python scripts/build_tflite.py ... \
 
 | 步 | 脚本 | 作用 |
 | --- | --- | --- |
-| 0 | `flatten_global_input.py` | `InputGlobal` rank4 → rank2（**仅 b20**） |
+| -1 | `katago dumponnx` | 官方 `.bin.gz`/`.txt.gz` → ONNX（`-nn-x-len 19 -nn-y-len 19 -skip-scale8`） |
+| 0 | `flatten_global_input.py` | `InputGlobal` rank4 → rank2（**仅 b20**，加 `--gemm`） |
 | 1 | `fold_norm.py` | `Conv → Mul(scale) → Add(bias)` 合成带偏置 Conv |
 | 2 | `pool_rewrite.py` | `ReduceMean/Max/Sum(axes=[2,3])` → `AveragePool/MaxPool` |
 | 3 | `mask_const.py` | `Sqrt(mask_sum)`/`Div(mask_sum)` 折成常量 19 / 1/361 |
@@ -954,7 +955,8 @@ python scripts/build_tflite.py ... \
 
 ### 4.2 可复现性验证
 
-同一份源 ONNX 重跑，产物与 `go/newfolder/3/` **逐字节一致**（md5 相同）：
+**从官方模型文件开始**（`go/newfolder/1/*.bin.gz` / `*.txt.gz`）→ `dumponnx`
+→ `build_tflite.py`，产物与 `go/newfolder/3/` **逐字节一致**（md5 相同）：
 
 | 模型 | md5 | 状态 |
 | --- | --- | --- |
@@ -966,8 +968,23 @@ python scripts/build_tflite.py ... \
 
 复现要点：
 
-1. **源 ONNX 必须由 `katago dumponnx` 导出**，且带 `-transformer-nhwc true`
-   （见 §0.2）。导出参数不同，图结构就不同，后面每一步都会跟着变。
+1. **源 ONNX 由 `katago dumponnx` 从官方模型导出**。convnet **不要**加
+   `-transformer-nhwc`（那是 TF3 专用的），但**必须**带 `-skip-scale8`：
+
+   ```bash
+   gunzip -c kata1-b10c128-s1141046784-d204142634.txt.gz > b10.txt
+   katago dumponnx -model b10.txt -out b10.onnx \
+       -nn-x-len 19 -nn-y-len 19 -skip-scale8
+   ```
+
+   `-skip-scale8` 不加会多一层激活 rescale，图结构就变了。
+   导出参数不同，后面每一步都会跟着变。
+
+   > 重新导出的 ONNX **文件 md5 可能与历史文件不同**：ONNX 里存了
+   > `katago.info.sourceSha256`（源模型文件的哈希），换个容器格式
+   > （`.txt.gz` vs `.bin.gz`）哈希就变。**图结构和权重完全一致**，
+   > 最终 tflite 不受影响 —— 已实测 b10/b20 用重新导出的 ONNX 跑，
+   > 产物 md5 与 `3/` 相同。
 2. **b20 必须 `--flatten --flatten-gemm`**。它的 `InputGlobal` 是 rank4
    `[1,19,1,1]`，不 flatten 会让 `ginputw` 的 1x1 Conv 被当成 NHWC 读
    （`Cin=1`），报 `input_channel % filter_input_channel != 0`。
