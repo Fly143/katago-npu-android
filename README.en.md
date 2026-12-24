@@ -10,10 +10,13 @@
 [![snpe](https://img.shields.io/badge/snpe%20%2F%20htp-v68%20%E2%80%93%20v81-6b4fbb?style=flat-square&labelColor=2d3748)](cpp/neuralnet/snpebackend.cpp)
 [![eigen](https://img.shields.io/badge/eigen-CPU%20fallback-8a8a8a?style=flat-square&labelColor=2d3748)](cpp/neuralnet/hybridbackend.cpp)
 [![build](https://img.shields.io/badge/build-C%2B%2B%20%2F%20CMake-f34b7d?style=flat-square&labelColor=2d3748)](docs/building.en.md)
+[![katago-android](https://img.shields.io/badge/katago--android-NPU-2f9e44?style=flat-square&labelColor=2d3748)](https://github.com/Fly143/katago-npu-android)
 
 The NPU engine for running KataGo on Android. A single `libkatago.so` reads both
 `.tflite` (TFLite / QNN) and `.dlc` (SNPE), falling back to Eigen CPU when no
 accelerator file is present. It is invoked by an App as a child process over GTP.
+
+> **This project was completed entirely by AI.** If you find anything incorrect, please open an [Issue](https://github.com/Fly143/katago-npu-android/issues) or a [PR](https://github.com/Fly143/katago-npu-android/pulls).
 
 Built on [KataGo](https://github.com/lightvector/KataGo) **v1.19.0** (MIT). The full
 upstream history is preserved and the `upstream` remote can be merged at any time;
@@ -32,7 +35,7 @@ the original upstream README is kept at [`docs/upstream/README.md`](docs/upstrea
 - [Relationship to upstream](#relationship-to-upstream)
 - [Runtime libraries and official sources](#runtime-libraries-and-official-sources)
   - [Build time (covered by this repository's scripts)](#build-time-covered-by-this-repositorys-scripts)
-  - [Runtime (not in the repository; merged into the build artifact at release)](#runtime-not-in-the-repository-merged-into-the-build-artifact-at-release)
+  - [Runtime](#runtime)
   - [What to do when the device is missing one](#what-to-do-when-the-device-is-missing-one)
 - [What integrators are responsible for (this repository provides the engine only)](#what-integrators-are-responsible-for-this-repository-provides-the-engine-only)
 - [License](#license)
@@ -105,6 +108,8 @@ If you don't want to quantize from scratch, download from [release `models-v1.19
 | **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | needs the large-board engine |
 | **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | human-profile weights; needs `humanSLProfile` |
 | **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 27.4 MB | 1–19 | 9×9 only, built for 19×19 |
+| **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 76.9 MB | 1–19 | fp16, transformer, fast |
+| **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 170.7 MB | 1–19 | fp16, transformer, stronger |
 
 ### tflite route (QNN delegate, non-Qualcomm platforms)
 
@@ -115,9 +120,6 @@ If you don't want to quantize from scratch, download from [release `models-v1.19
 | **b20** | [`kata1-b20c256x2-s5303129600-d1228401921.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b20c256x2-s5303129600-d1228401921.bin.gz) | [`kata1-b20c256x2-s5303129600-d1228401921.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b20c256x2-s5303129600-d1228401921.tflite) | 22.7 MB |
 | **b40** | [`kata1-b40c256-s12860905472-d3197353276.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b40c256-s12860905472-d3197353276.bin.gz) | [`kata1-b40c256-s12860905472-d3197353276.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b40c256-s12860905472-d3197353276.tflite) | 45.1 MB |
 | **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
-
-> **Other weights**: special weights beyond b18/b28 (TF3 transformers, human-game models, etc.) are not in this release —
-> see [katagotraining.org/extra_networks](https://katagotraining.org/extra_networks/).
 
 > Requires SNPE 2.51 (the 27 MB `libSNPE.so`). 2.39 reports `SNPE: DlContainer_OpenBuffer -> FAIL`.
 
@@ -201,7 +203,7 @@ TFLite/LiteRT header dependency.
 > isolation is impossible; hence the switch to native TensorFlow Lite. Full
 > reasoning in [`docs/building.en.md`](docs/building.en.md) §3.
 
-### Runtime (not in the repository; merged into the build artifact at release)
+### Runtime
 
 Runtime libraries fall into two classes: **Qualcomm proprietary** (usually
 preinstalled on devices) and **Google / open source** (must be obtained and
