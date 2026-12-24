@@ -86,3 +86,6 @@ Reid McIlroy-Young ("reidmcy") - for discussion of AlphaZero and policy conditio
 Gregory Clark ("w-hat") - Minor typo fixes for graph search doc.
 "wyz"/"doomoooo" - Indicating and finding major CUDA optimization opportunities
 "pjw65" - for reporting issues and testing OpenVINO on Intel integrated GPUs
+
+Additional contributors to this repository (katago-npu-android):
+LongCat ("meituan-longcat", https://github.com/meituan-longcat) - for supporting the development of this repository.
