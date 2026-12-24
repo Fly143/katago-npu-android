@@ -531,22 +531,27 @@ export KATAGO_SNPE_CPU=1
 export KATA_SNPE_RUNTIMES=3
 ```
 
-### 3.14 SNPE runtime id: 2 and 3 must not be mixed
+### 3.14 SNPE runtime id: 2 is HTP, 3 is GPU16
 
-In `snpebackend.cpp`, `kRtDsp` was long set to `2` (the old comment said 2=HTP,
-3=GPU16). This holds for the **b18 full graph**, but on the **b28 tap-split graph**
-(3 spatial tap outputs) it makes HTP silently compute the quantization zero point
-(same symptom as §3.13, different root cause).
+`RuntimeListAdd(n)` takes an SNPE runtime id. Measured on this device with
+SNPE 2.51:
 
-Measured (SM8550 / SNPE 2.51 / b28):
-
-| `RuntimeListAdd(n)` | Result |
+| `RuntimeListAdd(n)` | Actual target |
 | --- | --- |
-| `2` | Build OK, `OUTV1` constantly 135 (zero point), winrate 0 |
-| `3` | Output normal (min -29.16 / max 18.10), matching the CPU runtime |
+| `0` | CPU |
+| `1` | GPU |
+| **`2`** | **`HTP_V73_SM8550_8MB` (the real HTP)** |
+| `3` | `GPU16_A740` (GPU fp16, **not** HTP) |
 
-**Conclusion**: `kRtDsp = 3` (the `kRuntimeDsp` in `snpeapi.h` was right all
-along). Diagnostic: the log shows `RuntimeListAdd(2)` or `(3)`, which is directly
+**A misdiagnosis on 2026-12-22 set this to 3**: b28 tap-split output all zeros on 2,
+and switching to 3 fixed it. But 3 produced correct values because it ran on the
+**GPU**, not because 3 is HTP. The real cause of the zeros on 2 was a **dlc missing
+the HTP offline cache** (see §3.13); after running `snpe-dlc-graph-prepare`, 2 works
+normally.
+
+**Conclusion**: `kRtDsp = 2` (`snpebackend.cpp:113`). The `kRuntimeDsp=3` in
+`snpeapi.h` does not hold for SNPE 2.51 on this device — trust the logs.
+Diagnostic: the log shows `RuntimeListAdd(2)` or `(3)`, which is directly
 distinguishable.
 
 ### 3.15 A stub missing `SNPE_OUTPUT_LAYERS` → only 1 output

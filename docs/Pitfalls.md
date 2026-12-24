@@ -475,20 +475,24 @@ export KATAGO_SNPE_CPU=1
 export KATA_SNPE_RUNTIMES=3
 ```
 
-### 3.14 SNPE runtime id：2 与 3 不可混用
+### 3.14 SNPE runtime id：2 才是 HTP，3 是 GPU16
 
-`snpebackend.cpp` 里 `kRtDsp` 曾长期设为 `2`（旧注释称 2=HTP、3=GPU16）。
-这在 **b18 完整图**上成立，但在 **b28 tap-split 图**（3 个空间 tap 输出）上
-会让 HTP 静默算出量化零点（与 §3.13 症状一致，但根因不同）。
+`RuntimeListAdd(n)` 的 n 是 SNPE runtime id。在这台设备的 SNPE 2.51 上实测：
 
-实测（SM8550 / SNPE 2.51 / b28）：
-
-| `RuntimeListAdd(n)` | 结果 |
+| `RuntimeListAdd(n)` | 实际目标 |
 | --- | --- |
-| `2` | Build OK，`OUTV1` 恒为 135（零点），winrate 0 |
-| `3` | 输出正常（min -29.16 / max 18.10），与 CPU runtime 一致 |
+| `0` | CPU |
+| `1` | GPU |
+| **`2`** | **`HTP_V73_SM8550_8MB`（真正的 HTP）** |
+| `3` | `GPU16_A740`（GPU fp16，**不是** HTP） |
 
-**结论**：`kRtDsp = 3`（`snpeapi.h` 的 `kRuntimeDsp` 原本就是对的）。
+**2026-12-22 曾误判成 3**：b28 tap-split 在 2 上输出全零，换成 3 就正常了。
+但 3 能出正确数值是因为它跑在 **GPU** 上，不是因为 3 才是 HTP。
+2 上输出全零的真实原因是 **dlc 缺 HTP 离线缓存**（见 §3.13），
+补跑 `snpe-dlc-graph-prepare` 后 2 就正常了。
+
+**结论**：`kRtDsp = 2`（`snpebackend.cpp:113`）。
+`snpeapi.h` 里的 `kRuntimeDsp=3` 在这台设备的 SNPE 2.51 上不成立，以日志为准。
 诊断手段：日志里 `RuntimeListAdd(2)` 还是 `(3)`，可直接辨别。
 
 ### 3.15 存根缺 `SNPE_OUTPUT_LAYERS` → 只拿到 1 个输出
