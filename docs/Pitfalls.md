@@ -1,6 +1,6 @@
-# 踩坑与经验记录
+# 陷阱与经验记录
 
-记录部署陷阱、测试口径误区、量化踩坑，按「会不会让人白干一天」排序。
+记录部署陷阱、测试口径误区、量化陷阱现象，按返工成本从高到低排序。
 
 ---
 
@@ -15,7 +15,7 @@ App 重新安装后引擎突然不能用 SNPE/QNN，排查下来是**三个独�
 | --- | --- | --- |
 | UID 变了 | 推到 `files/` 下的文件属主不对，App 读不到 | 脚本里**动态取** `stat -c %u:%g <appdir>`，不要硬编码 UID |
 | `files/app/hexagon/` 只剩 QNN 的 skel | `libSnpeHtpV73Skel.so` 不见了 | 补 SNPE skel |
-| `gtp.cfg` 被重置 | `gtpForceMaxNNSize` 丢失，小棋盘又崩 | 重装后重新写入 |
+| `gtp.cfg` 被重置 | `gtpForceMaxNNSize` 丢失，小棋盘再次崩溃 | 重装后重新写入 |
 
 ### 1.2 ADSP_LIBRARY_PATH 会被重置
 
@@ -92,7 +92,7 @@ ln -s /data/local/tmp/bench/hexagon <运行目录>/hexagon
 
 **测试规程**：
 - 验证「App 会不会坏」必须**在 App 里操作**，`su <uid>` 只能验证引擎自身逻辑
-- 首次加载要给 HTP 编译留 1–2 分钟，别把「编译中」当成「卡死」
+- 首次加载需为 HTP 编译预留 1–2 分钟，避免将「编译中」误判为「卡死」
 - App lib 目录（`/data/app/...`）root 可写但**重装即丢**
 
 ### 2.2 v/s 与 nnEval/s 是两个口径
@@ -125,16 +125,16 @@ ln -s /data/local/tmp/bench/hexagon <运行目录>/hexagon
 
 ---
 
-## 三、量化踩坑
+## 三、量化陷阱
 
-### 3.1 删掉 mask 乘 = 精度直接崩到 0.81（最贵的坑）
+### 3.1 删除 mask 乘：精度直接跌至 0.81（代价最大的陷阱）
 
 把图里 114 个 `Mul(x, InputMask)` 全删了，想着「mask 恒为 1，乘了也白乘」。
 结果 60 局面 meanCorr 从 **0.9746 掉到 0.8105**。
 
 **根因**：`Mul` 的输出张量在量化图里是**独立编码的物化边界**。删掉它之后 SNPE 会把
 `Identity` 消掉、mish 张量失去自己的 int8 编码、被 HTP 融进相邻算子，
-激活量程重新标定 —— 精度就崩了。**它不是冗余计算，是量化边界。**
+激活量程重新标定 —— 精度随之下降。**它不是冗余计算，是量化边界。**
 
 正确做法不是删，而是把 broadcast 换成逐张量常量：
 
@@ -161,7 +161,7 @@ if n.op_type == "Mul" and (n.input[0] == "InputMask" or n.input[1] == "InputMask
 ### 3.2 `SetOutputLayers` 接受算子名，不接受张量名
 
 SNPE 的 `SetOutputLayers` 传张量名（如 `OutputPolicy`）不会报错，而是**静默返回该张量的输入**，
-于是你读到的是 mish 之前的值，精度凭空掉几个点。必须传**算子名**。
+此时读到的是 mish 之前的值，精度凭空掉几个点。必须传**算子名**。
 
 查算子名的方法：
 
@@ -253,11 +253,11 @@ ADSP_LIBRARY_PATH = nativeLib ; HOME/hexagon ; /system/lib/rfsa/adsp ; /system/v
 
 ---
 
-### 3.10 TF 直转的五个坑（`onnx_to_tf_pb.py` 已处理）
+### 3.10 TF 直转的五个陷阱（`onnx_to_tf_pb.py` 已处理）
 
-ONNX → TF → DLC 的精度比 ONNX → DLC 高 0.18，但中间有五个坑。
+ONNX → TF → DLC 的精度比 ONNX → DLC 高 0.18，但中间有五个陷阱。
 
-**坑 1：saved_model 的 graph_def 是空的**
+**陷阱 1：saved_model 的 graph_def 是空的**
 
 onnx2tf 生成的 saved_model 把计算逻辑包在 `FunctionDef` 里，`graph_def` 只剩
 249 个 `Placeholder`。QAIRT 只读 `graph_def`，看不到计算节点。
@@ -271,7 +271,7 @@ frozen = convert_to_constants.convert_variables_to_constants_v2(sig)
 gd = frozen.graph.as_graph_def()       # 1656 节点，含全部计算
 ```
 
-**坑 2：QAIRT 不支持 Softplus**
+**陷阱 2：QAIRT 不支持 Softplus**
 
 Mish 的标准分解是 `Softplus(x) -> Tanh`，但 QAIRT 的 TF 转换器不认 `Softplus`：
 
@@ -281,7 +281,7 @@ ERROR_TF_LAYER_NO_INPUT_FOUND: Tanh layer .../Tanh requires at least one input l
 
 改写成 `Log(1 + Exp(x))`（114 个节点）。
 
-**坑 3：输入节点名大小写**
+**陷阱 3：输入节点名大小写**
 
 onnx2tf 生成的是小写（`inputspatial`），引擎要求 `InputSpatial`/`InputMask`：
 
@@ -289,7 +289,7 @@ onnx2tf 生成的是小写（`inputspatial`），引擎要求 `InputSpatial`/`In
 Neural net: SNPE input layer 'inputmask:0' does not match a KataGo export input
 ```
 
-**坑 4：biasg 的 Conv 名字丢失**
+**陷阱 4：biasg 的 Conv 名字丢失**
 
 onnx2tf 把 `biasg` 的 Conv 命名成 `tf.nn.convolution_N`，引擎按 `conv1g` 识别：
 
@@ -302,7 +302,7 @@ SNPE: cannot identify the three tap outputs by name
 
 反查方法：`Identity_1` -> `biasg/bias/921/Add` -> `multiply_541/Mul` -> `convolution_120`。
 
-**坑 5：Func/ 命名空间前缀**
+**陷阱 5：Func/ 命名空间前缀**
 
 `convert_variables_to_constants_v2` 产生的节点名带 `Func/` 前缀，导致引用断裂：
 
@@ -348,7 +348,7 @@ adb pull /data/local/tmp/cal ./calib
 
 **验证**：`cTrunk` 必须匹配（b18=384, b28=512），否则引擎走 `Global` 分支（喂 19 维），DLC 收到错误数据。
 
-### 3.13 dlc 缺 HTP 离线缓存 → 设备端输出恒为量化零点（最贵的坑）
+### 3.13 dlc 缺 HTP 离线缓存 → 设备端输出恒为量化零点（代价最大的陷阱）
 
 **症状**：模型能加载、`Build -> OK`、`I/O layers: 3 in, 3 out` 正常，
 但**三个 tap 输出全是量化零点**：
@@ -361,7 +361,7 @@ SNPE-DUMP layer=PartitionedCall/OUTV1:0 rawbytes=135,135,135,...
 ```
 
 `winrate` 恒为 `0.000000`、`policy` 均匀分布（每点 0.00277）。
-128 / 185 / 135 分别是三个输出的量化零点（`stepFor0`），即"算出来就是 0"。
+128 / 185 / 135 分别是三个输出的量化零点（`stepFor0`），即“算出来就是 0”。
 
 **根因**：`qairt-quantizer` 产出的 dlc 只含量化参数，**不含 HTP 离线缓存**。
 `Snpe_DlContainer_Open` 能打开、`Build` 也返回 OK，但 HTP 执行时图没有对应的
@@ -421,7 +421,7 @@ export KATA_SNPE_RUNTIMES=3
 | `3` | 输出正常（min -29.16 / max 18.10），与 CPU runtime 一致 |
 
 **结论**：`kRtDsp = 3`（`snpeapi.h` 的 `kRuntimeDsp` 原本就是对的）。
-诊断手段：日志里 `RuntimeListAdd(2)` 还是 `(3)`，一眼可辨。
+诊断手段：日志里 `RuntimeListAdd(2)` 还是 `(3)`，可直接辨别。
 
 ### 3.15 存根缺 `SNPE_OUTPUT_LAYERS` → 只拿到 1 个输出
 
@@ -470,7 +470,7 @@ STATS n=23104 min=0.0000 max=0.0000 mean=0.0000
 46208 = 361×128）。完整图的输出最大只有 722 元素，全部正常。
 所以 b28 必须走完整图，不能走 tap-split。
 
-**排查时走过的弯路**（都无效，别再试）：
+**排查时走过的弯路**（均已验证无效，不必重试）：
 
 | 尝试 | 结果 |
 | --- | --- |
@@ -503,12 +503,12 @@ HTP 的 ownership 整片偏高 +0.10，且只有 19 个离散值（量化台阶 
 | `model.value_head.act1/1472` | −0.399 … 50.47 | **0.199** |
 | `model.value_head/v1/mask/1473` | −0.399 … 50.47 | **0.199** |
 
-`conv1` 的输出在校准集上**真的**到 ±50（p99.9 ≈ 28…33，不是离群点），
+`conv1` 的输出在校准集上**实测达到** ±50（p99.9 ≈ 28…33，不是离群点），
 所以 min-max 校准给的就是 0.39 的步长。ownership 是 128 通道 1×1 卷积，
 权重最大的 8 个通道在 ±0.2…±1.0，0.39 的输入误差直接放大成 0.1…0.3 的输出误差。
 
 **为什么 value 头看起来没事**：value 走 `v1/mask → gpsum → gpmean`，是**空间平均**，
-逐元素误差在平均里被抵消了。ownership 不做平均，所以只有它崩。
+逐元素误差在平均中被抵消。ownership 不做平均，因此只有它出现偏差。
 
 **但「相关性」是个会骗人的指标** —— 见下面的胜率对拍。
 
@@ -579,7 +579,7 @@ gunzip -c kata1-b18c384nbt-xxx.bin.gz > kata1-b18c384nbt-xxx.bin
 产物签名固定：`InputSpatial 1,22,19,19` / `InputMask 1,1,19,19` /
 `InputGlobal 1,19,1,1`，输出 5 个（Policy / PolicyPass / Value / ScoreValue / Ownership）。
 
-**顺带修的坑**：`python/katago/train/load_model.py` 的 `torch.load` 在 PyTorch 2.6+
+**顺带修复的陷阱**：`python/katago/train/load_model.py` 的 `torch.load` 在 PyTorch 2.6+
 需要显式 `weights_only=False`（2.6 把默认改成了 `True`，KataGo checkpoint 里的
 defaultdict 会被拒）。已修。
 
@@ -600,7 +600,7 @@ pass 头链表深度不同：
 b28 的 `linear_pass` 输出是 64 元素的偏置张量（`bias/1462`），拿它当 pass 输出
 会让 `OutputPolicyPass` 变成 64 维而不是 2 维 —— 引擎按元素数识别输出时会认错。
 
-**做法**：写存根前先查该模型的实际层名，别照抄：
+**做法**：写存根前先查询该模型的实际层名，不可照搬：
 
 ```bash
 snpe-dlc-info -i <model>.dlc | grep APP_READ | awk -F'|' '{print $3}'
@@ -774,9 +774,9 @@ int8 的 0.5%/层 × 11 层 = 5% 的累积误差，这就是主干 0.717 的来�
    但 sv 的 0.9669 和 qkvproj 的 0.9974 仍在，修完 V 也到不了 0.99
 2. 等 HTP 驱动/SDK 支持 MatMul 16-bit（硬件层面，我们改不了）
 
-### 3.23 tflite 路线的坑（b10/b15/b20/b40/b60）
+### 3.23 tflite 路线的陷阱（b10/b15/b20/b40/b60）
 
-tflite 路线和 DLC 路线是两套完全不同的工具链，踩的坑也不一样。
+tflite 路线和 DLC 路线是两套完全不同的工具链，遇到的陷阱也不同。
 入口统一是 `scripts/build_tflite.py`，下面每一条都是实际踩过的。
 
 #### 3.23.1 b20 的 InputGlobal 必须先 flatten
@@ -811,7 +811,7 @@ onnx2tf 自己会把 Gemm 转成 `FULLY_CONNECTED`，这是 b20 唯一保留的
 #### 3.23.4 不要加 `_experimental_disable_per_channel`
 
 保持 TF 默认（per-tensor）。加了之后产物和 `go/newfolder/3/` 对不上。
-（早期实验记录里写过"这是关键参数"，那是错的，已推翻。）
+（早期实验记录中曾写作“这是关键参数”，该结论有误，已推翻。）
 
 #### 3.23.5 输出顺序必须是 3,1,4,2,0
 
@@ -829,7 +829,7 @@ onnx2tf 出来的输出顺序是
 
 `fold_norm.py` 只做局部重连，不做 dead-code elimination，会留下
 已经没人用的 `Mul`/`Add`（b20 会多 22 个 `norm2/scale`）。
-onnx2tf 会忽略死节点，最终 tflite 逐字节不变。**不要**为了"干净"
+onnx2tf 会忽略死节点，最终 tflite 逐字节不变。**不要**为了“干净”
 去加 DCE —— 那反而会改变图，得不偿失。
 
 #### 3.23.8 存根的 gzip 字节对不上是正常的
@@ -839,7 +839,7 @@ onnx2tf 会忽略死节点，最终 tflite 逐字节不变。**不要**为了"�
 **解压后的内容逐字节一致**，引擎只读解压内容，不影响加载。
 如果一定要字节一致，用 `--name=` 对齐模型名后自己压一遍即可。
 
-### 3.24 特殊模型的坑（M2 / humanv0 / kata9x9）
+### 3.24 特殊模型的陷阱（M2 / humanv0 / kata9x9）
 
 #### 3.24.1 50×50 的 DLC 需要大棋盘引擎
 
@@ -1010,7 +1010,7 @@ swap-Gather rope **6.1** → split-half + Q/K 权重置换 **9.0**（+48%，ORT 
   热点不集中——不是个别算子），全 fp16 ✓，注意力核心算子计数逐项相同
   （MatMul 66 / Softmax 33 / RmsNorm 66 / Transpose 232 全等）
 - **#1 剩余目标**：`/scores`（QKᵀ）单层 ours ~2950ms vs official ~470ms（6×），
-  ×33 层 ≈ 总差距 60%。**Wait 层** ours 8997 vs official 729ms（同步等待爆炸）
+  ×33 层约占总差距的 60%。**Wait 层**：ours 8997 ms vs official 729 ms（同步等待开销占比最高）
 - transpose 形态差异：官方每注意力 `qh/transpose` + `kh/transpose`（两个），
   本仓库只有 `qT/transpose`（一个）
 - 官方 CREATE（HTP 首次编译）31.9s vs 本仓库 103.6s（3.25×，与历史 runlist

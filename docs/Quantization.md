@@ -22,49 +22,15 @@
 | **DLC b28（完整图）** | `.dlc` + `.bin.gz` | 0.9076 | **180.60** |
 | **DLC b18（TF 直转）** | `.dlc` + `.bin.gz` | **1.0000** | **405.10** |
 
-**TF 直转是精度最高的路径**（见「三之二」），比 ONNX 中转高 0.18。
-
-### 0.2 端到端精度的正确口径（设备侧）
-
-**端到端 = 手机上跑出 policy → 与 float32 参考比对。** 链路必须包含设备 NPU，
-否则不叫端到端。
-
-| | 口径 | 能证明什么 | 不能证明什么 |
-| --- | --- | --- | --- |
-| **PC 侧对拍**（现状） | PC 上跑 ORT vs 引擎 `kata-raw-nn` | 切图/折叠/量化没引入误差 | 设备能否正确执行 |
-| **设备侧端到端**（应有） | 设备上跑引擎 → dump policy → vs ORT float32 | 转换 + HTP 执行整体正确 | — |
-
-**实测反例（2026-12-22，b28）**：PC 侧 `1.0000`，设备侧三个 tap 输出恒为量化
-零点、winrate 恒 0。同一份 dlc，两条链路结论完全相反。
-
-设备侧验证步骤（`scripts/validate_positions.py` 的 `--dumps` 就用设备转储）：
-
-```bash
-# 1) 设备上采集真实局面输入（root）
-export KATAGO_DUMP_INPUTS=/data/local/tmp/val
-./katago gtp -model m.bin.gz -config gtp.cfg < positions.gtp
-
-# 2) 同一批局面上跑 kata-raw-nn，拿引擎 policy
-./katago gtp -model m.bin.gz -config gtp.cfg < raw_nn.gtp > sweep.txt
-
-# 3) 拉回 PC，与 float32 ONNX 比对
-adb pull /data/local/tmp/val ./val_mid
-python scripts/validate_positions.py --dumps ./val_mid \
-    --sweep ./sweep.txt --onnx ./full.onnx --limit 60
-```
-
-这样 `meanCorr` 才是设备端到端精度。**报告精度时必须注明口径**，
-写「meanCorr 0.98（设备侧）」或「0.98（PC 侧）」，不能混。
-
----
+**TF 直转是精度最高的路径**（见「四」），比 ONNX 中转高 0.18。
 
 ## 零、从零开始：前置条件
 
-量化一条权重需要四样东西，缺一样都跑不通。
+量化一条权重需要四项前置条件，缺任一项都无法完成。
 
 ### 0.1 工具链
 
-### 0.1.1 工具链安装（有自动化脚本）
+#### 0.1.1 工具链安装（有自动化脚本）
 
 ```bash
 # 一键下载 QAIRT + 装 Python 量化器（默认 2.47.0，可指定版本）
@@ -180,7 +146,7 @@ build-win.bat          # 产出 build-win/katago.exe + zlib.dll
 
 #### 0.1.4 自建引擎的三个依赖（必须先装）
 
-`build-win.bat` 会自检并在缺失时报错，但**它不会帮你装**。
+`build-win.bat` 会自检并在缺失时报错，但**它不会代为安装**。
 
 **最省事的方式：跑依赖脚本**
 
@@ -213,7 +179,7 @@ bash scripts/setup-native-deps.sh --check  # 只检查现状
 
 | 方式 | 做法 |
 | --- | --- |
-| **A. vcpkg**（推荐，如果你已经有） | `vcpkg install protobuf:x64-windows`<br>然后 `set PROTOBUF_ROOT=%VCPKG_ROOT%\installed\x64-windows` |
+| **A. vcpkg**（推荐，若已有） | `vcpkg install protobuf:x64-windows`<br>然后 `set PROTOBUF_ROOT=%VCPKG_ROOT%\installed\x64-windows` |
 | **B. 源码编译** | 见下方命令，约 20 分钟 |
 | **C. 借现成的** | 从任何跑通 `build-win` 的机器上拷 `<repo>/../tools/protobuf/install` 整个目录 |
 
@@ -276,7 +242,41 @@ katago.exe dumponnx -model <模型>.bin.gz -out test.onnx -nn-x-len 19 -nn-y-len
 # TF3 还要检查：导出后 Gather 数应为 0（scripts/build_tf3_fp16.py 会自动检查）
 ```
 
-### 0.2 源模型
+### 0.2 端到端精度的正确口径（设备侧）
+
+**端到端 = 手机上跑出 policy → 与 float32 参考比对。** 链路必须包含设备 NPU，
+否则不叫端到端。
+
+| | 口径 | 能证明什么 | 不能证明什么 |
+| --- | --- | --- | --- |
+| **PC 侧对拍**（现状） | PC 上跑 ORT vs 引擎 `kata-raw-nn` | 切图/折叠/量化没引入误差 | 设备能否正确执行 |
+| **设备侧端到端**（应有） | 设备上跑引擎 → dump policy → vs ORT float32 | 转换 + HTP 执行整体正确 | — |
+
+**实测反例（2026-12-22，b28）**：PC 侧 `1.0000`，设备侧三个 tap 输出恒为量化
+零点、winrate 恒 0。同一份 dlc，两条链路结论完全相反。
+
+设备侧验证步骤（`scripts/validate_positions.py` 的 `--dumps` 就用设备转储）：
+
+```bash
+# 1) 设备上采集真实局面输入（root）
+export KATAGO_DUMP_INPUTS=/data/local/tmp/val
+./katago gtp -model m.bin.gz -config gtp.cfg < positions.gtp
+
+# 2) 同一批局面上跑 kata-raw-nn，拿引擎 policy
+./katago gtp -model m.bin.gz -config gtp.cfg < raw_nn.gtp > sweep.txt
+
+# 3) 拉回 PC，与 float32 ONNX 比对
+adb pull /data/local/tmp/val ./val_mid
+python scripts/validate_positions.py --dumps ./val_mid \
+    --sweep ./sweep.txt --onnx ./full.onnx --limit 60
+```
+
+这样 `meanCorr` 才是设备端到端精度。**报告精度时必须注明口径**，
+写「meanCorr 0.98（设备侧）」或「0.98（PC 侧）」，不能混。
+
+---
+
+### 0.3 源模型
 
 量化输入是**官方发布的模型文件**。本项目**不分发权重**，需要自己下载。
 
@@ -299,7 +299,7 @@ curl -L -o kata1-b20c256x2-s5303129600-d1228401921.bin.gz \
 ```
 
 下载到的是**完整权重**（`.bin.gz`，200-300 MB，含全部主干 + 头部权重）。
-这就是量化的输入 —— 不需要别的东西。
+这就是量化的全部输入。
 
 **TF3（transformer）也在官方站上**，同一条路径，只是名字不同：
 
@@ -324,13 +324,13 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 >
 > **bin.gz 的第一行不是完整模型名**（是架构描述，如
 > `b10c512h8nbt3tflrs-fson-silu-rsnh-swa`）。`build_tf3_fp16.py` 会优先
-> 从**文件名**推断完整名；如果文件名也不带 `kata1-` 前缀（比如你下载时
+> 从**文件名**推断完整名；如果文件名也不带 `kata1-` 前缀（例如下载时
 > 改了名），它会警告并提示用第二个参数指定。
 
 后续：**DLC 路径**用 `katago dumponnx` 把 `.bin.gz` 导出成 ONNX 再转；
 **tflite 路径**还需要对应的 `.tflite`（官方不发，要用 onnx2tf 从 ONNX 转）。
 
-### 0.3 目录结构
+### 0.4 目录结构
 
 ```
 <WORK>/
@@ -344,7 +344,7 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 └── out/                  产物目录
 ```
 
-### 0.4 环境变量
+### 0.5 环境变量
 
 | 变量 | 指向 | 用于 |
 | --- | --- | --- |
@@ -354,7 +354,7 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 | `CALIB_IL` | 校准列表文件 | `build_tap_sel16.py` / `build_full18.py` |
 | `BASE_ENC` | 基准编码 JSON | 同上 |
 
-### 0.5 三条量化路线选哪条
+### 0.6 三条量化路线选哪条
 
 | 路线 | 产物 | 适用 | 入口 |
 | --- | --- | --- | --- |
@@ -370,7 +370,7 @@ value 只有 3 个 logit，0.5 的误差就导致符号反转。11 种方案全�
 value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是工程问题。**
 完整对照表见 `Pitfalls.md` §3.22.1–3.22.4。
 
-### 0.6 端到端验证记录
+### 0.7 端到端验证记录
 
 本流程已在 Windows + SM8550（Android 17 / HTP）上完整跑通：
 
@@ -381,7 +381,7 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 | **TF3 b11c768** | 179 MB | 完整图 fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
 | **TF3 b10c512** | 80.6 MB | 完整图 fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
 
-其他模型（§7.4）：
+其他模型（§11）：
 
 | 模型 | 大小 | 路线 | 棋盘 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -389,7 +389,7 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 | `b18c384nbt-humanv0` | 29.2 MB | 完整图 int8 | 1–19 | 人谱权重，需 `humanSLProfile` |
 | `kata9x9-…-s6603587840-…` | 28.7 MB | 完整图 int8 | 1–19 | 9 路模型，按 19×19 构建 |
 
-tflite 路线（非高通平台 / LiteRT，精度为 60 局面 meanCorr，详见 §4.4）：
+tflite 路线（非高通平台 / LiteRT，精度为 60 局面 meanCorr，详见 §5.4）：
 
 | 模型 | 大小 | 路线 | meanCorr | top1 |
 | --- | --- | --- | --- | --- |
@@ -511,7 +511,7 @@ CPU 侧补 `bnRelu`。
 | 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)` |
 | 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | 折叠 mask 标量链；**保留** mask 乘并换成 `Mul(x, const 1.0)` |
 
-第 3 步的两个坑：
+第 3 步的两个陷阱：
 
 - **输出形状必须写死**。留 `None` 会让转换器的 layout 变换把通道维推成错的 48。
 - **节点必须按全图原始下标排序**。DFS 收集顺序是任意的，而转换器要求生产者先于消费者。
@@ -588,7 +588,7 @@ ACT_BW=8  python scripts/build_t8pc.py all     # 纯 int8
 # 4b) 基线 + 10 个 gpsum 张量升 16-bit
 python scripts/build_tap_sel16.py gpsum16 gpsum
 
-# 4c) HTP 离线缓存（必须！缺了设备端会输出全零，见 §2.10）
+# 4c) HTP 离线缓存（必须；缺了设备端会输出全零，见 §2.10）
 #     build_tap_sel16.py 已内置这一步，产物即最终的 i8c.dlc；
 #     若手工调用 qairt-quantizer，则量化后必须补跑：
 snpe-dlc-graph-prepare.exe \
@@ -797,7 +797,7 @@ python scripts/add_ginputw.py <full.onnx> stub.bin.gz stub_g.bin.gz
 qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
     --input_list input_list.txt ...（见 §2.4）
 
-# 10. HTP 离线缓存（必须！见 §2.10）
+# 10. HTP 离线缓存（必须；见 §2.10）
 snpe-dlc-graph-prepare.exe --input_dlc i8.dlc --output_dlc i8_htp.dlc \
     --htp_socs sm8550 \
     --set_output_layers PartitionedCall/OUTP1 \
@@ -834,9 +834,9 @@ grep "RuntimeListAdd" run.log      # 期望 RuntimeListAdd(3) -> OK
 
 ---
 
-## 三之二、TF 直转（精度最高的路径）
+## 四、TF 直转（精度最高的路径）
 
-### 为什么需要它
+### 4.1 为什么需要它
 
 `snpe-onnx-to-dlc`（ONNX 中转）的精度明显低于 `snpe-tensorflow-to-dlc`（TF 直转）：
 
@@ -850,7 +850,7 @@ grep "RuntimeListAdd" run.log      # 期望 RuntimeListAdd(3) -> OK
 **根因**：TF 的 Grappler 优化器做了大量算子融合（TF 路径 508 节点 / 67 Conv，
 ONNX 路径 767 节点 / 122 Conv），中间张量更少，量化误差更小。
 
-### 流程
+### 4.2 流程
 
 ```bash
 # 1. ONNX -> TF frozen graph
@@ -878,7 +878,7 @@ qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
 `spatial gembed mask`）。列序错了会报
 `populateInputTensorFromFiles failed for input tensor with name inputmask_0`。
 
-### `onnx_to_tf_pb.py` 解决的五的问题
+### 4.3 `onnx_to_tf_pb.py` 解决的五个问题
 
 | # | 问题 | 解法 |
 | --- | --- | --- |
@@ -888,7 +888,7 @@ qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
 | 4 | biasg 的 Conv 被 onnx2tf 命名成 `tf.nn.convolution_N`，引擎按 `conv1g` 识别 | 从 `Identity_1` 反向追到 Conv2D 并改名 |
 | 5 | frozen 产生 `Func/` 命名空间前缀，节点引用断裂 | 去掉前缀 |
 
-### 输出节点命名
+### 4.4 输出节点命名
 
 引擎按名字识别三个 tap：
 
@@ -901,7 +901,7 @@ qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
 `--out_node` 必须指向**实际计算节点**（Conv2D），不是 `Identity` 或
 `output/_24x` —— QAIRT 会把 `biasg` 的 Add 融进前面的 Conv2D，输出名取的是 Conv2D。
 
-### 环境要求
+### 4.5 环境要求
 
 | 组件 | 版本 | 用途 |
 | --- | --- | --- |
@@ -913,11 +913,11 @@ qairt-quantizer --input_dlc f32.dlc --output_dlc i8.dlc \
 
 ---
 
-## 四、tflite 产物
+## 五、tflite 产物
 
 统一流水线：`fold_norm → pool_rewrite → mask_const → onnx2tf → 量化 → 重排`。
 
-### 4.1 一键构建（唯一入口）
+### 5.1 一键构建（唯一入口）
 
 ```bash
 # b10 / b15 / b40 / b60：InputGlobal 是 rank4，不要 flatten
@@ -961,7 +961,7 @@ python scripts/build_tflite.py ... \
 | 6 | `reorder_tflite_outputs.py` | 输出顺序改成 `3,1,4,2,0` |
 | 7 | `make_stub.py` | 官方模型 → `.bin.gz` 存根（可选） |
 
-### 4.2 可复现性验证
+### 5.2 可复现性验证
 
 **从官方模型文件开始**（`go/newfolder/1/*.bin.gz` / `*.txt.gz`）→ `dumponnx`
 → `build_tflite.py`，产物与 `go/newfolder/3/` **逐字节一致**（md5 相同）：
@@ -1009,7 +1009,7 @@ python scripts/build_tflite.py ... \
 6. **不要加 `_experimental_disable_per_channel`**。保持 TF 默认即可，
    加了反而和 `3/` 的产物对不上。
 
-### 4.3 存根（.bin.gz）
+### 5.3 存根（.bin.gz）
 
 `make_stub.py` 从官方完整模型生成存根：保留头部 + `ginputw` + `trunk/norm`
 到 EOF，丢掉 ~93 MB 的 trunk 卷积块。
@@ -1025,7 +1025,7 @@ python scripts/make_stub.py --name=<完整模型名> <官方模型> <输出.bin.
   当时时间戳，脚本用 level 6 + `mtime=0` 保证可复现）。引擎只读解压后的
   内容，不影响加载。
 
-### 4.4 精度实测
+### 5.4 精度实测
 
 | 源模型 | 大小 | meanCorr | top1 | L1(TV) | 最差局面 | FC |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1038,7 +1038,7 @@ python scripts/make_stub.py --name=<完整模型名> <官方模型> <输出.bin.
 **b20 保留 1 个 `FULLY_CONNECTED`**：onnx2tf 自己把 `ginputw` 的 Gemm 转出来的，
 精度比手工转 Conv 高 0.026，速度不变。
 
-### b20 精度差距分布（60 局面）
+### 5.5 b20 精度差距分布（60 局面）
 
 | 手数 | meanCorr |
 | --- | --- |
@@ -1052,12 +1052,12 @@ python scripts/make_stub.py --name=<完整模型名> <官方模型> <输出.bin.
 
 ---
 
-## 五、mask 乘：既保精度又保速度的关键
+## 六、mask 乘：既保精度又保速度的关键
 
 图里有 114 个 `Mul(x, InputMask)`（mask 乘），数值上恒等于 1（19×19 满盘 mask 全 1），
-所以看起来可以随便删。**删了会同时毁掉精度和速度**，而换成合适的写法可以两者兼得。
+所以看起来可以随意删除。**删了会同时毁掉精度和速度**，而换成合适的写法可以两者兼得。
 
-### 三种写法，三种结果
+### 6.1 三种写法，三种结果
 
 | 版本 | mask 乘的写法 | meanCorr | top1 | L1(TV) | nnEval/s |
 | --- | --- | --- | --- | --- | --- |
@@ -1065,13 +1065,13 @@ python scripts/make_stub.py --name=<完整模型名> <官方模型> <输出.bin.
 | v4 | 保留 `Mul(x, InputMask[1,1,19,19])` | 0.9746 | 3/7 | — | 356.5 |
 | **v6** | **`Mul(x, const 1.0)`（逐张量常量）** | **0.9755** | 3/7 | **0.1106** | **420.6** |
 
-### 为什么删掉 mask 乘会毁精度
+### 6.2 为什么删掉 mask 乘会毁精度
 
 mask 乘的输出张量带**自己的 int8 编码**，也就是一个**量化/物化边界**。删掉后
 SNPE converter 会把 `Identity` 直接消除，把 mish 输出张量喂给后面的 Conv，
 mish 张量失去校准过的编码，HTP 把两者融合——融合路径精度明显更差。
 
-### 为什么换成逐张量常量乘就两全
+### 6.3 为什么换成逐张量常量乘就两全
 
 `Mul(x, const 1.0)` 同样产生一个量化边界（保住精度），但没有
 `[1,1,19,19]` 的 broadcast 开销（省下 16% 时间）。
@@ -1082,7 +1082,7 @@ new_nodes.append(helper.make_node("Mul", [other, "fold/one_c"], n.output,
                                   name=n.name + "/cmul"))
 ```
 
-### InputMask 输入仍然需要
+### 6.4 InputMask 输入仍然需要
 
 mask 乘换成常量乘后，`InputMask` 仍被 10 个 `Add(x, InputMask)`（gpmaskshift，
 图内归一化的偏置）引用，所以**不能**从图输入里删掉。
@@ -1092,7 +1092,7 @@ DLC 仍是 3 输入，顺序是 **`[InputSpatial, ginputresult, InputMask]`**
 
 ---
 
-## 六、混合精度：精度/速度连续可调
+## 七、混合精度：精度/速度连续可调
 
 16-bit 激活只给**前 N 个 trunk block**，可在精度与速度之间连续取舍。
 
@@ -1108,7 +1108,7 @@ DLC 仍是 3 输入，顺序是 **`[InputSpatial, ginputresult, InputMask]`**
 **误差主要在浅层累积**：只给后 3 块 16-bit 完全无效（0.9738），
 给前 5 块就 +0.8 个点，前 12 块达 0.9927。
 
-### 三个档位（按用途选）
+### 7.1 三个档位（按用途选）
 
 | 档位 | 配置 | meanCorr | nnEval/s | 适用 |
 | --- | --- | --- | --- | --- |
@@ -1129,16 +1129,16 @@ DLC 仍是 3 输入，顺序是 **`[InputSpatial, ginputresult, InputMask]`**
 
 ---
 
-## 七、gpsum16 固化（定案方案）
+## 八、gpsum16 固化（定案方案）
 
-### 原理
+### 8.1 原理
 
 `gpsum` 是 `AveragePool(19x19) * 361` 的输出（全局池化求和），量程极宽
 （block 11 达 [-97, 3079]），8-bit 步长 12.45。图内 `/361` 之后误差落在 0.0173，
 与 gpool 输出自身的 8-bit 步长（0.0345）同量级——gpsum 的量化噪声主导了 gpool 路径。
 升到 16-bit 后误差降到 6.7e-5（比 gpool 步长小 514 倍）。
 
-### 步骤
+### 8.2 步骤
 
 ```bash
 # 前置：基线必须已生成 encoding json
@@ -1157,7 +1157,7 @@ python scripts/build_tap_sel16.py gpsum16 gpsum
 **注意**：tap 的 RANGES override 会强制 `bitwidth=8`，所以**不能**用
 `gpsum,tap` 一起传——tap 升 16-bit 实测与 gpsum16 逐位相同。
 
-### 产物与指标（60 局面独立验证集，seed 99）
+### 8.3 产物与指标（60 局面独立验证集，seed 99）
 
 | 指标 | gpsum16 | v6 | 差异 |
 | --- | --- | --- | --- |
@@ -1172,12 +1172,12 @@ python scripts/build_tap_sel16.py gpsum16 gpsum
 
 ---
 
-## 七之二、从零量化流程（b28 为例，b18 同理）
+## 九、从零量化流程（b28 为例，b18 同理）
 
 **为什么只能走完整图、为什么不做 16-bit —— 论证在 `Pitfalls.md` §3.16 / §3.17，
 这里只写配方。** 结论：全 8-bit，60 校准局面。
 
-### 完整链路（原始权重 → 可部署 dlc）
+### 9.1 完整链路（原始权重 → 可部署 dlc）
 
 ```bash
 # 0) 原始 .bin.gz 解压（导出工具不吃 gzip）
@@ -1203,7 +1203,7 @@ qairt-quantizer --input_dlc b28_f32.dlc --output_dlc b28_i8.dlc \
   --use_per_channel_quantization --target_backend HTP \
   --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
 
-# 4) 查该模型的实际输出层名 —— 别照抄 b28 的（见 Pitfalls §3.19）
+# 4) 查该模型的实际输出层名（各模型不同，不可照搬 b28，见 Pitfalls §3.19）
 snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
 
 # 5) 按查到的名字写存根（9 字段元数据 + 第 9 行层名列表）
@@ -1214,7 +1214,7 @@ snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
 - 第 4 步必须做：b18 的 pass 层是 `linear_pass`，b28 是 `linear_pass2`，
   写错报 `error_code=204`（`Pitfalls §3.19`）。
 
-### 一键脚本
+### 9.2 一键脚本
 
 ```bash
 # b18 / b28 通用（全 8-bit）
@@ -1234,7 +1234,7 @@ python scripts/build_full18.py plain
 BASE_ENC=<encoding.json> python scripts/build_full18.py mix "value_head"
 ```
 
-### 可复现性验证
+### 9.3 可复现性验证
 
 **从官方 `.bin.gz` 开始**（gunzip → `dumponnx` → `build_full18.py`），
 与 `go/newfolder/3/` 逐字节对比：
@@ -1251,7 +1251,7 @@ BASE_ENC=<encoding.json> python scripts/build_full18.py mix "value_head"
 b18 在 26422936/28712536（92.0%），b28 在 73026380/77315744（94.5%），
 都在元数据区。
 
-### 三个容易踩的点
+### 9.4 三个容易踩的点
 
 1. **convnet 的 `dumponnx` 不要加 `-skip-scale8`**。
    b18/b28 的官方 `.bin.gz` 是 `scale8Applied=true`，加了会得到不同的图
@@ -1265,13 +1265,13 @@ b18 在 26422936/28712536（92.0%），b28 在 73026380/77315744（94.5%），
    从别的目录调用会报 `Netrun failure while generating activations!`。
    `build_full18.py` 现在会自动转成绝对路径。
 
-### 已有 ONNX 时的快捷方式
+### 9.5 已有 ONNX 时的快捷方式
 
 ```bash
 python scripts/build_b28full16.py plain      # 不带 subs 参数 = 全 8-bit
 ```
 
-### 精度指标（单局面 vs float ONNX，HTP）
+### 9.6 精度指标（单局面 vs float ONNX，HTP）
 
 | 方案 | policy | ownership | value | score | nnEvals/s |
 | --- | --- | --- | --- | --- | --- |
@@ -1280,14 +1280,14 @@ python scripts/build_b28full16.py plain      # 不带 subs 参数 = 全 8-bit
 16-bit 各方案的对照表在 `Pitfalls.md` §3.17（结论：ownership 能修到 0.72，
 但胜率掉 16%，不划算）。
 
-### 空盘截断问题
+### 9.7 空盘截断问题
 
 `OutputValue` 的编码上限 3.178 低于空盘实测的 3.240，8-bit 在空盘上会截断
 win logit。60 校准局面（含空盘/开局）把范围撑到覆盖空盘，
 但输出头范围实测仍不变 —— 因为校准集里的极端值没超过原有范围。
 详细分析见 `Pitfalls.md` §3.17 末。
 
-### 存根格式
+### 9.8 存根格式
 
 完整图用 9 字段元数据存根（第 5 行**不是** `trunk`），第 9 个 token 是 5 个
 输出**层名**（不是张量名）：
@@ -1309,14 +1309,14 @@ model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_
 
 ---
 
-## 七之三、TF3（transformer）走 fp16，不走 int8
+## 十、TF3（transformer）走 fp16，不走 int8
 
 TF3 是 transformer 架构（`kata1-tf3-b11c768`，11 block / 768 维），
 跟 convnet 的量化路径不同：**int8 精度不够，必须用 fp16**。
 
 原因与实测见 `Pitfalls.md` §3.22。这里只给配方。
 
-### 完整链路
+### 10.1 完整链路
 
 ```bash
 # 0) 前置：katago.exe 必须是 RoPE split-half 修复之后的构建
@@ -1337,7 +1337,7 @@ python scripts/build_tf3_fp16.py /path/to/kata1-tf3-b11c768-xxx.bin.gz
 5. 从 dlc 里查 5 个输出层名（自动去掉中间层 `linear_pass`，只留 `linear_pass2`）
 6. 写 8 字段存根
 
-### 可复现性验证
+### 10.2 可复现性验证
 
 **从官方 `.bin.gz` 开始**（gunzip → `dumponnx -transformer-nhwc true` →
 `build_tf3_fp16.py`），与 `katago-npu-android/build-tf3/` 逐字节对比：
@@ -1352,7 +1352,7 @@ dlc 的差异全部落在文件末尾的 `dlc.metadata` JSON（时间戳），
 
 存根是 `gzip(mtime=0)` 写的，所以 md5 能完全相同。
 
-### 存根格式（TF3 专用）
+### 10.3 存根格式（TF3 专用）
 
 ```
 kata1-tf3-b11c768-s12652M-d6659M
@@ -1366,16 +1366,16 @@ kata1-tf3-b11c768-s12652M-d6659M
 model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
 ```
 
-**两个坑**：
+**两个陷阱**：
 
 1. `modelVersion` 必须 `< 13`。`>= 13` 时引擎会去读 7 个 `postProcessParams`，
    而 9 字段存根只有 4 个通道数，报 `failed to parse varianceTimeMultiplier`。
    aki65 的存根写 `40017`，在我们的引擎上就是这样失败的。
 2. 字段顺序是 `numValue / numScore / numPolicy / numOwnership`。
    aki65 的存根是 `policy / value / score / ownership`（`2 3 6 1`），
-   顺序不同，**别照抄**。
+   顺序不同，**不可照搬**。
 
-### 实测（SM8550 / HTP，-v 60 -t 2）
+### 10.4 实测（SM8550 / HTP，-v 60 -t 2）
 
 | 版本 | Conv2d | nnEvals/s | policy corr | value |
 | --- | --- | --- | --- | --- |
@@ -1400,7 +1400,7 @@ int8 CPU : [-0.2664, 0.4439, -9.9441]   量化本身正确
 胜率对拍（r2 局面，300 访）：fp16 HTP `0.7013` vs CPU float `0.7017`，
 误差 **0.0004**。
 
-### 不要做的事
+### 10.5 不要做的事
 
 - **不要给 TF3 做 int8** —— 主干 corr 0.698，value 完全错乱（§3.22）
 - **不要用旧 `katago.exe`** —— 导出 swap-Gather，fp16 慢 5 倍
@@ -1409,12 +1409,12 @@ int8 CPU : [-0.2664, 0.4439, -9.9441]   量化本身正确
 
 ---
 
-## 七之四、其他模型：M2 / humanv0 / kata9x9
+## 十一、其他模型：M2 / humanv0 / kata9x9
 
 `go/newfolder/2/` 里除了 b18/b28/tf3，还有三个模型。它们和 b18/b28 同构
 （nbt 架构），但各有各的注意点。
 
-### 7.4.1 M2（b28c512nbt，50 路版）
+### 11.1 M2（b28c512nbt，50 路版）
 
 `M2-b28c512nbt-s40190750-d164645490.bin.gz`，内部名 `Model1-M2-…`（不是
 `kata1-` 开头）。28 块 / 512 通道，和 kata1-b28 同构。
@@ -1444,7 +1444,7 @@ Loaded neural net with nnXLen 50 nnYLen 50
     -nn-x-len 50 -nn-y-len 50
 
 # 2) 校准数据要 50×50：把 19×19 的 padding 到 50×50（居中，offset 15）
-#    见下面 7.4.4
+#    见下面 11.4
 
 # 3) 构建 DLC
 BOARD=50 CALIB_IL=<50x50 的 input_list> \
@@ -1457,7 +1457,7 @@ FULL_ONNX=m2_50.onnx OUT_DIR=out MODEL_NAME=M2-b28c512nbt-s40190750-d164645490 \
 **部署注意**：50×50 的图需要**大棋盘引擎**（`libkatago_large_boards.so`），
 标准版引擎的 `Board::MAX_LEN = 19` 会拒绝。
 
-### 7.4.2 humanv0（b18c384nbt-humanv0，人谱权重）
+### 11.2 humanv0（b18c384nbt-humanv0，人谱权重）
 
 `b18c384nbt-humanv0.bin.gz`，version 15 + `metaEncoderVersion = 1`。
 
@@ -1527,7 +1527,7 @@ OUT_DIR=out MODEL_NAME=b18c384nbt-humanv0 \
 
 **不要折掉 meta 编码器** —— 折掉就等于废掉元数据条件化，模型退化成普通 b18。
 
-### 7.4.3 kata9x9（9 路小棋盘）
+### 11.3 kata9x9（9 路小棋盘）
 
 `kata9x9-b18c384nbt-20231025.bin.gz`，version 12，18 块 / 384 通道。
 
@@ -1545,7 +1545,7 @@ FULL_ONNX=k9_19.onnx OUT_DIR=out MODEL_NAME=kata9x9-b18c384nbt-s6603587840-d2522
     python scripts/build_full18.py plain
 ```
 
-### 7.4.4 校准数据
+### 11.4 校准数据
 
 `calib/conv-19x19-60/` 只有 19×19 的三列（`mask spatial global`）。
 两个脚本按需生成：
@@ -1575,7 +1575,7 @@ python scripts/make_calib_meta.py \
 
 `input_list.txt` 的列顺序**不能换** —— 量化器按列顺序绑输入。
 
-### 7.4.5 三个模型的产物
+### 11.5 三个模型的产物
 
 | 模型 | dlc | 存根 | 输入 |
 | --- | --- | --- | --- |
@@ -1583,7 +1583,7 @@ python scripts/make_calib_meta.py \
 | `b18c384nbt-humanv0` | 29,211,424 | 128 | 4（含 InputMeta） |
 | `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
 
-### 7.4.6 引擎选择
+### 11.6 引擎选择
 
 | 棋盘 | 用哪个引擎 |
 | --- | --- |
@@ -1603,11 +1603,11 @@ M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全
 
 ---
 
-## 八、量化模型的三个适用边界
+## 十二、量化模型的三个适用边界
 
 固定形状 + 定范围量化必然会带来一些「这条模型只在这个范围里有效」的限制。
 
-### 8.1 小棋盘：不是量化的锅，缺一个配置项
+### 12.1 小棋盘：不是量化的锅，缺一个配置项
 
 `.dlc` / `.tflite` 是**固定 19×19 的图**（输入 `[1,22,19,19]`，内部 reshape 全是
 361）。而 GTP 默认 `nnXLen = boardXSize`，所以 `boardsize 13` 时引擎按 13×13=169
@@ -1627,7 +1627,7 @@ gtpForceMaxNNSize = true    # nnXLen/nnYLen 固定为 Board::MAX_LEN，小棋盘
 KataGo 用 spatial 的 mask（棋盘外的点置 0）表达棋盘大小，全局特征里**没有**
 棋盘尺寸字段，所以 19×19 的图服务小棋盘是设计内行为。
 
-### 8.2 超大棋盘：当前构建是编译期上限 19
+### 12.2 超大棋盘：当前构建是编译期上限 19
 
 `cpp/game/board.h` 的 `COMPILE_MAX_BOARD_LEN` 默认 19，`Board::MAX_LEN` 取它，
 `NNPos::MAX_BOARD_LEN` 和 `MAX_NN_POLICY_SIZE`（= 面积+1）都从它派生——**全部是
@@ -1663,7 +1663,7 @@ KataGo 用 spatial 的 mask（棋盘外的点置 0）表达棋盘大小，全局
 
 即：**任意 ≤19×19 共用一个模型**（padding 进 19×19），>19 才需要重编引擎+重导图。
 
-### 8.3 komi：tap-split 方案下不单独量化
+### 12.3 komi：tap-split 方案下不单独量化
 
 komi 是归一化输入：`rowGlobal[5] = selfKomi/20`（`fillRowV7`，version 40017 起用
 /20；V3-V6 用 /15），`selfKomi` 先 clamp 到 `±(棋盘面积+1)`。
@@ -1713,7 +1713,7 @@ komi 分辨率约 0.06 目，比输入侧的 0.5 目（半整数约束）小一�
 
 ---
 
-## 九、已验证无收益的方向（不要重试）
+## 十三、已验证无收益的方向（不要重试）
 
 | 方向 | 结果 |
 | --- | --- |
@@ -1735,7 +1735,7 @@ komi 分辨率约 0.06 目，比输入侧的 0.5 目（半整数约束）小一�
 
 ---
 
-## 十、部署
+## 十四、部署
 
 ```sh
 adb push <name>.tflite  /data/data/<pkg>/files/app/
@@ -1745,7 +1745,7 @@ adb shell su 0 chown <uid>:<uid> /data/data/<pkg>/files/app/<name>.*
 
 `-model` 指向 `.bin.gz`，引擎自动找同名的 `.tflite` 或 `.dlc`。
 
-### 已知限制
+### 14.1 已知限制
 
 - **只对 19×19 满盘有效**（mask_sum 折成了常量 361）
 - b40/b60 精度（0.9144/0.8835）低于 b20，大模型 int8 量化损失更大；

@@ -22,7 +22,7 @@ curl -sL -o eigen.tar.gz https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen
 tar -xzf eigen.tar.gz
 ```
 
-确认四件东西都在：
+确认四项依赖均已就绪：
 
 ```bash
 ls <TOOLS_DIR>/android-ndk-r27c/build/cmake/android.toolchain.cmake
@@ -72,22 +72,27 @@ scripts/build-android.sh
 缺失时从 QAIRT SDK 取，完整清单和官方下载入口见
 [`README.md` §运行库与官方来源](../README.md#运行库与官方来源)。
 
-### 历史上用过 LiteRT，已拆除
+### LiteRT 后端已移除
 
-本仓库早期用 Google LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），
-后彻底拆除，原因见 `cpp/neuralnet/litertbackend.h` 顶部注释：
+本仓库早期使用 Google LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），
+现已移除。移除原因与当前方案的可行性如下：
 
-1. **一个进程只能有一个 TFLite 运行时。** `libLiteRt.so` 自带 207 个全局 `TfLite*`，
-   与原生 `libtensorflowlite.so` 同进程必 segfault；bionic 不支持 `RTLD_DEEPBIND` 隔离。
-2. **LiteRT 的 dispatch/compiler 插件各有一个 ABI 坑**（2.2.0 引用
-   `android::base::MappedFile::Create`、2.3.2 引用 `android::BBinder::setTransactionCodeMap`），
-   在真机上直接崩。
+1. **一个进程只能加载一个 TFLite 运行时。** `libLiteRt.so` 通过 `DT_NEEDED` 链入，
+   自带 207 个全局 `TfLite*` 符号，与原生 `libtensorflowlite.so` 在同一进程内会发生
+   符号冲突并导致崩溃；bionic 不支持 `RTLD_DEEPBIND`，无法隔离。
+2. **dispatch/compiler 插件的 ABI 与当前 Android 不兼容。** 2.2.0 的
+   `libLiteRtCompilerPlugin_Qualcomm.so` 引用已被移除的
+   `android::base::MappedFile::Create`，2.3.2 引用旧设备缺失的
+   `android::BBinder::setTransactionCodeMap`，两者均加载失败。
+3. **当前方案无符号冲突风险。** `QnnTFLiteDelegate` 自行实现 `TfLiteDelegate` 接口，
+   未定义的 `TfLite*` 符号数为 0，耦合点只有 `TfLiteDelegate` 结构体的 ABI。
+   原生 TFLite 2.12.0 / 2.14.0 / 2.15.0 / 2.16.1 实测均可 `191/191` 全量委托，
+   单批次 0.851–0.869 ms（SM8550 / b20）。
 
-历史上用过 LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），已彻底拆除，
-原因见 `cpp/neuralnet/litertbackend.h` 顶部注释。`fetch-litert-sdk.sh` 已删除，
-git 历史中可回溯。
+`fetch-litert-sdk.sh` 及相关 CMake 分支已删除，可从 git 历史回溯；
+实现细节见 `cpp/neuralnet/litertbackend.{h,cpp}`。
 
-## 4. 踩过的坑
+## 4. 已知陷阱
 
 **`BYTE_ORDER` 未定义（必踩）**。bionic 的 `<endian.h>` 不像 glibc 那样定义 `BYTE_ORDER`，
 上游 `cpp/core/sha2.cpp:204` 直接 `#error`。arm64 与 x86_64 都是小端，已在 CMake 里钉死：

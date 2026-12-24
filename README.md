@@ -1,5 +1,14 @@
 # katago-npu-android
 
+[![upstream](https://img.shields.io/badge/upstream-KataGo%20v1.19.0-3f6b9f?style=flat-square&labelColor=2d3748)](https://github.com/lightvector/KataGo)
+[![license](https://img.shields.io/badge/license-MIT-2f9e44?style=flat-square&labelColor=2d3748)](LICENSE)
+[![platform](https://img.shields.io/badge/platform-android%20arm64--v8a-3ddc84?style=flat-square&labelColor=2d3748&logo=android&logoColor=1b1b1b)](docs/building.md)
+[![ndk](https://img.shields.io/badge/ndk-r27c-3f6b9f?style=flat-square&labelColor=2d3748)](docs/building.md)
+[![tflite](https://img.shields.io/badge/tflite%20%2F%20qnn-NPU-4c8bf5?style=flat-square&labelColor=2d3748)](cpp/neuralnet/litertbackend.cpp)
+[![snpe](https://img.shields.io/badge/snpe%20%2F%20htp-v68%20%E2%80%93%20v81-6b4fbb?style=flat-square&labelColor=2d3748)](cpp/neuralnet/snpebackend.cpp)
+[![eigen](https://img.shields.io/badge/eigen-CPU%20fallback-8a8a8a?style=flat-square&labelColor=2d3748)](cpp/neuralnet/hybridbackend.cpp)
+[![build](https://img.shields.io/badge/build-C%2B%2B%20%2F%20CMake-f34b7d?style=flat-square&labelColor=2d3748)](docs/building.md)
+
 在 Android 上跑 KataGo 的 NPU 引擎。一个 `libkatago.so` 同时读 `.tflite`（TFLite / QNN）和 `.dlc`（SNPE），
 缺加速文件时回落 Eigen CPU。以子进程 + GTP 的方式被 App 调用。
 
@@ -75,7 +84,7 @@ adb push <MODEL_NAME>.dlc <MODEL_NAME>.bin.gz /data/local/tmp/
 
 ## 构建
 
-需要 Android NDK r27c、CMake 3.22+、Ninja、Eigen 3.4.0。详见
+需要 Android NDK r27c、CMake 3.18.2+（实测 4.4.5）、Ninja、Eigen 3.4.0。详见
 [`docs/building.md`](docs/building.md)。
 
 ```bash
@@ -101,7 +110,7 @@ TFLite 与 QNN 运行库都是运行期 `dlopen` 的，不参与编译。
 
 ## 运行库与官方来源
 
-分构建期和运行期两件事，别混。
+构建期与运行期是两类不同的依赖，需分别处理。
 
 ### 构建期（本仓库脚本已覆盖）
 
@@ -113,18 +122,17 @@ TFLite 与 QNN 运行库都是运行期 `dlopen` 的，不参与编译。
 TFLite 与 QNN 运行库**不在构建期引入**——后端通过 `dlopen` 在运行期加载，
 CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 
-> 历史上本仓库用过 Google LiteRT（`libLiteRt.so` + dispatch 库），后已彻底拆除：
-> 一个进程只能有一个 TFLite 运行时，`libLiteRt.so` 自带 207 个全局 `TfLite*`，
-> 与原生 `libtensorflowlite.so` 同进程必 segfault（bionic 不支持 `RTLD_DEEPBIND` 隔离）。
-> 详见 `cpp/neuralnet/litertbackend.h` 顶部注释。LiteRT 本身是 Apache-2.0，
-> 可从 [`google-ai-edge/litert`](https://github.com/google-ai-edge/litert) 的 release 取，
-> 但本仓库不再使用。
+> **LiteRT 后端已移除。** 一个进程只能加载一个 TFLite 运行时；`libLiteRt.so` 通过
+> `DT_NEEDED` 链入，自带 207 个全局 `TfLite*` 符号，再 `dlopen` 原生
+> `libtensorflowlite.so` 会发生符号冲突并导致崩溃。bionic 不支持 `RTLD_DEEPBIND`，
+> 无法隔离，故改用原生 TensorFlow Lite。完整论证见
+> [`docs/building.md`](docs/building.md) §3。
 
 ### 运行期（不进仓库，发布 release 时合并进构建产物）
 
 运行库分两类：**高通专有**（设备通常预装）和 **Google / 开源**（需自行获取部署）。
 
-**高通专有库——手机上通常已预装，不需要下载任何东西。** 引擎在运行时按 SoC 自动挑对应的 Stub：
+**高通专有库——手机上通常已预装，不需要下载任何额外组件。** 引擎在运行时按 SoC 自动选择对应的 Stub：
 
 | 库 | 作用 | 设备上的位置 |
 | --- | --- | --- |
@@ -221,7 +229,7 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 | --- | --- |
 | `README.md`（本文） | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
 | [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（9 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
-| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、量化踩坑（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五坑等）、实测无收益的方向 |
+| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **陷阱与经验**：部署陷阱、测试口径误区、量化陷阱（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五个陷阱等）、实测无收益的方向 |
 | [`docs/architecture.md`](docs/architecture.md) | 引擎与被测 App 的进程/后端架构 |
 | [`docs/building.md`](docs/building.md) | **本项目构建指南**（Windows 主机 + NDK 交叉编译，从工具链安装到产物验证） |
 | [`docs/NetworkArchitectures.md`](docs/NetworkArchitectures.md) | 各 b* 网络架构 |

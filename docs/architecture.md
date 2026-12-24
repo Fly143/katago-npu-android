@@ -7,14 +7,14 @@
 
 | | 子进程（本方案） | 同进程 JNI |
 | --- | --- | --- |
-| 引擎崩溃 | 只死子进程，UI 不受影响 | 整个 App 挂 |
+| 引擎崩溃 | 仅子进程退出，UI 不受影响 | 整个 App 崩溃 |
 | 调试 | 直接 `read_file` 读管道里的 GTP 原文 | 要 logcat 捞 |
 | 内存 | 引擎 OOM 不拖垮 UI | 共用一个堆 |
 | 热路径开销 | 每次 eval 0 次跨边界（都在管道另一头） | 每次 eval 4 次 JNI 往返 |
 | 部署 | 引擎换个文件即可，不必重编 App | 引擎是 App 的一部分 |
 
 代价：Kotlin 侧要写一个进程管理 + GTP 客户端；数据不能靠对象传递，只能走文本。
-换来的是崩溃隔离和可调试性——对围棋引擎这种长时间跑重计算的东西，这个交换值得。
+换来的是崩溃隔离和可调试性。对围棋引擎这类长时间运行重计算的场景，这一取舍是值得的。
 
 产物是 PIE 可执行文件，改名 `libkatago.so` 放进 `lib/arm64-v8a/`：
 Android 只允许从 APK 的 lib 目录加载 native 代码，用这个名字既满足约束，
@@ -44,7 +44,7 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
 
 ## 模型分派规则
 
-`detectBackend()` 是唯一的判定点，别的文件不许复制这个顺序：
+`detectBackend()` 是唯一的判定点，其他文件不得复制该顺序：
 
 1. **`.bin.gz` 且解压后是有效 float32 真权重** → Eigen
 2. 同名 `.dlc` 存在 → SNPE
@@ -59,7 +59,7 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
 ## 为什么后端走 dlopen + C API 而不是静态链接
 
 TFLite 后端通过 `dlopen` 加载原生 `libtensorflowlite.so`，用 `dlsym` 取 TFLite C API
-（`TfLiteInterpreter_*` / `TfLiteTensor_*` 等）建解释器，再挂 `libQnnTFLiteDelegate.so`
+（`TfLiteInterpreter_*` / `TfLiteTensor_*` 等）建解释器，再绑定 `libQnnTFLiteDelegate.so`
 做 NPU 加速。SNPE 后端同理（`dlopen libSNPE.so` + `dlsym Snpe_*`）。
 
 | | 静态链接 TFLite | dlopen + C API |
@@ -73,10 +73,9 @@ TFLite 后端通过 `dlopen` 加载原生 `libtensorflowlite.so`，用 `dlsym` �
 代价是自己写 buffer 管理和 pack 逻辑——那部分本来也要写，因为后端的职责就是把
 上游 1094 浮点布局翻译成加速器能吃的形状。
 
-**历史上用过 LiteRT（`libLiteRt.so` + `libLiteRtDispatch_Qualcomm.so`），已彻底拆除。**
-一个进程里只能有一个 TFLite 运行时：`libLiteRt.so` 自带 207 个全局 `TfLite*`，
-与原生 `libtensorflowlite.so` 同进程必 segfault；bionic 不支持 `RTLD_DEEPBIND` 隔离。
-详见 `cpp/neuralnet/litertbackend.h` 顶部注释。
+**LiteRT 后端已移除**：`libLiteRt.so` 自带 207 个全局 `TfLite*`，与原生
+`libtensorflowlite.so` 无法在同一进程共存，因此只能走 dlopen + C API。
+完整论证见 [`building.md`](building.md) §3。
 
 产物 `ELF 64-bit LSB pie executable, ARM aarch64, for Android 33`，
 `DT_NEEDED` 只含 `libz/libm/libdl/libc`——TFLite 与 SNPE 运行库全部运行期加载。
@@ -109,8 +108,8 @@ KataDroid 的张量**接口**是 FLOAT32、内核 FP16；我们要的是全 int8
 全部交给上游调用方——和 Eigen 后端的行为一致。后端只负责把加速器吐出的原始
 logits 摆到 1094 布局的正确位置。
 
-漏掉对称性不会产生崩溃，只会走出完全对称的错误棋——所以这块必须对着
-`testbackendreference` 交叉验证，不能只看「跑起来了」。
+漏掉对称性不会产生崩溃，只会走出完全对称的错误着法——所以这块必须对着
+`testbackendreference` 交叉验证，不能只看「能否运行」。
 
 ## 目录
 

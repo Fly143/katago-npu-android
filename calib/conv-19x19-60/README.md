@@ -43,7 +43,7 @@ export KATAGO_DUMP_INPUTS=<dir>
 ```
 
 ⚠️ **`_0000` 是预热 eval，恒为空盘**，与请求的局面无关。要拿真实局面的输入，
-得取 `_0001` 或更后面的编号。这是采集时踩过的坑。
+得取 `_0001` 或更后面的编号。这是采集时遇到的陷阱。
 
 这批局面是在 b28 上 dump 的，但**盘面输入本身不含模型信息**，所以换模型不影响。
 
@@ -82,6 +82,6 @@ qairt-quantizer \
 
 ## 相关
 
-- `docs/Quantization.md` §七之二：b28 完整图配方
+- `docs/Quantization.md` §九：b28 完整图配方
 - `docs/Pitfalls.md` §3.16 / §3.17：HTP 大输出恒零、ownership 的 int8 精度问题
 - `scripts/build_b28full16.py`：一键复现 b28

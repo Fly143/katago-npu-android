@@ -10,25 +10,15 @@
 #include <string>
 #include <vector>
 
-// 这个后端以前是「LiteRT C API + libLiteRtDispatch_Qualcomm.so」。现在改成
-// 「原生 TensorFlow Lite（libtensorflowlite.so）+ libQnnTFLiteDelegate.so」，
-// 与 BadukAI / 阿Q 同构。宏名沿用 USE_LITERT_BACKEND，它只用于选中本文件。
+// 这个后端现在走「原生 TensorFlow Lite（libtensorflowlite.so）
+// + libQnnTFLiteDelegate.so」，与 BadukAI / 阿Q 同构。宏名 USE_LITERT_BACKEND
+// 只用于选中本文件。
 //
-// 为什么彻底不用 LiteRT：
-//   1. 一个进程里只能有一个 TFLite 运行时。libLiteRt.so 是 DT_NEEDED 链进来的、
-//      自带 207 个全局 TfLite*，再 dlopen 一份原生 libtensorflowlite.so 就会
-//      符号互相打岔 → segfault；bionic 不支持 RTLD_DEEPBIND，无法隔离。
-//   2. LiteRT 的 dispatch/compiler 插件各有一个 ABI 坑，两个版本都在这台机器上
-//      加载失败并把引擎带崩：2.2.0 的 libLiteRtCompilerPlugin_Qualcomm.so 引用
-//      新版 Android 已移除的 android::base::MappedFile::Create；2.3.2 的引用
-//      android::BBinder::setTransactionCodeMap（旧设备上没有）。
-//   3. QnnTFLiteDelegate 自己实现 TfLiteDelegate 接口，不 import 任何 TFLite
-//      符号（未定义 TfLite* 符号数 = 0），所以耦合点只有 TfLiteDelegate 结构体
-//      ABI。原生 TFLite 2.12.0 / 2.14.0 / 2.15.0 / 2.16.1 实测都能 191/191
-//      全量委托、0.851-0.869 ms/次（SM8550 / 20b）。
+// LiteRT 后端已移除：它与原生 libtensorflowlite.so 无法在同一进程共存
+// （符号冲突 + 插件 ABI 不兼容）。完整论证见 docs/building.md §3。
 //
-// 所以只 dlopen 原生 libtensorflowlite.so 拿 TFLite C API，建 interpreter 时挂
-// QNN delegate。库全部运行时加载，编译期零外部依赖。
+// 只 dlopen 原生 libtensorflowlite.so 取 TFLite C API，建 interpreter 时绑定
+// QNN delegate。库全部运行期加载，编译期零外部依赖。
 
 namespace NeuralNetLiteRT {
 
