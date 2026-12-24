@@ -24,6 +24,9 @@ the original upstream README is kept at [`docs/upstream/README.md`](docs/upstrea
 - [Status](#status)
 - [Architecture](#architecture)
 - [Source layout](#source-layout)
+- [Download quantized weights](#download-quantized-weights)
+  - [DLC route (Qualcomm HTP / SNPE)](#dlc-route-qualcomm-htp--snpe)
+  - [tflite route (QNN delegate, non-Qualcomm platforms)](#tflite-route-qnn-delegate-non-qualcomm-platforms)
 - [Quick start](#quick-start)
 - [Building](#building)
 - [Relationship to upstream](#relationship-to-upstream)
@@ -86,6 +89,37 @@ in-process JNI is in [`docs/architecture.en.md`](docs/architecture.en.md).
 | `docs/` | Design and build documentation |
 | `docs/upstream/` | Upstream original documentation snapshots |
 | `scripts/` | Cross-compilation, model conversion/quantization, calibration collection, and on-device verification scripts (the quantization chain is in the "Script list" of [`docs/Quantization.en.md`](docs/Quantization.en.md)) |
+
+## Download quantized weights
+
+If you don't want to quantize from scratch, download from [release `models-v1.19.0`](https://github.com/Fly143/katago-npu-android/releases/tag/models-v1.19.0).
+
+`.bin.gz` is the stub (metadata) and **must sit in the same directory as the same-named `.dlc` or `.tflite`**; the engine picks the backend by matching name.
+
+### DLC route (Qualcomm HTP / SNPE)
+
+| Model | Stub | Accelerator | Size | Board | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 27.4 MB | 1–19 | primary model |
+| **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 73.7 MB | 1–19 | stronger, ~2× slower |
+| **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | needs the large-board engine |
+| **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | human-profile weights; needs `humanSLProfile` |
+| **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 27.4 MB | 1–19 | 9×9 only, built for 19×19 |
+
+### tflite route (QNN delegate, non-Qualcomm platforms)
+
+| Model | Stub | Accelerator | Size |
+| --- | --- | --- | --- |
+| **b10** | [`kata1-b10c128-s1141046784-d204142634.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b10c128-s1141046784-d204142634.bin.gz) | [`kata1-b10c128-s1141046784-d204142634.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b10c128-s1141046784-d204142634.tflite) | 3.0 MB |
+| **b15** | [`kata1-b15c192-s1672170752-d466197061.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b15c192-s1672170752-d466197061.bin.gz) | [`kata1-b15c192-s1672170752-d466197061.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b15c192-s1672170752-d466197061.tflite) | 9.7 MB |
+| **b20** | [`kata1-b20c256x2-s5303129600-d1228401921.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b20c256x2-s5303129600-d1228401921.bin.gz) | [`kata1-b20c256x2-s5303129600-d1228401921.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b20c256x2-s5303129600-d1228401921.tflite) | 22.7 MB |
+| **b40** | [`kata1-b40c256-s12860905472-d3197353276.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b40c256-s12860905472-d3197353276.bin.gz) | [`kata1-b40c256-s12860905472-d3197353276.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b40c256-s12860905472-d3197353276.tflite) | 45.1 MB |
+| **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
+
+> **Other weights**: special weights beyond b18/b28 (TF3 transformers, human-game models, etc.) are not in this release —
+> see [katagotraining.org/extra_networks](https://katagotraining.org/extra_networks/).
+
+> Requires SNPE 2.51 (the 27 MB `libSNPE.so`). 2.39 reports `SNPE: DlContainer_OpenBuffer -> FAIL`.
 
 ## Quick start
 
