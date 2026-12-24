@@ -31,7 +31,8 @@
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.19.0 在
 `arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
-HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符号齐全，
+HYBRID 构建（`arm64-v8a`）通过，产物 8.1 MB（`llvm-strip` 后；保留调试符号的
+`katago` 约 90 MB，仅用于崩溃反查），三个后端符号齐全，
 `DT_NEEDED` 只含 `libz/libm/libdl/libc`（TFLite 与 SNPE 均运行期 dlopen，不链接）。
 SNPE 后端端到端已在真机验证（见阶段 3 与下文各节）。
 
