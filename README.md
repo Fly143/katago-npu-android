@@ -1,5 +1,7 @@
 # katago-npu-android
 
+> **语言：** 简体中文 · [English](README.en.md)
+
 [![upstream](https://img.shields.io/badge/upstream-KataGo%20v1.19.0-3f6b9f?style=flat-square&labelColor=2d3748)](https://github.com/lightvector/KataGo)
 [![license](https://img.shields.io/badge/license-MIT-2f9e44?style=flat-square&labelColor=2d3748)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-android%20arm64--v8a-3ddc84?style=flat-square&labelColor=2d3748&logo=android&logoColor=1b1b1b)](docs/building.md)
@@ -14,6 +16,23 @@
 
 基于 [KataGo](https://github.com/lightvector/KataGo) **v1.19.0**（MIT）。完整上游历史已保留，
 `upstream` remote 可随时合并；上游原始 README 存于 [`docs/upstream/README.md`](docs/upstream/README.md)。
+
+## 目录
+
+- [状态](#状态)
+- [架构](#架构)
+- [源码布局](#源码布局)
+- [快速开始](#快速开始)
+- [构建](#构建)
+- [与上游的关系](#与上游的关系)
+- [运行库与官方来源](#运行库与官方来源)
+  - [构建期（本仓库脚本已覆盖）](#构建期本仓库脚本已覆盖)
+  - [运行期（不进仓库，发布 release 时合并进构建产物）](#运行期不进仓库发布-release-时合并进构建产物)
+  - [设备缺失时怎么补](#设备缺失时怎么补)
+- [集成方需要自己负责的部分（本仓库只提供引擎）](#集成方需要自己负责的部分本仓库只提供引擎)
+- [许可](#许可)
+- [硬件](#硬件)
+- [文档索引](#文档索引)
 
 ## 状态
 
@@ -51,7 +70,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 三个后端同时编进一个二进制，按模型文件形态在运行时选择。选子进程而非同进程 JNI 的理由见
 [`docs/architecture.md`](docs/architecture.md)。
 
-## 目录
+## 源码布局
 
 | 路径 | 说明 |
 | --- | --- |
@@ -117,8 +136,13 @@ TFLite 与 QNN 运行库都是运行期 `dlopen` 的，不参与编译。
 
 | 组件 | 用途 | 许可 | 来源 |
 | --- | --- | --- | --- |
-| Android NDK r27c | 交叉编译 | 专有 | 自行安装 |
-| Eigen 3.4.0 | Eigen（纯 CPU）后端 | MPL2 | 自行安装 |
+| Android NDK r27c | 交叉编译 | 专有 | [下载页](https://developer.android.com/ndk/downloads)<br>直链：`https://dl.google.com/android/repository/android-ndk-r27c-windows.zip` |
+| Eigen 3.4.0 | 纯 CPU 后端（线性代数库） | MPL2 | [下载](https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz) |
+
+> **Eigen 不是推理引擎**，是一个 C++ 线性代数模板库（矩阵/向量运算）。KataGo 的
+> `USE_BACKEND=EIGEN` 用它做 CPU 上的矩阵乘法来跑网络推理，是没有任何加速器
+> 文件时的回退路径。速度远低于 NPU，但零外部运行库依赖、header-only（只需头文件，
+> 不需要编译链接）。详细安装步骤见 [`docs/building.md`](docs/building.md) §1。
 
 TFLite 与 QNN 运行库**不在构建期引入**——后端通过 `dlopen` 在运行期加载，
 CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
@@ -228,16 +252,16 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 
 | 文档 | 内容 |
 | --- | --- |
-| `README.md`（本文） | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
-| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（9 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
-| [`docs/Pitfalls.md`](docs/Pitfalls.md) | **陷阱与经验**：部署陷阱、测试口径误区、量化陷阱（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五个陷阱等）、实测无收益的方向 |
-| [`docs/architecture.md`](docs/architecture.md) | 引擎与被测 App 的进程/后端架构 |
-| [`docs/building.md`](docs/building.md) | **本项目构建指南**（Windows 主机 + NDK 交叉编译，从工具链安装到产物验证） |
+| `README.md`（本文）· [`README.en.md`](README.en.md) | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
+| [`docs/Quantization.md`](docs/Quantization.md) · [`docs/Quantization.en.md`](docs/Quantization.en.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（9 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
+| [`docs/Pitfalls.md`](docs/Pitfalls.md) · [`docs/Pitfalls.en.md`](docs/Pitfalls.en.md) | **陷阱与经验**：部署陷阱、测试口径误区、量化陷阱（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五个陷阱等）、实测无收益的方向 |
+| [`docs/architecture.md`](docs/architecture.md) · [`docs/architecture.en.md`](docs/architecture.en.md) | 引擎与被测 App 的进程/后端架构 |
+| [`docs/building.md`](docs/building.md) · [`docs/building.en.md`](docs/building.en.md) | **本项目构建指南**（Windows 主机 + NDK 交叉编译，从工具链安装到产物验证） |
 | [`docs/NetworkArchitectures.md`](docs/NetworkArchitectures.md) | 各 b* 网络架构 |
 | [`docs/ONNX_Model_Files.md`](docs/ONNX_Model_Files.md) | ONNX 模型文件契约 |
 | [`docs/Analysis_Engine.md`](docs/Analysis_Engine.md) | 分析引擎 |
 | [`docs/GTP_Extensions.md`](docs/GTP_Extensions.md) | GTP 扩展命令 |
-| [`calib/conv-19x19-60/README.md`](calib/conv-19x19-60/README.md) | 19×19 真实局面校准集（60 局）的采集与用途 |
+| [`calib/conv-19x19-60/README.md`](calib/conv-19x19-60/README.md) · [`...README.en.md`](calib/conv-19x19-60/README.en.md) | 19×19 真实局面校准集（60 局）的采集与用途 |
 
 **上游文档**（原样保留，非本项目维护）：
 
