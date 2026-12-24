@@ -27,7 +27,7 @@
 - [源码布局](#源码布局)
 - [下载量化权重](#下载量化权重)
   - [DLC 路线（Qualcomm HTP / SNPE）](#dlc-路线qualcomm-htp--snpe)
-  - [tflite 路线（QNN delegate，非高通平台）](#tflite-路线qnn-delegate非高通平台)
+  - [tflite 路线](#tflite-路线)
 - [快速开始](#快速开始)
 - [构建](#构建)
 - [与上游的关系](#与上游的关系)
@@ -106,7 +106,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 | **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 76.9 MB | 1–19 | fp16，transformer，快 |
 | **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 170.7 MB | 1–19 | fp16，transformer，更强 |
 
-### tflite 路线（QNN delegate，非高通平台）
+### tflite 路线
 
 | 模型 | 存根 | 加速文件 | 大小 |
 | --- | --- | --- | --- |

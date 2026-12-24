@@ -458,7 +458,7 @@ curl -L -o kata1-tf3-b11c768-s12652M-d6659M.bin.gz \
 | **完整图 int8** | `.dlc`，head 在图内 | **convnet 推荐**（b18/b28/b20/b40/b60） | `scripts/build_b28full16.py` |
 | **完整图 fp16** | `.dlc`，head 在图内 | **transformer 必用**（TF3） | `scripts/build_tf3_fp16.py` |
 | tap-split | `.dlc`，head 在 CPU | 需要更小图 / 自定义头 | `scripts/build_t8pc.py` + `build_tap_sel16.py` |
-| tflite | `.tflite` | 非高通平台 / LiteRT | `scripts/build_tflite.py` |
+| tflite | `.tflite` | TFLite（任意平台；QNN 加速需高通） | `scripts/build_tflite.py` |
 
 **TF3 为什么不能走 int8**：换新引擎后 int8 其实更快（41.37 vs fp16 32.40），
 但精度救不回来 —— 主干 11 层误差线性累积（每层 0.5% → 最终 0.717），
@@ -486,7 +486,7 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 | `b18c384nbt-humanv0` | 29.2 MB | 完整图 int8 | 1–19 | 人谱权重，需 `humanSLProfile` |
 | `kata9x9-…-s6603587840-…` | 28.7 MB | 完整图 int8 | 1–19 | 9 路模型，按 19×19 构建 |
 
-tflite 路线（非高通平台 / LiteRT，精度为 60 局面 meanCorr，详见 §5.4）：
+tflite 路线（精度为 60 局面 meanCorr，详见 §5.4）：
 
 | 模型 | 大小 | 路线 | meanCorr | top1 |
 | --- | --- | --- | --- | --- |

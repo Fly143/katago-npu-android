@@ -505,8 +505,7 @@ Other models (§11):
 | `b18c384nbt-humanv0` | 29.2 MB | Full graph int8 | 1–19 | Human-profile weights; needs `humanSLProfile` |
 | `kata9x9-…-s6603587840-…` | 28.7 MB | Full graph int8 | 1–19 | 9×9 model, built for 19×19 |
 
-tflite route (non-Qualcomm platforms / LiteRT; precision is 60-position meanCorr,
-see §5.4):
+tflite route (precision is 60-position meanCorr, see §5.4):
 
 | Model | Size | Route | meanCorr | top1 |
 | --- | --- | --- | --- | --- |

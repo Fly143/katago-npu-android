@@ -29,7 +29,7 @@ the original upstream README is kept at [`docs/upstream/README.md`](docs/upstrea
 - [Source layout](#source-layout)
 - [Download quantized weights](#download-quantized-weights)
   - [DLC route (Qualcomm HTP / SNPE)](#dlc-route-qualcomm-htp--snpe)
-  - [tflite route (QNN delegate, non-Qualcomm platforms)](#tflite-route-qnn-delegate-non-qualcomm-platforms)
+  - [tflite route](#tflite-route)
 - [Quick start](#quick-start)
 - [Building](#building)
 - [Relationship to upstream](#relationship-to-upstream)
@@ -111,7 +111,7 @@ If you don't want to quantize from scratch, download from [release `models-v1.19
 | **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 76.9 MB | 1–19 | fp16, transformer, fast |
 | **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/models-v1.19.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 170.7 MB | 1–19 | fp16, transformer, stronger |
 
-### tflite route (QNN delegate, non-Qualcomm platforms)
+### tflite route
 
 | Model | Stub | Accelerator | Size |
 | --- | --- | --- | --- |
