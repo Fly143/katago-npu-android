@@ -3,12 +3,12 @@
 在 Android 上跑 KataGo 的 NPU 引擎。一个 `libkatago.so` 同时读 `.tflite`（TFLite / QNN）和 `.dlc`（SNPE），
 缺加速文件时回落 Eigen CPU。以子进程 + GTP 的方式被 App 调用。
 
-基于 [KataGo](https://github.com/lightvector/KataGo) **v1.18.2**（MIT）。完整上游历史已保留，
+基于 [KataGo](https://github.com/lightvector/KataGo) **v1.19.0**（MIT）。完整上游历史已保留，
 `upstream` remote 可随时合并；上游原始 README 存于 [`docs/upstream/README.md`](docs/upstream/README.md)。
 
 ## 状态
 
-**真机可用。** 当前仓库 = 上游 v1.18.2 完整快照 + LiteRT/QNN、SNPE、Eigen 三后端，
+**真机可用。** 当前仓库 = 上游 v1.19.0 完整快照 + LiteRT/QNN、SNPE、Eigen 三后端，
 小米 13 Pro（SM8550）实测通过。
 
 | 阶段 | 内容 | 状态 |
@@ -17,10 +17,10 @@
 | 1 | CPU 版（Eigen）交叉编译 | 完成（arm64-v8a） |
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通 |
 | 3 | SNPE 后端（`.dlc`，HTP v73） | 完成，真机实测跑通（5 输出齐全、reuse 健康、连跑零崩溃） |
-| 4 | 性能调优 | 完成（SM8550 实测 942 nnEval/s） |
-| 5 | 模型转换流水线 | 已跑通（见 `docs/Quantization.md`） |
+| 4 | 性能调优 | 完成（真机实测） |
+| 5 | 模型转换流水线（b18/b28 完整图、TF3 fp16、`.tflite`） | 已跑通；存根格式见 [`docs/Quantization.md`](docs/Quantization.md) 的「存根格式」一节 |
 
-已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.18.2 在
+已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.19.0 在
 `arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
 HYBRID 构建（`arm64-v8a`）132/132 通过，产物 94.5 MB，三个后端符号齐全，
 `DT_NEEDED` 只含 `libz/libm/libdl/libc`（TFLite 与 SNPE 均运行期 dlopen，不链接）。
@@ -94,7 +94,7 @@ TFLite 与 QNN 运行库都是运行期 `dlopen` 的，不参与编译。
 ## 与上游的关系
 
 - 上游：[`lightvector/KataGo`](https://github.com/lightvector/KataGo)，MIT
-- 基线：`v1.18.2` = `fd0723fdbc0e9d82cf269c9630af8c27c57c07c4`
+- 基线：`v1.19.0` = `c246917335c8537714dcbf5b07a833d1a4552c4f`
 - 策略：上游代码尽量不改。改动集中在新增文件与 `cpp/CMakeLists.txt` 的 `HYBRID` 分支，合并上游时冲突面小。
 - 已修改的上游文件：`cpp/CMakeLists.txt`（新增 `HYBRID` 后端分支）、`README.md`（本文件）。
   其余均为新增文件。
@@ -215,16 +215,28 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 
 ## 文档索引
 
-本仓库文档已按主题拆分：
+**本项目文档**（按主题拆分）：
 
 | 文档 | 内容 |
 | --- | --- |
 | `README.md`（本文） | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
-| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、`.dlc`/`.tflite` 产出、精度与速度实测 |
+| [`docs/Quantization.md`](docs/Quantization.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（9 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
 | [`docs/Pitfalls.md`](docs/Pitfalls.md) | **踩坑与经验**：部署陷阱、测试口径误区、量化踩坑（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五坑等）、实测无收益的方向 |
 | [`docs/architecture.md`](docs/architecture.md) | 引擎与被测 App 的进程/后端架构 |
-| [`docs/building.md`](docs/building.md) | 构建细节 |
+| [`docs/building.md`](docs/building.md) | **本项目构建指南**（Windows 主机 + NDK 交叉编译，从工具链安装到产物验证） |
 | [`docs/NetworkArchitectures.md`](docs/NetworkArchitectures.md) | 各 b* 网络架构 |
 | [`docs/ONNX_Model_Files.md`](docs/ONNX_Model_Files.md) | ONNX 模型文件契约 |
 | [`docs/Analysis_Engine.md`](docs/Analysis_Engine.md) | 分析引擎 |
 | [`docs/GTP_Extensions.md`](docs/GTP_Extensions.md) | GTP 扩展命令 |
+| [`calib/conv-19x19-60/README.md`](calib/conv-19x19-60/README.md) | 19×19 真实局面校准集（60 局）的采集与用途 |
+
+**上游文档**（原样保留，非本项目维护）：
+
+| 文档 | 说明 |
+| --- | --- |
+| [`Compiling.md`](Compiling.md) | 上游构建说明（英文，v1.19.0）。**本项目构建请用上面的 [`docs/building.md`](docs/building.md)** |
+| [`SelfplayTraining.md`](SelfplayTraining.md) | 上游自对弈训练流程 |
+| [`TrainingHistory.md`](TrainingHistory.md) | 上游训练历史与检查点说明 |
+| [`docs/releasepackaging/README.txt`](docs/releasepackaging/README.txt) | 上游发布包说明（含各版本检查点与人类 SL 网络来源） |
+| [`docs/upstream/README.md`](docs/upstream/README.md) | 上游 README 快照 |
+| [`docs/upstream/Compiling.md`](docs/upstream/Compiling.md) | 上游构建说明快照 |

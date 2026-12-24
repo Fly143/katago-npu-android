@@ -51,7 +51,7 @@ App ──stdin──> [GTP 解析] ──> [MCTS 搜索]
 3. 同名 `.tflite` 存在 → TFLite（`libtensorflowlite.so` + QNN）
 4. 都没有 → Eigen
 
-真权重优先，这是上游 v1.18.2 的语义：带真权重的 `.bin.gz` 不能被同名加速器文件顶掉。
+真权重优先，这是上游的语义：带真权重的 `.bin.gz` 不能被同名加速器文件顶掉。
 但**不能只看文件大小**——存根文件（只有 descriptor 头）也几 MB，误判会把真权重送错后端。
 真正的判据是「解压后 body 是否是 descriptor 声明长度的合法 float32 数组」，
 文件大小只当快速筛。

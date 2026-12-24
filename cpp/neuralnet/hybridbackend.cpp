@@ -124,8 +124,8 @@ constexpr long long kRealWeightsMinBytes = 1000000;
 // Model shape detection
 // ---------------------------------------------------------------------------
 
-// Decides which backend a model file should use. Priority matches upstream
-// v1.18.2: real weights win, so a .bin.gz with actual weights is never
+// Decides which backend a model file should use. Priority matches upstream:
+// real weights win, so a .bin.gz with actual weights is never
 // overridden by a same-named accelerator file.
 //
 // This function is the single place the rule lives. Do not duplicate the
@@ -146,7 +146,7 @@ static BackendKind detectBackend(const std::string& modelPath, std::string* reas
 #endif
 
   // Real weights: a .bin.gz large enough to hold them. Checked first because
-  // upstream v1.18.2 prefers real weights over a sibling accelerator file.
+  // upstream prefers real weights over a sibling accelerator file.
   if (hasSuffix(modelPath, ".bin.gz") || hasSuffix(modelPath, ".gz")) {
     std::ifstream f(modelPath, std::ios::binary | std::ios::ate);
     if (f) {

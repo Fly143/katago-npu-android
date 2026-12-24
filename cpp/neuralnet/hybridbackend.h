@@ -14,7 +14,7 @@ enum class BackendKind : int {
   SNPE = 2,    // stub .bin.gz + sibling .dlc
 };
 
-// Same priority order as upstream v1.18.2: real weights win. Kept as a named
+// Same priority order as upstream: real weights win. Kept as a named
 // constant so the dispatch code and the docs cannot drift apart.
 constexpr int kBackendPriority[] = {
   (int)BackendKind::Eigen,
