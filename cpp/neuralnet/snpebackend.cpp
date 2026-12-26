@@ -821,6 +821,26 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
               outLayersTok.c_str());
     }
   }
+  // Optional 10th token: metaEncoderVersion. Human-SL models (humanv0) export an
+  // extra InputMeta tensor carrying SGF metadata, but the 9-field stub has no
+  // way to say so: desc.metaEncoderVersion defaults to 0, hence
+  // numInputMetaChannels == 0, hence requiresSGFMetadata() is false and the
+  // engine rejects humanSLProfile with "model(s) don't use it". The DLC still
+  // gets a metaBuf and the tensor is fed zeros -- the human prior is lost
+  // silently. Mirror desc.cpp's rule: version >= 15 may carry it, 0 = absent,
+  // 1 = 192 channels (NNModelVersion::getNumInputMetaChannels).
+  {
+    std::string metaTok;
+    if (stubIn >> metaTok) {
+      const int metaVer = atoi(metaTok.c_str());
+      if (metaVer > 0) {
+        desc.metaEncoderVersion = metaVer;
+        desc.numInputMetaChannels = NNModelVersion::getNumInputMetaChannels(metaVer);
+        fprintf(stderr, "SNPE: stub metaEncoderVersion=%d -> numInputMetaChannels=%d\n",
+                metaVer, desc.numInputMetaChannels);
+      }
+    }
+  }
   }   // end of !fullModelSidecar
   if (desc.modelVersion > NNModelVersion::latestModelVersionImplemented)
     throw std::runtime_error("Neural net: model version " + std::to_string(desc.modelVersion)
