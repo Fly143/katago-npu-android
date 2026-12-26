@@ -1460,8 +1460,8 @@ of [`Pitfalls.en.md`](Pitfalls.en.md) §3.17.
 
 ### 9.8 Stub format
 
-The full graph uses a 9-field metadata stub (line 5 is **not** `trunk`), and the 9th
-token is the list of the 5 output **layer names** (not tensor names):
+The full graph uses a metadata stub (line 5 is **not** `trunk`). It has **18
+fields**, one value per line:
 
 ```
 kata1-b28c512nbt-s13255194368-d5935380940
@@ -1473,7 +1473,44 @@ kata1-b28c512nbt-s13255194368-d5935380940
 1
 1
 model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+0
+20
+20
+20
+20
+40
+0.25
+150
+8
 ```
+
+| Field | Meaning |
+| --- | --- |
+| 0 | model name (same as the `.dlc`) |
+| 1 | modelVersion (10008 for sidecar) |
+| 2-7 | channel counts: input / global / value / score / policy / ownership |
+| 8 | the 5 output **node** names (not tensor names) |
+| 9 | `metaEncoderVersion` (write **0** when there is no InputMeta) |
+| 10-17 | `ModelPostProcessParams`: tdScore / scoreMean / scoreStdev / lead / varianceTime / shorttermValueError / shorttermScoreError / outputScaleMultiplier |
+
+**Field 9 must be present** (write `0` even without InputMeta). Omitting it makes
+the engine read the post-process parameters starting at field 10 as
+`metaEncoderVersion`, and it fails with `model failed to parse
+varianceTimeMultiplier`.
+
+**Fields 10-17 must not be omitted.** These values come from the model file and
+are written into the ONNX metadata as `katago.postProcess.*` at export time. If
+the SNPE backend cannot read them from the stub it falls back to ModelDesc's
+defaults (all 1.0), which means:
+
+* `outputScaleMultiplier` should be 8 (the compensation for the scale8 activation
+  rescaling, `desc.cpp:2886`); with 1 the policy logits come out 8× too small and
+  the softmax is nearly uniform (peak 0.007 instead of 0.30)
+* `noResult` rises from 0.0001 to 0.12
+* score / lead are off by 20-40×
+
+`scripts/build_full18.py` reads these from the ONNX and writes them into the stub
+automatically; for existing stubs use `scripts/stub_add_postprocess.py`.
 
 **Naming**: `<model-name>.dlc` + `<model-name>.bin.gz` as a same-named pair, using
 the model's own name, not an invented short name

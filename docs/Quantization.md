@@ -1386,8 +1386,7 @@ win logit。60 校准局面（含空盘/开局）把范围撑到覆盖空盘，
 
 ### 9.8 存根格式
 
-完整图用 9 字段元数据存根（第 5 行**不是** `trunk`），第 9 个 token 是 5 个
-输出**层名**（不是张量名）：
+完整图用元数据存根（第 5 行**不是** `trunk`）。**18 字段**，每行一个值：
 
 ```
 kata1-b28c512nbt-s13255194368-d5935380940
@@ -1399,7 +1398,41 @@ kata1-b28c512nbt-s13255194368-d5935380940
 1
 1
 model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+0
+20
+20
+20
+20
+40
+0.25
+150
+8
 ```
+
+| 字段 | 含义 |
+| --- | --- |
+| 0 | 模型名（与 `.dlc` 同名） |
+| 1 | modelVersion（sidecar 用 10008） |
+| 2-7 | 通道数：输入 / 全局 / value / score / policy / ownership |
+| 8 | 5 个输出**节点**名（不是张量名） |
+| 9 | `metaEncoderVersion`（无 InputMeta 写 **0**） |
+| 10-17 | `ModelPostProcessParams`：tdScore / scoreMean / scoreStdev / lead / varianceTime / shorttermValueError / shorttermScoreError / outputScaleMultiplier |
+
+**第 9 字段必须写**（无 InputMeta 也要写 `0`）。少写会让第 10 字段起的
+postProcess 参数被误读成 `metaEncoderVersion`，引擎报
+`model failed to parse varianceTimeMultiplier`。
+
+**第 10-17 字段不能省。** 这些值来自模型文件，导出 ONNX 时写进
+`katago.postProcess.*` 元数据。SNPE 后端解析存根时若读不到，就用 ModelDesc 的
+默认值（全 1.0），后果是：
+
+* `outputScaleMultiplier` 该是 8（scale8 激活缩放的补偿，`desc.cpp:2886`），
+  用 1 会让 policy logits 小 8 倍 → softmax 几乎均匀（峰值 0.007 而非 0.30）
+* `noResult` 从 0.0001 涨到 0.12
+* score / lead 差 20-40 倍
+
+`scripts/build_full18.py` 会自动从 ONNX 读这些值写进存根；已有存根用
+`scripts/stub_add_postprocess.py` 补。
 
 **命名**：`<model-name>.dlc` + `<model-name>.bin.gz` 同名成对，用模型自己的
 名字，不要另起短名（`Pitfalls §3.21`）。多变体用子目录区分。
