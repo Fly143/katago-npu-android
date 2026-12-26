@@ -1821,6 +1821,17 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           const LayerInfo& li = computeHandle->outputLayers[i];
           if (li.count < 3 || li.elementSize > 2 || computeHandle->ioOutQ[i].empty())
             continue;
+          // ownership 不参与 stale 判定：HTP 对大输出会恒给零点（Pitfalls §3.16），
+          // 50×50 的 M2 实测 output count=2500 恒为零，被这个检查误判成
+          // "stale" 后无限重试直至 abort。其余输出正常说明这次执行是成功的。
+          // 这里按层名排除，宁可放过一个恒零的 ownership，也不要把能用的模型
+          // 卡死。
+          {
+            std::string lname = li.name;
+            for (char& c : lname) c = (char)tolower((unsigned char)c);
+            if (lname.find("own") != std::string::npos)
+              continue;
+          }
           bool allZero = true;
           for (uint8_t b : computeHandle->ioOutQ[i]) {
             if (b != 0) { allZero = false; break; }
