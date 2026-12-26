@@ -1026,9 +1026,16 @@ snpe-tensorflow-to-dlc --input_network frozen.pb -o f32.dlc \
     -d InputSpatial 1,19,19,22 -d InputMask 1,19,19,1 -d ginputresult 1,1,1,<cTrunk> \
     --out_node PartitionedCall/OUTP1 --out_node PartitionedCall/OUTG1 --out_node PartitionedCall/OUTV1
 
-# 7. 补 ginputw 到存根（make_stub.py 对 nbt 不生成，必须手工补）
+# 7. 生成存根（make_stub.py 会**原样保留**模型文件里已有的 ginputw 块）
 python scripts/make_stub.py <full.bin.gz> stub.bin.gz
-python scripts/add_ginputw.py <full.onnx> stub.bin.gz stub_g.bin.gz
+#    只有模型文件里确实没有 ginputw 时才补（add_ginputw.py 带 .T）：
+#    python scripts/add_ginputw.py <full.onnx> stub.bin.gz stub_g.bin.gz
+#
+#    ⚠ 存根里 ginputw 必须是 [ic][oc] = [19, cTrunk]（引擎按 gInputW[i*C+oc] 读）。
+#      写成 [oc][ic] 会让 gembed 与真值相关只有 0.0006，表现为 policy 形状正常、
+#      数值全偏、value 头崩。判据见 docs/Pitfalls.md §3.28。
+#
+#    ⚠ tap 存根末尾还要追加一行输出层声明（见第 11 步）。
 
 # 8. 采集校准数据（用带 ginputw 的 DLC 转储 gembed）
 #    见 docs/Pitfalls.md §3.12

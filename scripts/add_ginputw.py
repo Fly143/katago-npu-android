@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""add_ginputw.py -- 给 nbt 存根（b18/b28）补 ginputw 块。
+"""add_ginputw.py -- 给 nbt 存根补 ginputw 块。
 
 引擎的 computeGlobalEmbedding 需要存根里的 ginputw（19 x cTrunk 的投影矩阵）
-才能算 ginputresult。但 make_stub.py 对 nbt 格式（b18/b28）故意不生成 ginputw
-（注释说「nbt files have no ginputw at all」），需要手工补。
+才能算 ginputresult。
 
-ginputw 的数据来自 ONNX 的 model.linear_global.W（shape [cTrunk, 19, 1, 1]）。
+**不是所有 nbt 模型都缺 ginputw**，取决于模型文件的 version：
+  version 14（b18c384nbt 等）—— 文件里没有 ginputw，make_stub.py 也就不会保留，
+                                必须用本脚本补。
+  version 15（b28c512nbt 等）—— 文件里**有** ginputw，make_stub.py 会原样保留，
+                                不要再跑本脚本（跑了会重复插入）。
 
 用法：
   python scripts/add_ginputw.py <full.onnx> <stub.bin.gz> <out.bin.gz>
@@ -17,6 +20,8 @@ ginputw 的数据来自 ONNX 的 model.linear_global.W（shape [cTrunk, 19, 1, 1
 
 验证：
   存根第 11 行应该是 ginputw，第 12-13 行是 ic/oc（19 / cTrunk）。
+  ⚠ 写入的必须是 [ic][oc] 布局（本脚本已转置）。写成 [oc][ic] 会让 gembed
+    与真值相关只有 0.0006，见 docs/Pitfalls.md §3.28。
 """
 import gzip
 import sys

@@ -64,11 +64,33 @@ TAPS = _detect_taps()
 # Widened tap ranges (calib min-max was p/g [-13.5,8.2]/[-9.8,9.4], v [-52.4,39.7];
 # live app evals hit the v ceiling 39.84 -> spikes). ~35% margin on value,
 # ~15% on the policy taps.
-RANGES = {
-    "model.policy_head.conv1p/918": (-16.0, 10.0),
-    "model.policy_head.biasg/bias/921": (-12.0, 11.0),
-    "model.value_head.conv1/944": (-70.0, 60.0),
+# tap 输出的量程覆盖。**必须按 TAPS 的实际名字匹配**，不能写死节点号：
+# b18 是 conv1p/918、biasg/bias/921、conv1/944，b28 是 /1436、/1439、/1467。
+# 写死 b18 的节点号时 b28 的 override 一条都匹配不上（量化器静默忽略），
+# value tap 只能吃 entropy 自己算的范围 —— 实测 b28 得到 [-40.2, 43.1]，
+# 而数据实际到 [-53.1, 46.3]，长尾被裁掉。
+# 值域可用 KATAGO_TAP_RANGES='{"conv1p":[-16,10],...}' 覆盖。
+RANGES_BY_ROLE = {
+    "conv1p": (-16.0, 10.0),
+    "biasg": (-12.0, 11.0),
+    "conv1": (-70.0, 60.0),
 }
+
+
+def resolve_ranges(taps):
+    """把 TAPS 名字映射到量程。名字里同时含 conv1p/biasg 时按更具体的优先。"""
+    import json as _json
+    override = os.environ.get("KATAGO_TAP_RANGES")
+    if override:
+        raw = _json.loads(override)
+        return {t: tuple(raw[k]) for t in taps for k in raw if k in t}
+    out = {}
+    for t in taps:
+        for role in ("conv1p", "biasg", "conv1"):
+            if role in t:
+                out[t] = RANGES_BY_ROLE[role]
+                break
+    return out
 
 env = dict(os.environ)
 env["PYTHONPATH"] = SDK + r"\lib\python"
@@ -197,7 +219,11 @@ def make_input_list(path=IL):
 def main():
     phase = sys.argv[1] if len(sys.argv) > 1 else "all"
     if phase in ("convert", "all"):
-        make_override(OVR, RANGES)
+        ranges = resolve_ranges(_detect_taps())
+        missing = [t for t in _detect_taps() if t not in ranges]
+        if missing:
+            print(f"警告：这些 tap 没有量程覆盖，将吃 entropy 自己算的范围：{missing}")
+        make_override(OVR, ranges)
         convert(overrides=OVR)
     if phase in ("quant", "all"):
         make_input_list()
