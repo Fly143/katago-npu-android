@@ -19,14 +19,10 @@ import argparse
 import onnx
 from onnx import helper
 
-# 输入输出通过命令行传入（见 --base / --full / --out），此处只保留常量
-
-TRUNK = "model.blocks.17/911"
-TAPS = [
-    "model.policy_head.conv1p/918",           # policy 局部支路（pre gpbias）
-    "model.policy_head.biasg/bias/921",       # policy 全局支路（conv1g 后 norm，pre MISH）
-    "model.value_head.conv1/944",             # value 支路（pre bias1 norm）
-]
+# 节点名带 ONNX 节点 id，b18 与 b28 不同（blocks 数与 id 都变），用参数覆盖。
+# 默认值是 b18；b28 传 --trunk / --taps，见仓库文档 §2.3。
+DEFAULT_TRUNK = "model.blocks.17/911"
+DEFAULT_TAPS = "model.policy_head.conv1p/918,model.policy_head.biasg/bias/921,model.value_head.conv1/944"
 
 
 def main() -> None:
@@ -34,7 +30,18 @@ def main() -> None:
     ap.add_argument("--base", required=True, help="trunk 图（已改接 ginputresult）")
     ap.add_argument("--full", required=True, help="dumponnx 导出的全图")
     ap.add_argument("--out", required=True, help="输出 tap 图")
+    ap.add_argument("--trunk", default=DEFAULT_TRUNK,
+                    help=f"trunk 末端张量名（默认 {DEFAULT_TRUNK}）")
+    ap.add_argument("--taps", default=DEFAULT_TAPS,
+                    help="逗号分隔的三个 tap 张量名（默认 b18）")
     args = ap.parse_args()
+
+    TRUNK = args.trunk
+    TAPS = [t.strip() for t in args.taps.split(",") if t.strip()]
+    if len(TAPS) != 3:
+        raise SystemExit(f"--taps 需要恰好 3 个，收到 {len(TAPS)}")
+    print(f"trunk={TRUNK}")
+    print(f"taps={TAPS}")
 
     base = onnx.load(args.base)
     full = onnx.load(args.full)
@@ -93,11 +100,39 @@ def main() -> None:
     # 清空原输出，设为三个 tap（形状必须写死：留 None 会让转换器的 layout 变换
     # 把通道维推成错的 48，见 b18_taps_f32.dlc 第一次的输出表）
     del gb.output[:]
-    shapes = {
-        "model.policy_head.conv1p/918": [1, 19, 19, 48],
-        "model.policy_head.biasg/bias/921": [1, 19, 19, 48],
-        "model.value_head.conv1/944": [1, 19, 19, 48],
-    }
+    # 通道数从图里推断，不写死：b18 是 48/48/48，b28 是 64/64/128。
+    # 不用 shape inference —— 291 MB 的 b28 图上它跑不出中间张量的形状。
+    # 直接看生产者：Conv 取权重的 oc；Add（biasg）取 bias initializer 的长度。
+    prod = {o: n for n in gf.node for o in n.output}
+    inits = {i.name: i for i in gf.initializer}
+    shapes = {}
+    for t in TAPS:
+        n = prod.get(t)
+        if n is None:
+            raise SystemExit(f"{t} 在全图里没有生产者")
+        # 沿第一个输入往上游追，直到遇到带权重的 Conv，取它的 oc。
+        # biasg 是 Add（bias 可能是 Constant 而不是 initializer），所以不能只看
+        # 生产者本身；conv1p / value conv1 则一步就命中。
+        oc = None
+        cur, depth = n, 0
+        while cur is not None and depth < 6:
+            if cur.op_type == "Conv" and len(cur.input) > 1:
+                w = inits.get(cur.input[1])
+                if w is not None and len(w.dims) == 4:
+                    oc = int(w.dims[0])
+                    break
+            nxt = None
+            for inp in cur.input:
+                p2 = prod.get(inp)
+                if p2 is not None and p2.op_type not in ("Shape", "Constant"):
+                    nxt = p2
+                    break
+            cur, depth = nxt, depth + 1
+        if oc is None:
+            raise SystemExit(f"无法推断 {t} 的通道数（生产者 {n.op_type} {n.name}）")
+        shapes[t] = [1, 19, 19, oc]
+        print(f"  tap {t}: {oc} 通道（生产者 {n.op_type}）")
+    print("tap shapes:", shapes)
     for name in TAPS:
         gb.output.append(helper.make_tensor_value_info(
             name, onnx.TensorProto.FLOAT, shapes[name]))

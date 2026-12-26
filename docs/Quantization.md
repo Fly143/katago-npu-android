@@ -40,6 +40,7 @@
   - [2.11 脚本清单](#211-脚本清单)
   - [2.12 tap-split + 16-bit 实测](#212-tap-split--16-bit-实测2026-12-26sm8550)
   - [2.13 `dlc.cache` 陷阱](#213-dlccache-陷阱会导致改了没效果)
+  - [2.14 参考实现实测：BadukAI（aki65）的 tap-split int8 也偏](#214-参考实现实测badukaiaki65-的-tap-split-int8-也偏)
 - [三、DLC：完整图（head 在图内）](#三dlc完整图head-在图内)
   - [3.1 为什么从 tap-split 改为完整图（已推翻）](#31-为什么从-tap-split-改为完整图该判断已被推翻见-212)
   - [3.2 结构](#32-结构)
@@ -639,6 +640,31 @@ python scripts/quantize_tflite.py float.tflite int8.tflite --rep-dir ./calib
 - **输出形状必须写死**。留 `None` 会让转换器的 layout 变换把通道维推成错的 48。
 - **节点必须按全图原始下标排序**。DFS 收集顺序是任意的，而转换器要求生产者先于消费者。
 
+#### b28 适配
+
+b18 与 b28 的节点名带不同的 ONNX 节点 id，且 tap 通道数不同，两者都要用参数覆盖：
+
+| 项 | b18 | b28 |
+| --- | --- | --- |
+| `--trunk` | `model.blocks.17/911` | `model.blocks.27/1429` |
+| `--taps`（第 1 个） | `model.policy_head.conv1p/918` | `model.policy_head.conv1p/1436` |
+| `--taps`（第 2 个） | `model.policy_head.biasg/bias/921` | `model.policy_head.biasg/bias/1439` |
+| `--taps`（第 3 个） | `model.value_head.conv1/944` | `model.value_head.conv1/1467` |
+| tap 通道数 | 48 / 48 / 48 | **64 / 64 / 128** |
+| `KATAGO_CTRUNK` | 384 | **512** |
+| 校准目录 | `calib/tap-19x19` | `calib/tap-19x19-b28` |
+
+```bash
+python scripts/cut_taps.py \
+  --base b28_gembed.onnx --full b28_ns8.onnx --out b28_taps.onnx \
+  --trunk "model.blocks.27/1429" \
+  --taps "model.policy_head.conv1p/1436,model.policy_head.biasg/bias/1439,model.value_head.conv1/1467"
+```
+
+**通道数不再写死**：`cut_taps.py` 从全图的生产者推断 —— `Conv` 取权重的 oc，
+`biasg` 是 `Add` 则沿第一个输入回溯到带权重的 `Conv`。这里不能用
+`shape_inference`：291 MB 的 b28 图上它跑不出中间张量的形状（实测只覆盖图输出）。
+
 ### 2.4 量化配方
 
 ```bash
@@ -870,6 +896,69 @@ adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
 
 清掉后输出立刻变成 16-bit 的结果（whiteWin 0.759 → 0.630）。
 **凡是换 DLC 后输出没变，第一件事就是删 cache。**
+
+---
+
+### 2.14 参考实现实测：BadukAI（aki65）的 tap-split int8 也偏
+
+数据来源全部公开：他的 GitHub release（v1.19.18 的 b28 DLC 是**明文**，用官方
+`qairt-dlc-info` 直接可读）、原版 APK（`BadukAI_1.24_v12313.apk`，与 release 附件
+字节数一致）、以及 katagotraining.org 的官方权重。
+
+**对照方法**（完全公平，只有「全精度 vs int8」一个变量）：
+
+- 同一引擎：他的 `libkatago.so` v1.18.2（在 App 目录里可直接当可执行文件跑）
+- 同一模型：b28 `s6797380608-d4265362003`
+- 同一局面：D4 Q16 K16 D16 Q4 K4，`kata-raw-nn 0`
+- 全精度侧：Eigen（CPU）加载官方完整权重
+- int8 侧：SNPE HTP V73 加载他的 tap-split DLC
+
+**前提验证**：用他的引擎加载官方 b18 权重，输出与本文档记录的桌面全精度
+**逐位一致**（whiteWin 0.615682 / whiteLead 0.976 / varTimeLeft 48.463），
+说明他的引擎实现与上游一致，对照可信。
+
+**结果**：
+
+| 指标 | 全精度 | 他的 tap int8 | 偏差 |
+| --- | --- | --- | --- |
+| whiteWin | 0.620061 | 0.582769 | **−6.0%** |
+| whiteLoss | 0.378560 | 0.415858 | **+9.9%** |
+| noResult | 0.001379 | 0.001373 | −0.4% |
+| whiteLead | 0.581 | 0.100 | **−82.8%** |
+| varTimeLeft | 50.777 | 52.590 | +3.6% |
+| policy max | 0.27885 | 0.28680 | +2.8% |
+| policy corr | — | **0.9891** | |
+| ownership corr | — | **0.8645** | |
+
+**三方对比**（同一局面口径）：
+
+| 方案 | whiteWin 偏差 | whiteLead 偏差 | policy corr | ownership corr | 耗时 |
+| --- | --- | --- | --- | --- | --- |
+| aki b28 tap int8 | −6.0% | −82.8% | 0.9891 | 0.8645 | 快 |
+| 我们 b18 tap int8 | +23.3% | +193% | 0.9072 | 0.6621 | 11 s |
+| **我们 b18 tap 16-bit** | **+2.3%** | **+21%** | **0.9986** | **0.9957** | 24 s |
+| 我们 b18 完整图 int8 | +29.5% | +151% | 0.9072 | 0.6621 | 10 s |
+
+**结论**：
+
+1. **参考实现的 int8 同样有偏差**，尤其在 value 头上（whiteLead 偏 −82.8%，
+   ownership corr 只有 0.8645）。所以「int8 又快又准」不是既有事实。
+2. 但他确实比我们原来的 int8 好（whiteWin −6% vs +23%，policy corr 0.9891 vs 0.9072）。
+3. **他比我们好的原因在切点，不在量化参数**。他的三个 tap 输出编码：
+
+   | tap | 量程 | 8-bit 步长 |
+   | --- | --- | --- |
+   | conv1p | [−0.742, 0.742] | 0.0058 |
+   | biasg | [−0.313, 12.98] | 0.052 |
+   | value | [−0.236, 60.05] | 0.236 |
+
+   value 的 min 是 **−0.236 而不是 −70**，说明输出已过 ReLU（非负）——
+   **他的切点在激活之后**。我们的 value tap 是 [−46.48, 42.58]（激活之前），
+   动态范围大 2 倍多，同样的位宽精度自然低。
+
+4. **当前取舍**：不存在「又快又准」。速度优先用 tap int8，精度优先用 tap 16-bit。
+   若要追平他的平衡点，方向是把切点移到激活之后（`TAP_POST_ACT` 相应置位），
+   使动态范围缩小、8-bit 够用。
 
 ---
 

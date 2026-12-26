@@ -41,6 +41,7 @@ speed measurements.
   - [2.11 Script list](#211-script-list)
   - [2.12 tap-split + 16-bit measurements](#212-tap-split--16-bit-measurements-2026-12-26-sm8550)
   - [2.13 The `dlc.cache` trap](#213-the-dlccache-trap-why-i-changed-it-but-nothing-happened)
+  - [2.14 Reference implementation measured: BadukAI tap-split int8 is also off](#214-reference-implementation-measured-badukai-aki65-tap-split-int8-is-also-off)
 - [3. DLC: full graph (head inside the graph)](#3-dlc-full-graph-head-inside-the-graph)
   - [3.1 Why switching from tap-split to the full graph (overturned)](#31-why-switching-from-tap-split-to-the-full-graph-overturned-see-212)
   - [3.2 Structure](#32-structure)
@@ -674,6 +675,34 @@ Two traps in step 3:
 - **Nodes must be sorted by their original whole-graph index.** DFS collection order
   is arbitrary, and the converter requires producers before consumers.
 
+#### Adapting to b28
+
+b18 and b28 use different ONNX node ids and different tap channel counts, so both
+must be overridden from the command line:
+
+| Item | b18 | b28 |
+| --- | --- | --- |
+| `--trunk` | `model.blocks.17/911` | `model.blocks.27/1429` |
+| `--taps` (1st) | `model.policy_head.conv1p/918` | `model.policy_head.conv1p/1436` |
+| `--taps` (2nd) | `model.policy_head.biasg/bias/921` | `model.policy_head.biasg/bias/1439` |
+| `--taps` (3rd) | `model.value_head.conv1/944` | `model.value_head.conv1/1467` |
+| tap channels | 48 / 48 / 48 | **64 / 64 / 128** |
+| `KATAGO_CTRUNK` | 384 | **512** |
+| Calibration dir | `calib/tap-19x19` | `calib/tap-19x19-b28` |
+
+```bash
+python scripts/cut_taps.py \
+  --base b28_gembed.onnx --full b28_ns8.onnx --out b28_taps.onnx \
+  --trunk "model.blocks.27/1429" \
+  --taps "model.policy_head.conv1p/1436,model.policy_head.biasg/bias/1439,model.value_head.conv1/1467"
+```
+
+**Channel counts are no longer hardcoded**: `cut_taps.py` infers them from the
+producer — `Conv` takes its weight's `oc`, and `biasg` (an `Add`) walks up its first
+input to the nearest weighted `Conv`. `shape_inference` cannot be used here: on the
+291 MB b28 graph it does not produce shapes for intermediate tensors (it only covers
+the graph outputs).
+
 ### 2.4 Quantization recipe
 
 ```bash
@@ -916,6 +945,77 @@ adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
 
 Once cleared the output immediately became the 16-bit result (whiteWin 0.759 →
 0.630). **If a swapped DLC shows unchanged output, delete the cache first.**
+
+---
+
+### 2.14 Reference implementation measured: BadukAI (aki65) tap-split int8 is also off
+
+All sources are public: his GitHub release (the v1.19.18 b28 DLC is **plaintext** and
+readable with the official `qairt-dlc-info`), the original APK
+(`BadukAI_1.24_v12313.apk`, byte-identical in size to the release asset), and the
+official weights from katagotraining.org.
+
+**Setup** (completely fair — the only variable is full precision vs int8):
+
+- Same engine: his `libkatago.so` v1.18.2 (runnable directly as an executable from
+  the App's lib directory)
+- Same model: b28 `s6797380608-d4265362003`
+- Same position: D4 Q16 K16 D16 Q4 K4, `kata-raw-nn 0`
+- Full precision side: Eigen (CPU) on the official complete weights
+- int8 side: SNPE HTP V73 on his tap-split DLC
+
+**Sanity check first**: loading the official b18 weights with his engine gives
+output **bit-identical** to the desktop full precision recorded in this document
+(whiteWin 0.615682 / whiteLead 0.976 / varTimeLeft 48.463), so his engine matches
+upstream and the comparison is sound.
+
+**Result**:
+
+| Metric | Full precision | His tap int8 | Deviation |
+| --- | --- | --- | --- |
+| whiteWin | 0.620061 | 0.582769 | **−6.0%** |
+| whiteLoss | 0.378560 | 0.415858 | **+9.9%** |
+| noResult | 0.001379 | 0.001373 | −0.4% |
+| whiteLead | 0.581 | 0.100 | **−82.8%** |
+| varTimeLeft | 50.777 | 52.590 | +3.6% |
+| policy max | 0.27885 | 0.28680 | +2.8% |
+| policy corr | — | **0.9891** | |
+| ownership corr | — | **0.8645** | |
+
+**Three-way comparison** (same position):
+
+| Variant | whiteWin dev | whiteLead dev | policy corr | ownership corr | Time |
+| --- | --- | --- | --- | --- | --- |
+| aki b28 tap int8 | −6.0% | −82.8% | 0.9891 | 0.8645 | fast |
+| our b18 tap int8 | +23.3% | +193% | 0.9072 | 0.6621 | 11 s |
+| **our b18 tap 16-bit** | **+2.3%** | **+21%** | **0.9986** | **0.9957** | 24 s |
+| our b18 full-graph int8 | +29.5% | +151% | 0.9072 | 0.6621 | 10 s |
+
+**Conclusions**:
+
+1. **The reference implementation's int8 is off too**, especially on the value head
+   (whiteLead −82.8%, ownership corr only 0.8645). "int8 is both fast and accurate"
+   is not an established fact.
+2. He is nevertheless clearly better than our old int8 (whiteWin −6% vs +23%,
+   policy corr 0.9891 vs 0.9072).
+3. **The reason is the cut point, not the quantization settings.** His three tap
+   output encodings:
+
+   | tap | Range | 8-bit step |
+   | --- | --- | --- |
+   | conv1p | [−0.742, 0.742] | 0.0058 |
+   | biasg | [−0.313, 12.98] | 0.052 |
+   | value | [−0.236, 60.05] | 0.236 |
+
+   The value minimum is **−0.236, not −70**, i.e. the output has already passed
+   ReLU (non-negative) — **his cut point is after the activation**. Ours sits at
+   [−46.48, 42.58] (before activation), with more than twice the dynamic range, so
+   the same bitwidth yields less precision.
+
+4. **Current trade-off**: there is no "fast and accurate". Use tap int8 for speed,
+   tap 16-bit for accuracy. To reach his balance point, move the cut point past the
+   activation (setting `TAP_POST_ACT` accordingly) so the dynamic range shrinks and
+   8-bit becomes sufficient.
 
 ---
 
