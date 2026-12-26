@@ -51,7 +51,12 @@ struct NNHeadWeights {
   std::vector<float> gpoolToBias;                // (cP1, 3*cP1)
   std::vector<float> p1Mean, p1Std, p1Beta;      // cP1
   std::vector<float> p2Conv;                     // (1, cP1) 1x1
-  std::vector<float> gpoolToPass;                // (1, 3*cP1)
+  std::vector<float> gpoolToPass;                // (numPass, 3*cP1)
+  // modelVersion >= 15 的模型（b28）pass 支路是两层：
+  //   gpoolToPass (3*cP1 -> numPass) + gpoolToPassBias + act + gpoolToPass2 (numPass -> 2)
+  // version < 15（b18）只有单层 gpoolToPass (3*cP1 -> 2)，这两项为空。
+  std::vector<float> gpoolToPassBias;            // numPass
+  std::vector<float> gpoolToPass2;               // (2, numPass)
 
   // value head
   std::vector<float> v1Conv;    // (cV1, cTrunk) 1x1

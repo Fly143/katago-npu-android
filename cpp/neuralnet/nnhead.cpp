@@ -178,6 +178,8 @@ static std::string mapLayerName(const std::string& nm) {
       {"model.policy_head.bias2", "p1/norm"},
       {"model.policy_head.conv2p", "p2/w"},
       {"model.policy_head.linear_pass", "matmulpass"},
+      {"model.policy_head.linear_pass_bias", "matmulpasb"},
+      {"model.policy_head.linear_pass2", "matmulpass2"},
       {"model.value_head.conv1", "v1/w"},
       {"model.value_head.bias1", "v1/norm"},
       {"model.value_head.linear2", "v2/w"},
@@ -455,6 +457,19 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
       }
       out->gpoolToPass = std::move(block);
       out->numPass = (int)nums[1];
+    }
+    // modelVersion >= 15（b28）的 pass 支路是两层，b18 没有这两层。
+    else if (nm == "matmulpasb") {
+      if (!hasParams || nums.size() != 1 || !parseFloat(&block, (size_t)nums[0], &c)) {
+        *err = "matmulpasb 解析失败"; return false;
+      }
+      out->gpoolToPassBias = std::move(block);
+    }
+    else if (nm == "matmulpass2") {
+      if (!hasParams || nums.size() != 2 || !parseFloat(&block, (size_t)nums[0]*nums[1], &c)) {
+        *err = "matmulpass2 解析失败"; return false;
+      }
+      out->gpoolToPass2 = std::move(block);
     }
     else if (nm == "v1/w") {
       if (!hasParams || nums.size() != 6 || !parseFloat(&block, (size_t)nums[0]*nums[1]*nums[2]*nums[3], &c)) {
@@ -1055,6 +1070,34 @@ void matmulVec(
   }
 }
 
+// pass logit。两种结构：
+//   version < 15（b18）：gpoolToPass 是 (2, 3*cP1)，直接取第 0 路（base）。
+//   version >= 15（b28）：gpoolToPass (numPass, 3*cP1) -> +bias -> act ->
+//                        gpoolToPass2 (2, numPass)，再取第 0 路。
+// 以前只实现前者，b28 会把 numPass=64 的中间层输出当 logit 用，pass 概率
+// 从 4e-6 变成 0.075（实测），引擎在终盘会误判该不该 pass。
+void passLogitFrom(
+  const NNHeadWeights& w,
+  const std::vector<float>& gp,
+  std::vector<float>* out
+) {
+  const int gIn = w.cP1 * 3;
+  if (!w.gpoolToPass2.empty() && w.numPass > 0 &&
+      w.gpoolToPass.size() == (size_t)w.numPass * (size_t)gIn) {
+    static thread_local std::vector<float> h;
+    matmulVec(gp, gIn, w.gpoolToPass, w.numPass, &h);
+    for (int i = 0; i < w.numPass; i++) {
+      if (i < (int)w.gpoolToPassBias.size()) h[(size_t)i] += w.gpoolToPassBias[(size_t)i];
+      h[(size_t)i] = w.useMish ? mishScalar(h[(size_t)i]) : actFn(h[(size_t)i]);
+    }
+    matmulVec(h, w.numPass, w.gpoolToPass2, 2, out);
+    return;
+  }
+  const size_t gsz = w.gpoolToPass.size();
+  const int mpStride = (gIn > 0 && (gsz % (size_t)gIn) == 0) ? (int)(gsz / (size_t)gIn) : 1;
+  matmulVec(gp, gIn, w.gpoolToPass, 1, out, mpStride);
+}
+
 }  // namespace
 
 // nbt（b18/b28，version 14）的卷积权重按 [oc][ic] 存，标准格式是 [ic][oc]。
@@ -1158,12 +1201,7 @@ void computeNNHead(
       conv1x1(p1.data(), w.cP1, nnX, nnY, p2src, 1, &pol);
     }
     for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
-    {
-      const size_t gsz = w.gpoolToPass.size();
-      const int gIn = w.cP1 * 3;
-      const int mpStride = (gIn > 0 && (gsz % (size_t)gIn) == 0) ? (int)(gsz / (size_t)gIn) : 1;
-      matmulVec(gp, gIn, w.gpoolToPass, 1, &passLogit, mpStride);
-    }
+    passLogitFrom(w, gp, &passLogit);
     policy[area] = passLogit[0];
   }
 
@@ -1367,12 +1405,7 @@ void computeNNHeadTaps(
       conv1x1(p1.data(), w.cP1, nnX, nnY, p2src, 1, &pol);
     }
     for (int i = 0; i < area; i++) policy[i] = pol[(size_t)i];
-    {
-      const size_t gsz = w.gpoolToPass.size();
-      const int gIn = w.cP1 * 3;
-      const int mpStride = (gIn > 0 && (gsz % (size_t)gIn) == 0) ? (int)(gsz / (size_t)gIn) : 1;
-      matmulVec(gp, gIn, w.gpoolToPass, 1, &passLogit, mpStride);
-    }
+    passLogitFrom(w, gp, &passLogit);
     policy[area] = passLogit[0];
   }
 

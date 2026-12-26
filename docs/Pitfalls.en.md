@@ -1269,6 +1269,68 @@ engine rebuild.
 
 ---
 
+### 3.28 Stub `ginputw` must be `[ic][oc]`; writing `[oc][ic]` corrupts the global embedding
+
+**Symptom**: the b28 tap-split model reports whiteWin 0.057 on device (reference
+0.631), policy corr 0.755, ownership wrong — yet the three tap **names and channel
+counts** are right, the head weights parse, and nothing is logged as an error.
+
+**Root cause**: `ginputw` is the transpose of `model.linear_global.W`. In ONNX it is
+`[oc, ic, 1, 1] = [cTrunk, 19, 1, 1]`, but the engine's `computeGlobalEmbedding`
+reads `gInputW[i * cTrunk + oc]`, i.e. **`[ic][oc] = [19, cTrunk]`**.
+
+Hand-assembling the stub with `W.reshape(cTrunk, 19).tobytes()` (missing the `.T`)
+makes the engine's `ginputresult` correlate **0.0006** with the truth — the DLC is
+fed a random global embedding. The trunk's *spatial* structure survives (so the
+policy still "looks" plausible) but every value is off, and the value head
+amplifies it into nonsense.
+
+**Check** (one python line, no device needed):
+
+```python
+flat = <the 19*cTrunk floats of ginputw in the stub>
+W    = onnx model.linear_global.W.reshape(cTrunk, 19)
+np.corrcoef(flat.reshape(19, cTrunk).ravel(), W.T.ravel())[0,1]   # must be ~1.0
+np.corrcoef(flat.reshape(cTrunk, 19).ravel(), W.ravel())[0,1]     # 1.0 here => written backwards
+```
+
+**Fix**: do not hand-write the stub. `scripts/make_stub.py` copies the `ginputw`
+block that already exists in the full model file verbatim (both b18 and b28 full
+models have one), so the layout is correct by construction; only fall back to
+`scripts/add_ginputw.py` (which applies `.T`) when the model file truly has none.
+A tap stub = `make_stub.py` output + one appended `SNPE_OUTPUT_LAYERS=...` line.
+
+**Measured**: after the fix policy corr 0.755 → **0.944**, whiteWin 0.057 → **0.403**
+(f32 tap 0.665, reference 0.631).
+
+---
+
+### 3.29 b28's pass branch has two layers; the CPU head implemented only one → pass prob off by 4 orders of magnitude
+
+**Symptom**: b28 tap-split reports `policyPass` 0.075 constantly; the reference is
+0.000004. All 361 board points of the policy are fine — only pass is wrong.
+
+**Root cause**: models with `modelVersion >= 15` (b28) have a two-layer pass branch:
+
+```
+linear_pass (3*cP1 -> numPass)  ->  +linear_pass_bias  ->  act(mish)  ->  linear_pass2 (numPass -> 2)
+```
+
+b18 (version 14) has a single `linear_pass (3*cP1 -> 2)`. `nnhead.cpp` only
+implemented the single-layer case, so it treated b28's `linear_pass` (192→64) as
+the pass output and used element 0 as the logit — that is the hidden layer's bias,
+not the pass logit.
+
+**Fix**: `NNHeadWeights` gains `gpoolToPassBias` / `gpoolToPass2`;
+`loadNNHeadWeights` parses `model.policy_head.linear_pass_bias` and `linear_pass2`;
+`passLogitFrom()` picks single- vs two-layer based on whether `gpoolToPass2` is
+empty. Note that `linear_pass` is followed by **two** marker lines (`act_pass` and
+`ACTIVATION_MISH`), so computing the offset by line count will drift.
+
+**Measured**: `policyPass` 0.075258 → **0.000011** (reference 0.000004).
+
+---
+
 ## 4. Directions measured to have no benefit (do not retry)
 
 | Direction | Result |

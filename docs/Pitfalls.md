@@ -1143,6 +1143,65 @@ adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
 
 ---
 
+### 3.28 存根 `ginputw` 的布局必须是 `[ic][oc]`，写成 `[oc][ic]` 会让 gembed 全错
+
+**症状**：b28 tap-split 模型设备端 whiteWin 0.057（参考 0.631）、policy corr 0.755、
+ownership 全错；但 policy 的**形状**、三个 tap 的**名字与通道数**、头部权重解析
+全部正常，日志里没有任何报错。
+
+**根因**：`ginputw` 是 `model.linear_global.W` 的转置。ONNX 里它是
+`[oc, ic, 1, 1] = [cTrunk, 19, 1, 1]`，而引擎的 `computeGlobalEmbedding`
+按 `gInputW[i * cTrunk + oc]` 读，即 **`[ic][oc] = [19, cTrunk]`**。
+
+手工拼存根时若直接 `W.reshape(cTrunk, 19).tobytes()`（少一个 `.T`），
+引擎算出的 `ginputresult` 与真值的相关性只有 **0.0006** —— 等于给 DLC 喂了
+一个随机全局嵌入。主干输出的**空间结构**还在（所以 policy 看着"像"），
+但数值全偏，value 头放大后直接崩。
+
+**判据**（一行 python，不必上设备）：
+
+```python
+flat = <存根里 ginputw 的 19*cTrunk 个 float>
+W    = onnx 的 model.linear_global.W.reshape(cTrunk, 19)
+np.corrcoef(flat.reshape(19, cTrunk).ravel(), W.T.ravel())[0,1]   # 必须 ≈ 1.0
+np.corrcoef(flat.reshape(cTrunk, 19).ravel(), W.ravel())[0,1]     # 若这个是 1.0，就是写反了
+```
+
+**做法**：不要手写存根。`scripts/make_stub.py` 会**原样保留**模型文件里
+已有的 `ginputw` 块（b18/b28 的完整模型文件里都有），布局天然正确；
+只有模型文件里确实没有时才用 `scripts/add_ginputw.py`（它带 `.T`）。
+tap 存根 = `make_stub.py` 的产物 + 末尾追加一行 `SNPE_OUTPUT_LAYERS=...`。
+
+**实测**：修正后 policy corr 0.755 → **0.944**，whiteWin 0.057 → **0.403**
+（f32 tap 为 0.665，参考 0.631）。
+
+---
+
+### 3.29 b28 的 pass 支路是两层，CPU 头只实现单层 → pass 概率错 4 个数量级
+
+**症状**：b28 tap-split 的 `policyPass` 恒为 0.075，参考值 0.000004。
+policy 的 361 个盘面点全部正常，只有 pass 这一项错。
+
+**根因**：`modelVersion >= 15` 的模型（b28）policy 头的 pass 支路是两层：
+
+```
+linear_pass (3*cP1 -> numPass)  ->  +linear_pass_bias  ->  act(mish)  ->  linear_pass2 (numPass -> 2)
+```
+
+b18（version 14）只有一层 `linear_pass (3*cP1 -> 2)`。
+`nnhead.cpp` 原来只实现单层，把 b28 的 `linear_pass`（192→64）当成 pass 输出，
+取第 0 个元素当 logit —— 那是中间层的偏置，不是 pass logit。
+
+**做法**：`NNHeadWeights` 增加 `gpoolToPassBias` / `gpoolToPass2`，
+`loadNNHeadWeights` 解析 `model.policy_head.linear_pass_bias` 与 `linear_pass2`，
+`passLogitFrom()` 按 `gpoolToPass2` 是否为空自动选单层/两层。
+注意 `linear_pass` 之后紧跟 `act_pass` 与 `ACTIVATION_MISH` **两个**标记行，
+按行数硬算偏移会错位。
+
+**实测**：`policyPass` 0.075258 → **0.000011**（参考 0.000004）。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |
