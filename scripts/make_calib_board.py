@@ -51,6 +51,9 @@ def main():
                     help="源校准目录（含 spatial_*.raw / mask_*.raw / global_*.raw）")
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--board", type=int, default=50, help="目标棋盘尺寸（默认 50）")
+    ap.add_argument("--layout", choices=("nhwc", "chw"), default="nhwc",
+                    help="源数据布局。引擎 dump 的是 dlc 声明的布局，我们的 dlc "
+                         "都是 NHWC（通道在最后一维），默认 nhwc")
     args = ap.parse_args()
 
     if args.board < SRC_BOARD:
@@ -70,17 +73,32 @@ def main():
 
     for i, name in enumerate(spatials):
         stem = name[len("spatial_"):-len(".raw")]
-        sp = np.fromfile(os.path.join(args.cal_dir, name),
-                         dtype=np.float32).reshape(22, SRC_BOARD, SRC_BOARD)
-        mk = np.fromfile(os.path.join(args.cal_dir, "mask_" + stem + ".raw"),
-                         dtype=np.float32).reshape(1, SRC_BOARD, SRC_BOARD)
+        # 引擎 dump 的是 DLC 声明的布局：我们的 dlc 都是 NHWC
+        # （InputSpatial 1,19,19,22 / InputMask 1,19,19,1），
+        # 通道在最后一维。**必须按 NHWC 解析**——早前按 CHW reshape 会把
+        # padding 加到错误的轴上（通道被当成长宽），产出的 50×50 校准数据
+        # 是垃圾，量化出的 M2 输出编码范围比真实值宽 100 倍
+        # （OutputPolicy min −304 而非 −3），设备端输出全零。
+        if args.layout == "nhwc":
+            sp = np.fromfile(os.path.join(args.cal_dir, name),
+                             dtype=np.float32).reshape(SRC_BOARD, SRC_BOARD, 22)
+            mk = np.fromfile(os.path.join(args.cal_dir, "mask_" + stem + ".raw"),
+                             dtype=np.float32).reshape(SRC_BOARD, SRC_BOARD, 1)
+            sp_out = np.zeros((args.board, args.board, 22), dtype=np.float32)
+            mk_out = np.zeros((args.board, args.board, 1), dtype=np.float32)
+            sp_out[off:off + SRC_BOARD, off:off + SRC_BOARD, :] = sp
+            mk_out[off:off + SRC_BOARD, off:off + SRC_BOARD, :] = mk
+        else:
+            sp = np.fromfile(os.path.join(args.cal_dir, name),
+                             dtype=np.float32).reshape(22, SRC_BOARD, SRC_BOARD)
+            mk = np.fromfile(os.path.join(args.cal_dir, "mask_" + stem + ".raw"),
+                             dtype=np.float32).reshape(1, SRC_BOARD, SRC_BOARD)
+            sp_out = np.zeros((22, args.board, args.board), dtype=np.float32)
+            mk_out = np.zeros((1, args.board, args.board), dtype=np.float32)
+            sp_out[:, off:off + SRC_BOARD, off:off + SRC_BOARD] = sp
+            mk_out[:, off:off + SRC_BOARD, off:off + SRC_BOARD] = mk
         gl = np.fromfile(os.path.join(args.cal_dir, "global_" + stem + ".raw"),
                          dtype=np.float32)
-
-        sp_out = np.zeros((22, args.board, args.board), dtype=np.float32)
-        mk_out = np.zeros((1, args.board, args.board), dtype=np.float32)
-        sp_out[:, off:off + SRC_BOARD, off:off + SRC_BOARD] = sp
-        mk_out[:, off:off + SRC_BOARD, off:off + SRC_BOARD] = mk
 
         p_sp = os.path.join(args.out, "spatial_" + stem + ".raw")
         p_mk = os.path.join(args.out, "mask_" + stem + ".raw")

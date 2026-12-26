@@ -12,11 +12,13 @@ import onnx
 from onnx import numpy_helper, helper, TensorProto
 
 SRC, DST = sys.argv[1], sys.argv[2]
+BOARD = int(sys.argv[3]) if len(sys.argv) > 3 else 19
+AREA = float(BOARD * BOARD)
 m = onnx.load(SRC, load_external_data=False)
 g = m.graph
 SUM = "InputMask/sum/0"
-SQRT_V = 19.0
-INV_V = 1.0 / 361.0
+SQRT_V = float(BOARD)
+INV_V = 1.0 / AREA
 
 sqrt_node = next((n for n in g.node if n.op_type == "Sqrt" and n.input[0] == SUM), None)
 if sqrt_node is None:
