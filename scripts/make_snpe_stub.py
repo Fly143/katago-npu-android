@@ -13,6 +13,10 @@ the SNPE stub carries only whitespace-separated metadata -- no header, no
     / numValueChannels / numScoreValueChannels / numPolicyChannels
     / numOwnershipChannels
 
+Optional tokens follow, positionally:
+    9th  comma-separated output NODE names (required for all five heads)
+    10th metaEncoderVersion (0 = none; 1 = 192-channel InputMeta, Human-SL nets)
+
 Values are the KataGo descriptor for the network in the .dlc:
     input channels =22, spatial = 19 (19x19), value = 3, score = 4
     policy = 1 (+pass handled by the engine), ownership = 1
@@ -46,6 +50,13 @@ def main() -> None:
                          "(converter node names, not tensor names), e.g. "
                          "'p2/w,matmulpass,v3/w,sv3/w,vownership/w'. SNPE exposes "
                          "only a single output unless SetOutputLayers gets these.")
+    ap.add_argument("--meta-encoder-version", type=int, default=0,
+                    help="optional 10th token: SGF-metadata encoder version. "
+                         "0 = the model has no InputMeta tensor (default, most nets); "
+                         "1 = it does, 192 channels (Human-SL models such as "
+                         "b18c384nbt-humanv0). Without this the engine sees "
+                         "numInputMetaChannels=0, requiresSGFMetadata() is false, "
+                         "and humanSLProfile is rejected with 'model(s) don't use it'.")
     ap.add_argument("--out", required=True, help="output .bin.gz")
     args = ap.parse_args()
 
@@ -70,6 +81,15 @@ def main() -> None:
     ]
     if args.output_layers:
         fields.append(args.output_layers)
+    # 10th token: metaEncoderVersion. Only valid when the 9th (output layers) is
+    # present -- the engine reads tokens positionally, so a bare number in slot 9
+    # would be swallowed as the output-layer list. Require both.
+    if args.meta_encoder_version:
+        if not args.output_layers:
+            raise SystemExit(
+                "--meta-encoder-version requires --output-layers: the engine reads "
+                "token 9 as the output-layer list and token 10 as metaEncoderVersion")
+        fields.append(str(args.meta_encoder_version))
     data = ("\n".join(fields) + "\n").encode("utf-8")
     with open(args.out, "wb") as raw:
         # mtime=0 keeps the output byte-reproducible (gzip.open has no mtime
