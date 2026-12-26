@@ -1685,6 +1685,24 @@ python scripts/make_calib_meta.py \
 逐字段复刻，默认用 23 个档位铺满 9d–20k、`preaz_*` 与 `proyear_*`，
 黑白各半覆盖"行棋方/对手"两种编码。
 
+**校验方法**：引擎的 `KATAGO_DUMP_INPUTS` 现在也会落盘 `meta_NNNN.raw`，
+可以直接和脚本产物逐位比对：
+
+```bash
+# 设备上跑一次，dump 出真实 meta
+KATAGO_DUMP_INPUTS=/data/local/tmp/mdump sh probe.sh
+adb pull /data/local/tmp/mdump ./mdump
+python -c "
+import sys, numpy as np; sys.path.insert(0,'scripts')
+import make_calib_meta as M
+dev = np.fromfile('mdump/meta_0001.raw', np.float32)
+py  = M.fill_metadata_row(M.parse_profile('rank_5k'), next_player_is_black=True)
+print('max|diff| =', np.abs(py-dev).max())"     # -> 0.0
+```
+
+注意 `_0000` 恒为预热 eval，用的是 `makeDummyWarmupProfile()`
+（`proyear_2020` 的现代职业档），不是当前 `humanSLProfile`。
+
 **两个都要（50×50 + meta）**：先 padding 再补 meta，或者反过来，
 `input_list.txt` 的列顺序始终是 `mask spatial global [meta]`。
 

@@ -1777,6 +1777,24 @@ The symptom is that **rank has no effect at all**: `kata-raw-human-nn` under
 9d–20k, `preaz_*` and `proyear_*`, alternating black/white so both the
 "player/opponent" encodings are exercised.
 
+**Verification**: the engine's `KATAGO_DUMP_INPUTS` now also dumps
+`meta_NNNN.raw`, so the script output can be compared bit for bit:
+
+```bash
+# run once on device to dump the real meta
+KATAGO_DUMP_INPUTS=/data/local/tmp/mdump sh probe.sh
+adb pull /data/local/tmp/mdump ./mdump
+python -c "
+import sys, numpy as np; sys.path.insert(0,'scripts')
+import make_calib_meta as M
+dev = np.fromfile('mdump/meta_0001.raw', np.float32)
+py  = M.fill_metadata_row(M.parse_profile('rank_5k'), next_player_is_black=True)
+print('max|diff| =', np.abs(py-dev).max())"     # -> 0.0
+```
+
+Note that `_0000` is always the warmup eval and uses `makeDummyWarmupProfile()`
+(the modern-pro `proyear_2020` profile), not the current `humanSLProfile`.
+
 **Both at once (50×50 + meta)**: pad first then add meta, or vice versa; the column
 order of `input_list.txt` is always `mask spatial global [meta]`.
 
