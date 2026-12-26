@@ -1777,23 +1777,26 @@ The symptom is that **rank has no effect at all**: `kata-raw-human-nn` under
 9d–20k, `preaz_*` and `proyear_*`, alternating black/white so both the
 "player/opponent" encodings are exercised.
 
-**Verification**: the engine's `KATAGO_DUMP_INPUTS` now also dumps
-`meta_NNNN.raw`, so the script output can be compared bit for bit:
+The layout is bit-aligned with the engine; a single off-by-one here feeds the meta
+branch shifted data:
 
-```bash
-# run once on device to dump the real meta
-KATAGO_DUMP_INPUTS=/data/local/tmp/mdump sh probe.sh
-adb pull /data/local/tmp/mdump ./mdump
-python -c "
-import sys, numpy as np; sys.path.insert(0,'scripts')
-import make_calib_meta as M
-dev = np.fromfile('mdump/meta_0001.raw', np.float32)
-py  = M.fill_metadata_row(M.parse_profile('rank_5k'), next_player_is_black=True)
-print('max|diff| =', np.abs(py-dev).max())"     # -> 0.0
-```
+| Channel | Meaning |
+| --- | --- |
+| 0 / 1 | player / opponent is human |
+| 2 / 3 | player / opponent unranked |
+| 4 / 5 | player / opponent rank unknown |
+| 6..39 / 40..73 | player / opponent rank prefix one-hot (length = inverse rank) |
+| 74 | game unrated (0.5 = unknown) |
+| 75..81 | time control one-hot (unknown/none/absolute/simple/byoyomi/canadian/fischer) |
+| 82..85 | time constants (0.4·log(main+60)−6.5 and three more) |
+| 86 | 0.5·log(boardArea/361) |
+| 87..150 | date cos/sin (32 frequencies) |
+| 151..166 | source one-hot (16 classes) |
+| 167..191 | always 0 |
 
-Note that `_0000` is always the warmup eval and uses `makeDummyWarmupProfile()`
-(the modern-pro `proyear_2020` profile), not the current `humanSLProfile`.
+The script was checked field by field against the engine source. If
+`fillMetadataRow` ever changes on the engine side, this table and the script must
+be updated together.
 
 **Both at once (50×50 + meta)**: pad first then add meta, or vice versa; the column
 order of `input_list.txt` is always `mask spatial global [meta]`.

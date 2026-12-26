@@ -1402,10 +1402,6 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       if (!dumpedEmbed)
         dumpFile("global", global.data(), global.size());
       dumpFile("mask", maskBuf.data(), maskBuf.size());
-      // InputMeta 同理：这是引擎按 humanSLProfile 编码出的真实 192 维，
-      // 用来校验/生成校准集的 meta 列（scripts/make_calib_meta.py）。
-      if (!meta.empty())
-        dumpFile("meta", meta.data(), meta.size());
     }
 
     // The C API's Execute takes UserBufferMap (ApplicationBufferMap has no

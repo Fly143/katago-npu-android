@@ -1685,23 +1685,24 @@ python scripts/make_calib_meta.py \
 逐字段复刻，默认用 23 个档位铺满 9d–20k、`preaz_*` 与 `proyear_*`，
 黑白各半覆盖"行棋方/对手"两种编码。
 
-**校验方法**：引擎的 `KATAGO_DUMP_INPUTS` 现在也会落盘 `meta_NNNN.raw`，
-可以直接和脚本产物逐位比对：
+字段布局与引擎逐位对齐，任何一处偏移都会让整条 meta 支路读到错位数据：
 
-```bash
-# 设备上跑一次，dump 出真实 meta
-KATAGO_DUMP_INPUTS=/data/local/tmp/mdump sh probe.sh
-adb pull /data/local/tmp/mdump ./mdump
-python -c "
-import sys, numpy as np; sys.path.insert(0,'scripts')
-import make_calib_meta as M
-dev = np.fromfile('mdump/meta_0001.raw', np.float32)
-py  = M.fill_metadata_row(M.parse_profile('rank_5k'), next_player_is_black=True)
-print('max|diff| =', np.abs(py-dev).max())"     # -> 0.0
-```
+| 通道 | 含义 |
+| --- | --- |
+| 0 / 1 | 行棋方 / 对手是人类 |
+| 2 / 3 | 行棋方 / 对手无段位 |
+| 4 / 5 | 行棋方 / 对手段位未知 |
+| 6..39 / 40..73 | 行棋方 / 对手段位前缀 one-hot（长度 = inverse rank） |
+| 74 | 对局无段位（0.5 = 未知） |
+| 75..81 | 时间控制 one-hot（unknown/none/absolute/simple/byoyomi/canadian/fischer） |
+| 82..85 | 时间常数（0.4·log(main+60)−6.5 等四项） |
+| 86 | 0.5·log(boardArea/361) |
+| 87..150 | 日期的 cos/sin（32 个频率） |
+| 151..166 | 来源 one-hot（16 类） |
+| 167..191 | 恒为 0 |
 
-注意 `_0000` 恒为预热 eval，用的是 `makeDummyWarmupProfile()`
-（`proyear_2020` 的现代职业档），不是当前 `humanSLProfile`。
+脚本已按此表与引擎源码逐字段核对；若日后引擎侧改动 `fillMetadataRow`，
+这张表与脚本需同步更新。
 
 **两个都要（50×50 + meta）**：先 padding 再补 meta，或者反过来，
 `input_list.txt` 的列顺序始终是 `mask spatial global [meta]`。
