@@ -1701,14 +1701,17 @@ if (in->hasRowMeta && !in->rowMetaBuf.empty()) {
 
 ```bash
 # humanv0 has InputMeta, so calibration data needs 4 columns (mask spatial global meta)
-# the meta column can be all zeros (that is what GTP games use)
-FULL_ONNX=hv0.onnx CALIB_IL=<4-column input_list> \
+# the meta column must hold the REAL distribution, not all zeros -- see §11.4
+python scripts/make_calib_meta.py \
+    --cal-dir calib/conv-19x19-60 --out calib/conv-19x19-60-meta
+FULL_ONNX=hv0.onnx CALIB_IL=calib/conv-19x19-60-meta/input_list.txt \
 OUT_DIR=out MODEL_NAME=b18c384nbt-humanv0 \
     python scripts/build_full18.py plain
 ```
 
-`build_full18.py` automatically detects `InputMeta` in the ONNX and reads the channel
-count (not hardcoded to 192).
+`build_full18.py` automatically detects `InputMeta` in the ONNX, reads the channel
+count (not hardcoded to 192), and writes the 10th stub field
+`metaEncoderVersion=1` accordingly.
 
 **Do not fold away the meta encoder** — folding it is equivalent to disabling
 metadata conditioning, and the model degrades into an ordinary b18.
@@ -1752,8 +1755,27 @@ python scripts/make_calib_meta.py \
     --cal-dir calib/conv-19x19-60 --out calib/conv-19x19-60-meta --channels 192
 ```
 
-Adds a column of all-zero `meta_NNNN.raw` (`[192]` float32). GTP games have no SGF
-metadata, so the engine feeds all zeros.
+Adds a column of `meta_NNNN.raw` (`[192]` float32). **This column must not be all
+zeros.**
+
+`InputMeta` is the only entry point for the human-SL prior: the engine encodes the
+`humanSLProfile` rank, time control, date and source into these 192 values, which
+`model.sgf_metadata_encoder` then adds into `trunk/initmetabias`. Calibrating on
+all zeros collapses that branch's activation range to a degenerate value:
+
+| Calibration data | `InputMeta` encoding range | scale | Consequence |
+| --- | --- | --- | --- |
+| all zeros (old) | [0, 0.0001] | 3.92e-7 | real values {0,1} clip to the top code at inference; the meta branch outputs a constant |
+| real distribution (new) | [-0.996, 1.004] | 7.84e-3 | covers {0,1} and the ±1 cos/sin terms |
+
+The symptom is that **rank has no effect at all**: `kata-raw-human-nn` under
+`kata-set-param humanSLProfile rank_9d` and `rank_15k` returns identical values
+(measured: the top-5 merely reshuffled by noise).
+
+`make_calib_meta.py` replicates `SGFMetadata::fillMetadataRow`
+(`sgfmetadata.cpp:135`) field by field. By default it sweeps 23 profiles covering
+9d–20k, `preaz_*` and `proyear_*`, alternating black/white so both the
+"player/opponent" encodings are exercised.
 
 **Both at once (50×50 + meta)**: pad first then add meta, or vice versa; the column
 order of `input_list.txt` is always `mask spatial global [meta]`.
@@ -1766,7 +1788,7 @@ inputs by column order.
 | Model | dlc | Stub | Inputs |
 | --- | --- | --- | --- |
 | `M2-b28c512nbt-s40190750-d164645490` | 77,313,088 | 140 | 3 (50×50) |
-| `b18c384nbt-humanv0` | 29,211,424 | 128 | 4 (including InputMeta) |
+| `b18c384nbt-humanv0` | 29,211,416 | 128 | 4 (including InputMeta) |
 | `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3 (19×19) |
 
 ### 11.6 Engine selection

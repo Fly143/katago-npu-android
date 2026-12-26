@@ -103,6 +103,9 @@ build-android/
 *.so
 *.a
 
+# 本地调试产物（引擎副本、探针日志、release 暂存）
+output/
+
 tmpwwj7fd6w/
 
 # onnx_to_tflite.py 的临时目录（tempfile.mkdtemp 前缀）

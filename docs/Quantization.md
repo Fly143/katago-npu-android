@@ -1614,13 +1614,16 @@ if (in->hasRowMeta && !in->rowMetaBuf.empty()) {
 
 ```bash
 # humanv0 有 InputMeta，校准数据要 4 列（mask spatial global meta）
-# meta 列可以用全 0（GTP 对局就是这样）
-FULL_ONNX=hv0.onnx CALIB_IL=<4 列 input_list> \
+# meta 列必须是真实分布，不能是全 0 —— 见 §11.4
+python scripts/make_calib_meta.py \
+    --cal-dir calib/conv-19x19-60 --out calib/conv-19x19-60-meta
+FULL_ONNX=hv0.onnx CALIB_IL=calib/conv-19x19-60-meta/input_list.txt \
 OUT_DIR=out MODEL_NAME=b18c384nbt-humanv0 \
     python scripts/build_full18.py plain
 ```
 
-`build_full18.py` 会自动检测 ONNX 里的 `InputMeta` 并读出通道数（不写死 192）。
+`build_full18.py` 会自动检测 ONNX 里的 `InputMeta` 并读出通道数（不写死 192），
+并据此把第 10 字段 `metaEncoderVersion=1` 写进存根。
 
 **不要折掉 meta 编码器** —— 折掉就等于废掉元数据条件化，模型退化成普通 b18。
 
@@ -1664,8 +1667,23 @@ python scripts/make_calib_meta.py \
     --cal-dir calib/conv-19x19-60 --out calib/conv-19x19-60-meta --channels 192
 ```
 
-加一列全 0 的 `meta_NNNN.raw`（`[192]` float32）。GTP 对局没有 SGF 元数据，
-引擎喂的就是全 0。
+加一列 `meta_NNNN.raw`（`[192]` float32）。**这一列不能是全 0。**
+
+`InputMeta` 是人谱先验的唯一入口：引擎按 `humanSLProfile` 把段位、时间控制、
+日期、来源编码成这 192 维，再经 `model.sgf_metadata_encoder` 加到
+`trunk/initmetabias`。全 0 校准会让量化器把这条支路的激活范围压成退化值：
+
+| 校准数据 | `InputMeta` 编码范围 | scale | 后果 |
+| --- | --- | --- | --- |
+| 全 0（旧） | [0, 0.0001] | 3.92e-7 | 推理时真实值 {0,1} 全部顶格截断，meta 支路输出常数 |
+| 真实分布（新） | [-0.996, 1.004] | 7.84e-3 | 覆盖 {0,1} 与 ±1 的 cos/sin |
+
+现象是**段位完全不起作用**：`kata-set-param humanSLProfile rank_9d` 与
+`rank_15k` 的 `kata-raw-human-nn` 输出逐点相同（实测 top-5 仅因噪声重排）。
+
+`make_calib_meta.py` 按 `SGFMetadata::fillMetadataRow`（`sgfmetadata.cpp:135`）
+逐字段复刻，默认用 23 个档位铺满 9d–20k、`preaz_*` 与 `proyear_*`，
+黑白各半覆盖"行棋方/对手"两种编码。
 
 **两个都要（50×50 + meta）**：先 padding 再补 meta，或者反过来，
 `input_list.txt` 的列顺序始终是 `mask spatial global [meta]`。
@@ -1677,7 +1695,7 @@ python scripts/make_calib_meta.py \
 | 模型 | dlc | 存根 | 输入 |
 | --- | --- | --- | --- |
 | `M2-b28c512nbt-s40190750-d164645490` | 77,313,088 | 140 | 3（50×50） |
-| `b18c384nbt-humanv0` | 29,211,424 | 128 | 4（含 InputMeta） |
+| `b18c384nbt-humanv0` | 29,211,416 | 128 | 4（含 InputMeta） |
 | `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
 
 ### 11.6 引擎选择

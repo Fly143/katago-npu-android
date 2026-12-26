@@ -276,8 +276,14 @@ def main():
     # 引擎从存根读模型结构 + SNPE_OUTPUT_LAYERS。后者必须填 NODE 名，
     # 填 tensor 名会报 error 204（One or more specified output layers don't exist）。
     # 这里从 DLC 里自动提取节点名，避免手工查 qairt-dlc-info 时填错。
-    stub = write_stub(I8, tag, OUTS)
-    print(f"[{tag}] stub:", stub, os.path.getsize(stub), "bytes")
+    # version 15 + metaEncoderVersion=1 的模型（humanv0）必须把第 10 字段写进
+    # 存根，否则 snpebackend 解析出 metaEncoderVersion=0 -> numInputMetaChannels=0
+    # -> requiresSGFMetadata() false -> 引擎拒绝 humanSLProfile，且 InputMeta 被
+    # 喂零，人谱先验静默丢失（见 docs/Quantization.md §11.2）。
+    meta_ver = "1" if meta_dim else None
+    stub = write_stub(I8, tag, OUTS, meta_ver)
+    print(f"[{tag}] stub:", stub, os.path.getsize(stub), "bytes"
+          + (f" (metaEncoderVersion={meta_ver})" if meta_ver else ""))
 
 
 def dlc_output_nodes(dlc_path):
@@ -308,14 +314,15 @@ def dlc_output_nodes(dlc_path):
     return [n for n in nodes if not (n in seen or seen.add(n))]
 
 
-def write_stub(dlc_path, tag, out_tensors):
+def write_stub(dlc_path, tag, out_tensors, meta_encoder_version=None):
     """生成 .bin.gz 存根（与 DLC 同名），**从 DLC 自身推导，不依赖外部骨架**。
 
-    结构（引擎 snpebackend 的解析顺序，9 行）：
+    结构（引擎 snpebackend 的解析顺序）：
       行 0    : name            = DLC 文件名（不含扩展名）
       行 1    : modelVersion    = 10008（sidecar 格式，主解析失败后回退）
       行 2-7  : 通道数          22 / 19 / 3 / 6 / 1 / 1
       行 8    : 5 个输出**节点**名，逗号分隔
+      行 9    : metaEncoderVersion（可选，仅 InputMeta 模型，humanv0 = 1）
 
     通道数对 b18/b28 都一样，用环境变量可覆盖（STUB_NUM_VALUE 等）。
     输出层名从 DLC 里自动提取（dlc_output_nodes），避免手工查 qairt-dlc-info
@@ -343,6 +350,10 @@ def write_stub(dlc_path, tag, out_tensors):
         os.environ.get("STUB_NUM_OWNERSHIP", "1"),
         ",".join(nodes),
     ]
+    # 第 10 字段：metaEncoderVersion。只有 version 15 + SGF 元数据编码器
+    # （InputMeta）的模型才写，其余模型保持 9 字段。
+    if meta_encoder_version is not None:
+        lines.append(str(meta_encoder_version))
     raw = ("\n".join(lines) + "\n").encode("ascii")
 
     dst = os.path.join(os.path.dirname(dlc_path), name + ".bin.gz")
