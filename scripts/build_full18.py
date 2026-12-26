@@ -281,9 +281,14 @@ def main():
     # -> requiresSGFMetadata() false -> 引擎拒绝 humanSLProfile，且 InputMeta 被
     # 喂零，人谱先验静默丢失（见 docs/Quantization.md §11.2）。
     meta_ver = "1" if meta_dim else None
-    stub = write_stub(I8, tag, OUTS, meta_ver)
+    pp = onnx_postprocess(ONNX)
+    if pp is None:
+        print(f"[{tag}] 警告：ONNX 元数据里没有 katago.postProcess.*，存根将不含"
+              " postProcessParams —— SNPE 后端会用默认值解码，policy/value 会错")
+    stub = write_stub(I8, tag, OUTS, meta_ver, pp)
     print(f"[{tag}] stub:", stub, os.path.getsize(stub), "bytes"
-          + (f" (metaEncoderVersion={meta_ver})" if meta_ver else ""))
+          + (f" (metaEncoderVersion={meta_ver})" if meta_ver else "")
+          + (f" (postProcess={','.join(pp)})" if pp else ""))
 
 
 def dlc_output_nodes(dlc_path):
@@ -314,7 +319,41 @@ def dlc_output_nodes(dlc_path):
     return [n for n in nodes if not (n in seen or seen.add(n))]
 
 
-def write_stub(dlc_path, tag, out_tensors, meta_encoder_version=None):
+def onnx_postprocess(onnx_path):
+    """读 ONNX 元数据里的 8 个 postProcess 参数；读不到返回 None。
+
+    `katago.postProcess.*` 是导出时写进图里的（见 dumponnx.cpp），顺序与
+    ModelPostProcessParams 一致。缺了它们，SNPE 后端只能用 ModelDesc 的默认值
+    （全 1.0），policy logits 会小 8 倍、noResult 从 0.0001 涨到 0.12。
+    """
+    try:
+        import onnx
+    except ImportError:
+        return None
+    try:
+        m = onnx.load(onnx_path, load_external_data=False)
+    except Exception:
+        return None
+    props = {p.key: p.value for p in m.metadata_props}
+    keys = [
+        "katago.postProcess.tdScoreMultiplier",
+        "katago.postProcess.scoreMeanMultiplier",
+        "katago.postProcess.scoreStdevMultiplier",
+        "katago.postProcess.leadMultiplier",
+        "katago.postProcess.varianceTimeMultiplier",
+        "katago.postProcess.shorttermValueErrorMultiplier",
+        "katago.postProcess.shorttermScoreErrorMultiplier",
+        "katago.postProcess.outputScaleMultiplier",
+    ]
+    vals = []
+    for k in keys:
+        if k not in props:
+            return None
+        vals.append(props[k])
+    return vals
+
+
+def write_stub(dlc_path, tag, out_tensors, meta_encoder_version=None, postprocess=None):
     """生成 .bin.gz 存根（与 DLC 同名），**从 DLC 自身推导，不依赖外部骨架**。
 
     结构（引擎 snpebackend 的解析顺序）：
@@ -350,10 +389,15 @@ def write_stub(dlc_path, tag, out_tensors, meta_encoder_version=None):
         os.environ.get("STUB_NUM_OWNERSHIP", "1"),
         ",".join(nodes),
     ]
-    # 第 10 字段：metaEncoderVersion。只有 version 15 + SGF 元数据编码器
-    # （InputMeta）的模型才写，其余模型保持 9 字段。
-    if meta_encoder_version is not None:
-        lines.append(str(meta_encoder_version))
+    # 第 10 字段：metaEncoderVersion。**总是写**（无 InputMeta 的模型写 0），
+    # 否则第 11 字段起的 postProcessParams 会被误读成 metaEncoderVersion。
+    if meta_encoder_version is None:
+        meta_encoder_version = "0"
+    lines.append(str(meta_encoder_version))
+    # 第 11-18 字段：ModelPostProcessParams。缺了它们 SNPE 后端只能用默认值
+    # （全 1.0），policy/value/score 全部解码错误（见 snpebackend.cpp 注释）。
+    if postprocess is not None:
+        lines.extend(postprocess)
     raw = ("\n".join(lines) + "\n").encode("ascii")
 
     dst = os.path.join(os.path.dirname(dlc_path), name + ".bin.gz")

@@ -841,6 +841,44 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
       }
     }
   }
+  // Optional tokens 11-18: ModelPostProcessParams.
+  //
+  // The 9-field stub carries no post-process parameters at all, so every SNPE
+  // model was decoded with ModelDesc's defaults (all 1.0) while the real model
+  // needs tdScore/scoreMean/scoreStdev/lead = 20, varianceTime = 40,
+  // shorttermValueError = 0.25, shorttermScoreError = 150 and
+  // outputScaleMultiplier = 8 (the scale8 activation rescaling compensation,
+  // see desc.cpp:2886). Measured symptom on SM8550 before this: policy logits
+  // 8x too small so the softmax came out nearly uniform (peak 0.007 instead of
+  // 0.30), noResult inflated from 0.0001 to 0.12, score/lead off by 20-40x.
+  // The ONNX export records all eight under katago.postProcess.* and
+  // scripts/build_full18.py copies them into the stub.
+  {
+    double pp[7];
+    bool havePP = true;
+    for (int i = 0; i < 7; i++) {
+      if (!(stubIn >> pp[i])) { havePP = false; break; }
+    }
+    if (havePP) {
+      desc.postProcessParams.tdScoreMultiplier = pp[0];
+      desc.postProcessParams.scoreMeanMultiplier = pp[1];
+      desc.postProcessParams.scoreStdevMultiplier = pp[2];
+      desc.postProcessParams.leadMultiplier = pp[3];
+      desc.postProcessParams.varianceTimeMultiplier = pp[4];
+      desc.postProcessParams.shorttermValueErrorMultiplier = pp[5];
+      desc.postProcessParams.shorttermScoreErrorMultiplier = pp[6];
+      float osm = 1.0f;
+      if (stubIn >> osm) {
+        desc.postProcessParams.outputScaleMultiplier = osm;
+      }
+      fprintf(stderr,
+              "SNPE: stub postProcess outputScale=%g scoreMean=%g lead=%g varTime=%g\n",
+              (double)desc.postProcessParams.outputScaleMultiplier,
+              desc.postProcessParams.scoreMeanMultiplier,
+              desc.postProcessParams.leadMultiplier,
+              desc.postProcessParams.varianceTimeMultiplier);
+    }
+  }
   }   // end of !fullModelSidecar
   if (desc.modelVersion > NNModelVersion::latestModelVersionImplemented)
     throw std::runtime_error("Neural net: model version " + std::to_string(desc.modelVersion)
@@ -2335,6 +2373,17 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     out.nnXLen = computeHandle->nnXLen;
     out.nnYLen = computeHandle->nnYLen;
     out.policyOptimismUsed = (float)in->policyOptimism;
+
+    // Ownership map. 之前漏了这一段：raw[kOwnershipOffset] 一直有值
+    // （SNPE-DUMP 实测 b18 -0.028..0.063、b28 -0.027..0.042），但从来没拷进
+    // out.whiteOwnerMap，于是 kata-raw-nn 的 whiteOwnership 恒为 0、App 的
+    // 归属图也拿不到数据。LiteRT 后端（litertbackend.cpp）一直有这段，
+    // 两条后端对齐即可。
+    if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
+      SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1,
+                                               computeHandle->nnYLen, computeHandle->nnXLen,
+                                               in->symmetry);
+    }
   }
 
   // 无条件落盘计时（每 64 次 eval 覆写一次）。原来只有 KATAGO_SNPE_TIME=1 才打，
