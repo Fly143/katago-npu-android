@@ -51,17 +51,22 @@ def main():
     d = gzip.decompress(open(stub_in, "rb").read())
     lines = d.split(b"\n")
 
-    # 3. 找插入点：必须落在 trunk 的 6 个 dims **之后**。
-    #    早期版本把 insert_at 写死成 11，只对「无 postProcess 的 9 字段存根」成立；
-    #    完整权重存根在通道数后还有 7 个 postProcess（20/20/20/20/40/0.25/150），
-    #    行号整体后移，写死会把 ginputw 插到 trunk 前面，报
-    #    "ginputw: trunk failed to parse num blocks or various channel parameters"。
+    # 3. 找插入点：必须落在 trunk 的**所有子层之后**、`model.norm_trunkfinal` 之前。
+    #    为什么不能插在 dims 后面：`desc.cpp` 的 `TrunkDesc` 紧跟 dims 之后解析
+    #    `initialConv`（model.conv_spatial）等主干子层，它不认识 `ginputw`。
+    #    插早了会被当成子层名，报
+    #    "ginputw: convlayer failed to parse sizes and channels and dilations"。
+    #    正确位置是 trunk 块结束、`model.norm_trunkfinal`（或 trunk/norm）之前。
     ti = next((i for i, l in enumerate(lines) if l.strip() == b"trunk"), None)
     if ti is None:
         raise SystemExit("存根里找不到 trunk 行")
-    insert_at = ti + 7          # trunk + 6 个 dims（blocks, cTrunk, c1..c4 中的后 5 个）
-    if len(lines) < insert_at:
-        raise SystemExit(f"存根格式不对（只有 {len(lines)} 行，trunk 在 {ti}）")
+    anchor = next((i for i, l in enumerate(lines)
+                   if l.strip() in (b"model.norm_trunkfinal", b"trunk/norm")), None)
+    if anchor is None:
+        raise SystemExit("存根里找不到 model.norm_trunkfinal / trunk/norm")
+    insert_at = anchor
+    if insert_at <= ti:
+        raise SystemExit(f"锚点位置异常（trunk={ti}, norm={anchor}）")
 
     # 4. 构造 ginputw 块
     # nnhead.cpp 的 ginputw 只读 2 个值（ic, oc），不是 ConvLayerDesc 的 6 个

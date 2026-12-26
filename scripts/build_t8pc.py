@@ -35,7 +35,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 校准目录与 cTrunk 可用环境变量覆盖：b18 是 384，b28 是 512
 CAL_DIR = os.environ.get("KATAGO_CAL_DIR") or os.path.join(TMP, "calib_set")
 CTRUNK = int(os.environ.get("KATAGO_CTRUNK", "384"))
-ONNX = os.path.join(TMP, "b18_taps_pool_c.onnx")
+# 图名可用 KATAGO_TAP_ONNX 覆盖（b18/b28 的 tap 图同名不同目录时方便）
+ONNX = os.environ.get("KATAGO_TAP_ONNX") or os.path.join(TMP, "b18_taps_pool_c.onnx")
 F32 = os.path.join(TMP, "b18_taps_c_f32.dlc")
 I8 = os.path.join(TMP, "b18_taps_c_i8c.dlc")
 IL = os.path.join(CAL_DIR, "input_list_c.txt")
