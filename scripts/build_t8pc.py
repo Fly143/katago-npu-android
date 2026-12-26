@@ -120,7 +120,16 @@ def quant(overrides=None, out=None, dump=False):
            "--input_dlc", F32,
            "--output_dlc", out,
            "--input_list", IL,
-           "--act_quantizer_calibration", "min-max",
+           # 校准算法由 QUANT_CAL 指定，默认 entropy。
+           # 实测（SM8550，b18 tap-split，同一 6 子局面）：
+           #   min-max   policy corr 0.9436  ownership corr 0.7391  whiteWin 0.759
+           #   entropy   policy corr 0.9769  ownership corr 0.9702  whiteWin 0.525
+           #   sqnr      policy corr 0.8100  ownership corr 0.9562  whiteWin 0.639
+           #   mse       policy corr 0.6609  ownership corr 0.9528  whiteWin 0.644
+           # entropy（KL 散度）优化的是分布匹配，对 policy 最友好；
+           # sqnr 优化数值精度，对 value 更友好但会牺牲 policy。
+           # 只有 entropy 的 top-1 与全精度参照一致。
+           "--act_quantizer_calibration", os.environ.get("QUANT_CAL", "entropy"),
            "--act_quantizer_schema", "asymmetric",
            "--param_quantizer_calibration", "min-max",
            "--param_quantizer_schema", "asymmetric",

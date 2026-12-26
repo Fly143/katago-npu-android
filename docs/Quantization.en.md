@@ -705,31 +705,51 @@ the graph outputs).
 ### 2.4 Quantization recipe
 
 ```bash
-# ACT_BW controls the width: 8 = fast (420 nnEvals/s), 16 = accurate (recommended, see §2.12)
-ACT_BW=16 python scripts/build_t8pc.py all
-ACT_BW=8  python scripts/build_t8pc.py all     # speed first
+# ACT_BW sets the width, QUANT_CAL sets the calibration algorithm (entropy by default)
+ACT_BW=8  QUANT_CAL=entropy python scripts/build_t8pc.py all   # int8, recommended
+ACT_BW=16 QUANT_CAL=entropy python scripts/build_t8pc.py all   # more accurate, 2.2x slower
 ```
 
-`build_t8pc.py` runs convert (`--quantization_overrides` carries the three taps'
-ranges) then quant (`--act_bitwidth $ACT_BW`). **The bitwidth inside the override
-follows `ACT_BW` too** — the two must agree, otherwise the DLC declares 16-bit while
-the override supplies an 8-bit scale, and the quantizer squeezes the branch back to
-8-bit width.
+`build_t8pc.py` runs convert then quant.
 
-The three taps' output ranges are explicitly widened with
-`--quantization_overrides` (calibration-set min-max hits the ceiling in real games;
-the value tap hitting the ceiling once caused a win-rate spike):
+#### Calibration algorithm (measured 2026-12-27, SM8550, b18 tap-split, same 6-stone position)
 
-| tap | Calibration min-max | After override | 8-bit step | **16-bit step** |
-| --- | --- | --- | --- | --- |
-| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** | 0.102 | 0.000397 |
-| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** | 0.090 | 0.000351 |
-| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** | **0.510** | **0.00198** |
+| Algorithm | whiteWin | whiteLead | policy corr | ownership corr | top-1 |
+| --- | --- | --- | --- | --- | --- |
+| **entropy** | **0.5249** | 0.257 | **0.9769** | **0.9702** | **✓ matches reference** |
+| min-max | 0.7589 | 2.862 | 0.9436 | 0.7391 | ✗ |
+| sqnr | **0.6390** | 1.461 | 0.8100 | 0.9562 | ✗ |
+| mse | 0.6444 | 1.404 | 0.6609 | 0.9528 | ✗ |
+| percentile 99.9 | 0.6387 | 1.267 | 0.6263 | 0.9365 | ✗ |
+| full-precision reference | 0.6157 | 0.976 | — | — | — |
 
-**The value tap is the bottleneck**: its range spans 130, giving an 8-bit step of
-0.51 — that alone breaks the value head (whiteWin 0.759 versus 0.619 reference).
-16-bit brings the step to 0.002 and whiteWin back to 0.630. **This is why
-tap-split needs 16-bit, not plain int8.**
+**`entropy` is the only choice whose top-1 matches full precision**, and it brings
+both policy and ownership correlation to 0.97. It optimizes distribution matching
+(KL divergence), which is exactly what a probability distribution like policy needs.
+
+The cost is that the value head stays off (whiteWin 0.525 versus 0.616, −14.7%).
+`sqnr` gives a better value (+3.8%) but drops policy to 0.81 — **not worth it for
+playing strength**.
+
+#### `--quantization_overrides` is not reliable
+
+The three taps' ranges were once widened via override (`conv1p [-16,10]`,
+`biasg [-12,11]`, `value [-70,60]`). **Measurement shows override cannot be relied on**:
+
+| Usage | Result |
+| --- | --- |
+| Range only (all 8-bit, value narrowed to [-50,45]) | policy fine, but **whiteWin saturates to 0.99995** |
+| Mixed width (policy 8-bit + value 16-bit) | also saturates to **0.99995** |
+| All 16-bit | fine (but that is `--act_bitwidth 16`, not the override) |
+
+**Root cause**: `--quantization_overrides`'s `bitwidth` only lands in the encoding
+metadata; HTP forces 8-bit output for any operator whose input is 8-bit. And when
+only the range is changed, the quantizer computes the scale from the override while
+the actual computation uses another, so the two disagree and the result saturates.
+
+**So do not control range via override — control it via `--act_bitwidth` and
+`--act_quantizer_calibration`.** When a narrower range is genuinely needed, move the
+cut point (§2.13) instead.
 
 ### 2.5 Calibration data
 

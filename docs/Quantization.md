@@ -667,28 +667,47 @@ python scripts/cut_taps.py \
 ### 2.4 量化配方
 
 ```bash
-# 位宽由 ACT_BW 控制：8 = 快（420 nnEvals/s），16 = 准（推荐，见 §2.12）
-ACT_BW=16 python scripts/build_t8pc.py all
-ACT_BW=8  python scripts/build_t8pc.py all     # 速度优先
+# ACT_BW 控制位宽，QUANT_CAL 控制校准算法（默认 entropy）
+ACT_BW=8 QUANT_CAL=entropy python scripts/build_t8pc.py all   # int8，推荐
+ACT_BW=16 QUANT_CAL=entropy python scripts/build_t8pc.py all  # 更高精度，慢 2.2x
 ```
 
-`build_t8pc.py` 会依次做 convert（`--quantization_overrides` 带三个 tap 的量程）
-与 quant（`--act_bitwidth $ACT_BW`）。**override 里的 bitwidth 也跟着 `ACT_BW` 走**，
-两者必须一致 —— 否则 DLC 声明 16-bit 但 override 只给了 8-bit 的 scale，
-量化器会用 override 的值把整条支路压回 8-bit 宽度。
+`build_t8pc.py` 会依次做 convert 与 quant。
 
-三个 tap 的输出量程用 `--quantization_overrides` 显式加宽（标定集 min-max 在
-真实对局会撞顶，value tap 撞顶曾导致胜率尖峰）：
+#### 校准算法（2026-12-27 实测，SM8550，b18 tap-split，同一 6 子局面）
 
-| tap | 标定 min-max | override 后 | 8-bit 步长 | **16-bit 步长** |
-| --- | --- | --- | --- | --- |
-| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** | 0.102 | 0.000397 |
-| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** | 0.090 | 0.000351 |
-| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** | **0.510** | **0.00198** |
+| 算法 | whiteWin | whiteLead | policy corr | ownership corr | top-1 |
+| --- | --- | --- | --- | --- | --- |
+| **entropy** | **0.5249** | 0.257 | **0.9769** | **0.9702** | **✓ 与参照一致** |
+| min-max | 0.7589 | 2.862 | 0.9436 | 0.7391 | ✗ |
+| sqnr | **0.6390** | 1.461 | 0.8100 | 0.9562 | ✗ |
+| mse | 0.6444 | 1.404 | 0.6609 | 0.9528 | ✗ |
+| percentile 99.9 | 0.6387 | 1.267 | 0.6263 | 0.9365 | ✗ |
+| 全精度参照 | 0.6157 | 0.976 | — | — | — |
 
-**value tap 是瓶颈**：它的量程宽达 130，8-bit 步长 0.51，直接把 value 头打穿
-（whiteWin 0.759，参照 0.619）。16-bit 步长 0.002，whiteWin 回到 0.630。
-**这也是为什么 tap-split 要用 16-bit，而不是照搬 int8。**
+**结论：`entropy` 是唯一让 top-1 与全精度一致的选择**，且 policy / ownership 的
+相关性都到 0.97。它优化的是分布匹配（KL 散度），对 policy 这种概率分布最友好。
+
+代价是 value 头仍偏（whiteWin 0.525 vs 0.616，−14.7%）。`sqnr` 的 value 更准
+（+3.8%）但 policy 会掉到 0.81，**下棋场景不划算**。
+
+#### `--quantization_overrides` 不可靠
+
+三个 tap 的量程曾试图用 override 显式加宽（`conv1p [-16,10]`、`biasg [-12,11]`、
+`value [-70,60]`）。**实测证明 override 不能依赖**：
+
+| 用法 | 结果 |
+| --- | --- |
+| 只改量程（全 8-bit，value 收窄到 [-50,45]） | policy 正常，但 **whiteWin 饱和到 0.99995** |
+| 混位宽（policy 8-bit + value 16-bit） | 同样饱和到 **0.99995** |
+| 全部 16-bit | 正常（但这是 `--act_bitwidth 16` 的功劳，不是 override） |
+
+**根因**：`--quantization_overrides` 的 `bitwidth` 只写进 encoding 元数据，
+HTP 对输入是 8-bit 的算子强制输出 8-bit；而单独调量程时，量化器按 override
+算 scale、实际计算却按另一套，两者不一致就会饱和。
+
+**所以量程不要靠 override 控制，靠 `--act_bitweight` + `--act_quantizer_calibration`
+这两个开关。** 需要更窄量程时，改切点（见 §2.13）而不是改 override。
 
 ### 2.5 校准数据
 
