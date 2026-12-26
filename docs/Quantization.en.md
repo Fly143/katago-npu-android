@@ -1368,7 +1368,7 @@ qairt-quantizer --input_dlc b28_f32.dlc --output_dlc b28_i8.dlc \
 # 4) Query the model's actual output layer names (varies by model; do not copy b28, see Pitfalls.en.md §3.19)
 snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
 
-# 5) Write the stub using the queried names (9-field metadata + the layer-name list on line 9)
+# 5) Write the stub using the queried names (18 fields: structure + layer names + postProcessParams, see §9.8)
 ```
 
 - Step 3's `--input_list` uses `calib/conv-19x19-60/input_list.txt`. Relative paths

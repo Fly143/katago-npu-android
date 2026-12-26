@@ -57,6 +57,7 @@
     - [3.23.7 fold_norm 留下的死节点无害](#3237-fold_norm-留下的死节点无害)
     - [3.23.8 存根的 gzip 字节对不上是正常的](#3238-存根的-gzip-字节对不上是正常的)
   - [3.24 特殊模型的陷阱（M2 / humanv0 / kata9x9）](#324-特殊模型的陷阱m2--humanv0--kata9x9)
+  - [3.25 存根缺 ModelPostProcessParams → policy 压平、noResult 虚高](#325-存根缺-modelpostprocessparams--policy-压平noresult-虚高)
     - [3.24.1 50×50 的 DLC 需要大棋盘引擎](#3241-5050-的-dlc-需要大棋盘引擎)
     - [3.24.2 50×50 的 DLC 支持 1–50 全部棋盘](#3242-5050-的-dlc-支持-150-全部棋盘)
     - [3.24.3 50×50 校准数据要单独造](#3243-5050-校准数据要单独造)
@@ -1000,6 +1001,51 @@ Loaded neural net with nnXLen 50 nnYLen 50
 
 `gtpForceMaxNNSize = true` 让 `nnXLen = nnYLen = Board::MAX_LEN`，
 小棋盘 padding 进大图，所以一个 50×50 的 DLC 覆盖 1–50 路。
+
+---
+
+### 3.25 存根缺 `ModelPostProcessParams` → policy 压平、noResult 虚高
+
+**症状**（SM8550 实测）：
+
+| 指标 | 修复前 | 修复后 | 全精度参照 |
+| --- | --- | --- | --- |
+| policy 峰值 | 0.0071 | **0.1939** | 0.3049 |
+| policy 最低 | 0.0022 | **0.000015** | 0.000009 |
+| noResult | 0.1897 | **0.000954** | 0.001091 |
+| ownership | 全零 | −0.741…0.701 | −0.769…0.776 |
+
+policy 的**排序完全正确**（top-5 与参照逐位相同），只是幅度被压平约 9 倍，
+所以从棋力表现上不容易发现，只有拿 `kata-raw-nn` 与全精度对拍才看得出来。
+
+**根因**：9 字段存根只描述模型结构，`desc.postProcessParams` 一直是
+`ModelDesc` 的默认值（全 1.0）。真实模型需要：
+
+```
+tdScore 20, scoreMean 20, scoreStdev 20, lead 20,
+varianceTime 40, shorttermValueError 0.25, shorttermScoreError 150,
+outputScaleMultiplier 8
+```
+
+`outputScaleMultiplier = 8` 是 **scale8 激活缩放的补偿**（`desc.cpp:2886`）：
+导出图把激活除以 8，消费端必须乘回 8。ONNX 后端在 `createComputeContext` 里
+做（`onnxbackend.cpp:125`），SNPE 后端没有。
+
+**排查路径**（按此顺序可快速收敛）：
+
+1. 怀疑 int8 精度 → 用 f32 DLC 在设备上跑，输出与 int8 逐位相同 → **排除**
+2. 怀疑 `pool_rewrite.py` 未应用 → 应用后 policy 仍 0.0098 → **排除**
+3. 怀疑 `dumponnx` 导出图本身 → onnxruntime 跑同一张图得 0.0045（与设备一致），
+   但 `katago.exe` 加载**同一个 ONNX 文件**得 0.088 → **差异只可能来自
+   postProcessParams**
+
+**修复**：存根扩到 18 字段（见 `docs/Quantization.md` §9.8），
+`scripts/build_full18.py` 自动从 ONNX 元数据 `katago.postProcess.*` 写入；
+已有存根用 `scripts/stub_add_postprocess.py` 补。
+
+**注意第 10 字段 `metaEncoderVersion` 必须写**（无 InputMeta 写 `0`）。
+少写会让第 11 字段被误读成 `metaEncoderVersion`，引擎报
+`model failed to parse varianceTimeMultiplier`。
 
 ---
 

@@ -289,7 +289,7 @@ TFLite（`libtensorflowlite.so`）为 Apache-2.0，运行期 `dlopen`，仓库�
 | 文档 | 内容 |
 | --- | --- |
 | `README.md`（本文）· [`README.en.md`](README.en.md) | 项目状态、架构、构建、上游关系、运行库来源、集成与许可 |
-| [`docs/Quantization.md`](docs/Quantization.md) · [`docs/Quantization.en.md`](docs/Quantization.en.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（9 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
+| [`docs/Quantization.md`](docs/Quantization.md) · [`docs/Quantization.en.md`](docs/Quantization.en.md) | **量化权重**：从零开始的前置条件、int8/fp16 路线、真实局面校准、**TF 直转（精度最高）**、转换与量化工具链、**存根格式**（18 字段元数据 vs 完整模型 sidecar）、`.dlc`/`.tflite` 产出、精度与速度实测 |
 | [`docs/Pitfalls.md`](docs/Pitfalls.md) · [`docs/Pitfalls.en.md`](docs/Pitfalls.en.md) | **陷阱与经验**：部署陷阱、测试口径误区、量化陷阱（mask 乘删不得、输出层名、输入顺序、缓存失效、TF 直转五个陷阱等）、实测无收益的方向 |
 | [`docs/architecture.md`](docs/architecture.md) · [`docs/architecture.en.md`](docs/architecture.en.md) | 引擎与被测 App 的进程/后端架构 |
 | [`docs/building.md`](docs/building.md) · [`docs/building.en.md`](docs/building.en.md) | **本项目构建指南**（Windows 主机 + NDK 交叉编译，从工具链安装到产物验证） |

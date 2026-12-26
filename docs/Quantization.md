@@ -1303,7 +1303,7 @@ qairt-quantizer --input_dlc b28_f32.dlc --output_dlc b28_i8.dlc \
 # 4) 查该模型的实际输出层名（各模型不同，不可照搬 b28，见 Pitfalls §3.19）
 snpe-dlc-info -i b28_i8.dlc | grep APP_READ | awk -F'|' '{print $3}'
 
-# 5) 按查到的名字写存根（9 字段元数据 + 第 9 行层名列表）
+# 5) 按查到的名字写存根（18 字段：结构 + 层名 + postProcessParams，见 §9.8）
 ```
 
 - 第 3 步的 `--input_list` 用 `calib/conv-19x19-60/input_list.txt`。

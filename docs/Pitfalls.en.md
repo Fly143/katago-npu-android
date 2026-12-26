@@ -58,6 +58,7 @@ ordered by rework cost from highest to lowest.
     - [3.23.7 Dead nodes left by fold_norm are harmless](#3237-dead-nodes-left-by-fold_norm-are-harmless)
     - [3.23.8 The stub's gzip bytes not matching is normal](#3238-the-stubs-gzip-bytes-not-matching-is-normal)
   - [3.24 Traps for special models (M2 / humanv0 / kata9x9)](#324-traps-for-special-models-m2--humanv0--kata9x9)
+  - [3.25 A stub without ModelPostProcessParams → flat policy, inflated noResult](#325-a-stub-without-modelpostprocessparams--flat-policy-inflated-noresult)
     - [3.24.1 A 50×50 DLC needs the large-board engine](#3241-a-5050-dlc-needs-the-large-board-engine)
     - [3.24.2 A 50×50 DLC supports all boards from 1 to 50](#3242-a-5050-dlc-supports-all-boards-from-1-to-50)
     - [3.24.3 50×50 calibration data must be built separately](#3243-5050-calibration-data-must-be-built-separately)
@@ -1106,6 +1107,59 @@ Loaded neural net with nnXLen 50 nnYLen 50
 
 `gtpForceMaxNNSize = true` makes `nnXLen = nnYLen = Board::MAX_LEN`, and small
 boards are padded into the large graph, so one 50×50 DLC covers boards 1–50.
+
+---
+
+### 3.25 A stub without `ModelPostProcessParams` → flat policy, inflated noResult
+
+**Symptom** (measured on SM8550):
+
+| Metric | Before | After | Full-precision reference |
+| --- | --- | --- | --- |
+| policy peak | 0.0071 | **0.1939** | 0.3049 |
+| policy floor | 0.0022 | **0.000015** | 0.000009 |
+| noResult | 0.1897 | **0.000954** | 0.001091 |
+| ownership | all zero | −0.741…0.701 | −0.769…0.776 |
+
+The policy **ordering is entirely correct** (the top-5 matches the reference bit
+for bit); only the magnitude is compressed about 9×. It is therefore easy to miss
+from playing strength alone and only shows up when `kata-raw-nn` is compared
+against full precision.
+
+**Root cause**: the 9-field stub describes only the model structure, so
+`desc.postProcessParams` stayed at ModelDesc's defaults (all 1.0). The real model
+needs:
+
+```
+tdScore 20, scoreMean 20, scoreStdev 20, lead 20,
+varianceTime 40, shorttermValueError 0.25, shorttermScoreError 150,
+outputScaleMultiplier 8
+```
+
+`outputScaleMultiplier = 8` is the compensation for the **scale8 activation
+rescaling** (`desc.cpp:2886`): the exported graph divides activations by 8 and the
+consumer must multiply back. The ONNX backend does this in `createComputeContext`
+(`onnxbackend.cpp:125`); the SNPE backend did not.
+
+**How to narrow it down** (this order converges fast):
+
+1. Suspect int8 precision → run the f32 DLC on device: output is bit-identical to
+   int8 → **ruled out**
+2. Suspect `pool_rewrite.py` was not applied → applying it still gives 0.0098 →
+   **ruled out**
+3. Suspect the `dumponnx` graph itself → onnxruntime on the same graph gives
+   0.0045 (matching the device), but `katago.exe` loading **the same ONNX file**
+   gives 0.088 → **only postProcessParams can explain the gap**
+
+**Fix**: extend the stub to 18 fields (see `docs/Quantization.en.md` §9.8).
+`scripts/build_full18.py` writes them from the ONNX metadata
+`katago.postProcess.*` automatically; use `scripts/stub_add_postprocess.py` for
+existing stubs.
+
+**Note that field 10 `metaEncoderVersion` must be present** (write `0` when there
+is no InputMeta). Omitting it makes the engine read the post-process parameters
+as `metaEncoderVersion` and fail with `model failed to parse
+varianceTimeMultiplier`.
 
 ---
 

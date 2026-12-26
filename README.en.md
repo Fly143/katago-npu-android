@@ -314,7 +314,7 @@ previous section.
 | Document | Content |
 | --- | --- |
 | `README.en.md` (this file) · [简体中文](README.md) | Project status, architecture, building, upstream relationship, runtime library sources, integration, license |
-| [`docs/Quantization.en.md`](docs/Quantization.en.md) · [简体中文](docs/Quantization.md) | **Quantizing weights**: prerequisites from zero, int8/fp16 routes, real-position calibration, **direct TF conversion (highest precision)**, conversion and quantization toolchain, **stub format** (9-field metadata vs full-model sidecar), `.dlc`/`.tflite` outputs, precision and speed measurements |
+| [`docs/Quantization.en.md`](docs/Quantization.en.md) · [简体中文](docs/Quantization.md) | **Quantizing weights**: prerequisites from zero, int8/fp16 routes, real-position calibration, **direct TF conversion (highest precision)**, conversion and quantization toolchain, **stub format** (18-field metadata vs full-model sidecar), `.dlc`/`.tflite` outputs, precision and speed measurements |
 | [`docs/Pitfalls.en.md`](docs/Pitfalls.en.md) · [简体中文](docs/Pitfalls.md) | **Pitfalls and lessons**: deployment traps, testing-methodology misconceptions, quantization traps (the mask multiply must not be deleted, output layer names, input order, cache invalidation, the five direct-TF-conversion traps, etc.), directions measured to have no benefit |
 | [`docs/architecture.en.md`](docs/architecture.en.md) · [简体中文](docs/architecture.md) | Process/backend architecture of the engine and the App under test |
 | [`docs/building.en.md`](docs/building.en.md) · [简体中文](docs/building.md) | **This repository's build guide** (Windows host + NDK cross-compilation, from toolchain installation to artifact verification) |
