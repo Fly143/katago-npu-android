@@ -42,9 +42,23 @@ IL = os.path.join(CAL_DIR, "input_list_c.txt")
 OVR = os.path.join(TMP, "tap_override.json")
 ENCJSON = os.path.join(TMP, "tap_enc_dump.json")
 
-TAPS = ["model.policy_head.conv1p/918",
-        "model.policy_head.biasg/bias/921",
-        "model.value_head.conv1/944"]
+def _detect_taps():
+    """从 ONNX 图的输出读三个 tap 名。
+
+    以前这里写死 b18 的三个张量名（conv1p/biasg/conv1），一旦把切点后移
+    （例如切到 actg/act1），图输出变了而这里没改，转换出的 DLC 仍然导出
+    旧张量，设备端报 `One or more specified output layers don't exist`，
+    fallback 到 Eigen 后 value 全零。改为自动探测。
+    """
+    import onnx
+    m = onnx.load(ONNX, load_external_data=False)
+    names = [o.name for o in m.graph.output]
+    if len(names) != 3:
+        raise SystemExit(f"{ONNX} 的输出应为 3 个 tap，实际 {len(names)}: {names}")
+    return names
+
+
+TAPS = _detect_taps()
 
 # Widened tap ranges (calib min-max was p/g [-13.5,8.2]/[-9.8,9.4], v [-52.4,39.7];
 # live app evals hit the v ceiling 39.84 -> spikes). ~35% margin on value,
