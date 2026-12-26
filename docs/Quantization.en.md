@@ -39,8 +39,10 @@ speed measurements.
   - [2.9 Environment variables](#29-environment-variables)
   - [2.10 The HTP offline cache (the easiest step to miss, with the most hidden consequences)](#210-the-htp-offline-cache-the-easiest-step-to-miss-with-the-most-hidden-consequences)
   - [2.11 Script list](#211-script-list)
+  - [2.12 tap-split + 16-bit measurements](#212-tap-split--16-bit-measurements-2026-12-26-sm8550)
+  - [2.13 The `dlc.cache` trap](#213-the-dlccache-trap-why-i-changed-it-but-nothing-happened)
 - [3. DLC: full graph (head inside the graph)](#3-dlc-full-graph-head-inside-the-graph)
-  - [3.1 Why switching from tap-split to the full graph](#31-why-switching-from-tap-split-to-the-full-graph)
+  - [3.1 Why switching from tap-split to the full graph (overturned)](#31-why-switching-from-tap-split-to-the-full-graph-overturned-see-212)
   - [3.2 Structure](#32-structure)
   - [3.3 Build method](#33-build-method)
   - [3.4 Measurements](#34-measurements)
@@ -618,22 +620,52 @@ range:
 
 | tap | Node | Channels | Already done in-graph | Added on CPU |
 | --- | --- | --- | --- | --- |
-| policy local | `model.policy_head.conv1p/918` | 48 | none (pre gpbias) | MISH + mask + global bias + bnRelu + 1x1 conv |
-| policy global | `model.policy_head.biasg/bias/921` | 48 | conv1g + normalization (pre MISH) | MISH + mask + gpool + 1x1 projection |
-| value | `model.value_head.conv1/944` | 48 | conv1 + normalization + activation | mask + gpool + two fully-connected layers |
+| policy local | `model.policy_head.conv1p/918` | 48 | Conv1x1 (pre gpbias) | MISH + mask + global bias + bnRelu + 1x1 conv |
+| policy global | `model.policy_head.biasg/bias/921` | 48 | Conv1g + bias (pre norm / pre MISH) | bnRelu + MISH + mask + gpool + 1x1 projection |
+| value | `model.value_head.conv1/944` | 48 | **Conv1x1 (pre norm / pre activation)** | bnRelu + mask + gpool + two fully-connected layers |
 
-`TAP_POST_ACT` declares which taps are already activated in-graph. If unset, all
-three taps are treated as "not activated" and the CPU side adds `bnRelu`.
+> **2026-12-26 correction**: this table used to describe the value tap as
+> "conv1 + normalization + activation", which does not match reality.
+> `cut_taps.py` cuts the `Conv2d` output — **both normalization and activation are
+> still outside the graph**. The difference is fatal; see the `TAP_POST_ACT` trap.
 
-### 2.3 The graph-rewrite chain (5 steps)
+**The `TAP_POST_ACT` trap (hit in practice)**
+
+The stub line `TAP_POST_ACT=p,g,v` declares which taps are **already activated
+in-graph**; once declared, the CPU side skips `bnRelu`. If the declaration does not
+match the actual cut point, value collapses:
+
+| Stub declaration | Graph cut point | Result |
+| --- | --- | --- |
+| `TAP_POST_ACT=v` | `conv1` (pre norm) | value outputs `[0, 0, 1]`, whiteWin **0.000000** |
+| none | `conv1` (pre norm) | whiteWin **0.758894**, value normal |
+
+The tap stub shipped in `go/newfolder/3` must **not** carry a `TAP_POST_ACT` line
+(all three taps sit before their activation). Only if a cut point is later moved
+past the activation should `p` / `g` / `v` be added accordingly.
+
+### 2.3 The graph-rewrite chain (6 steps)
 
 | # | Script | Input → Output | What it does |
 | --- | --- | --- | --- |
-| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_full.onnx` | Exports the full graph; `-skip-scale8` is **required** |
-| 2 | (trunk rewire) | `b18_full.onnx` → `b18_gembed.onnx` | Removes `InputGlobal`; feeds the CPU-computed `ginputresult` instead |
-| 3 | `scripts/cut_taps.py` | `b18_gembed.onnx` + `b18_full.onnx` → `b18_taps.onnx` | Forward BFS from the end of the trunk to the 3 taps, grafting the first head convolution into the graph |
+| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_ns8.onnx` | Exports the full graph; `-skip-scale8` is **required** |
+| 2 | `scripts/trunk_gembed.py` | `b18_ns8.onnx` → `b18_gembed.onnx` | Deletes `model.linear_global`; renames its output `ginputresult` and makes it a graph input |
+| 3 | `scripts/cut_taps.py` | `b18_gembed.onnx` + `b18_ns8.onnx` → `b18_taps.onnx` | Forward BFS from the end of the trunk to the 3 taps, grafting the first head convolution into the graph |
 | 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)` |
 | 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | Folds the mask scalar chain; **keeps** the mask multiply, replacing it with `Mul(x, const 1.0)` |
+| 6 | `scripts/make_gembed_calib.py` | `b18_ns8.onnx` + `conv-19x19-60e` → `calib/tap-19x19` | Computes `gembed` (`global @ ginputw`) and writes `input_list_c.txt` |
+
+Step 2 is the script added on 2026-12-26 (this step had no automation before).
+Its two traps:
+
+- **The new input must be named exactly `ginputresult`, and every downstream
+  reference must be rewritten in sync.** Renaming without rewriting references
+  fails with `Node input '...' is not a graph input`; keeping another name makes
+  `rewrite_*` and `build_t8pc` fail to find it by name, so `has_ginputresult`
+  becomes false and validation is silently skipped.
+- The deleted `model.linear_global.W` is still needed by
+  `make_gembed_calib.py` (read from the **full** graph), so step 6's `--onnx` must
+  point at the full graph, not the trunk graph.
 
 Two traps in step 3:
 
@@ -645,25 +677,31 @@ Two traps in step 3:
 ### 2.4 Quantization recipe
 
 ```bash
-qairt-quantizer \
-  --input_dlc b18_taps_c_f32.dlc --output_dlc b18_taps_c_i8c.dlc \
-  --input_list calib_set/input_list_c.txt \
-  --act_quantizer_calibration min-max --act_quantizer_schema asymmetric \
-  --param_quantizer_calibration min-max --param_quantizer_schema asymmetric \
-  --apply_algorithms cle --use_per_channel_quantization \
-  --target_backend HTP \
-  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
+# ACT_BW controls the width: 8 = fast (420 nnEvals/s), 16 = accurate (recommended, see §2.12)
+ACT_BW=16 python scripts/build_t8pc.py all
+ACT_BW=8  python scripts/build_t8pc.py all     # speed first
 ```
+
+`build_t8pc.py` runs convert (`--quantization_overrides` carries the three taps'
+ranges) then quant (`--act_bitwidth $ACT_BW`). **The bitwidth inside the override
+follows `ACT_BW` too** — the two must agree, otherwise the DLC declares 16-bit while
+the override supplies an 8-bit scale, and the quantizer squeezes the branch back to
+8-bit width.
 
 The three taps' output ranges are explicitly widened with
 `--quantization_overrides` (calibration-set min-max hits the ceiling in real games;
 the value tap hitting the ceiling once caused a win-rate spike):
 
-| tap | Calibration min-max | After override |
-| --- | --- | --- |
-| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** |
-| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** |
-| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** |
+| tap | Calibration min-max | After override | 8-bit step | **16-bit step** |
+| --- | --- | --- | --- | --- |
+| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** | 0.102 | 0.000397 |
+| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** | 0.090 | 0.000351 |
+| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** | **0.510** | **0.00198** |
+
+**The value tap is the bottleneck**: its range spans 130, giving an 8-bit step of
+0.51 — that alone breaks the value head (whiteWin 0.759 versus 0.619 reference).
+16-bit brings the step to 0.002 and whiteWin back to 0.630. **This is why
+tap-split needs 16-bit, not plain int8.**
 
 ### 2.5 Calibration data
 
@@ -807,6 +845,8 @@ See [`Pitfalls.en.md`](Pitfalls.en.md) §3.13 for details.
 
 | Script | Purpose |
 | --- | --- |
+| `scripts/trunk_gembed.py` | Trunk rewire: deletes `linear_global`, renames its output `ginputresult` as a new input |
+| `scripts/make_gembed_calib.py` | Computes `gembed` (`global @ ginputw`) to fill the calibration column |
 | `scripts/cut_taps.py` | Grafts the 3 taps into the trunk graph |
 | `scripts/rewrite_b18_pool.py` | `ReduceSum/Max` → `AveragePool/MaxPool` |
 | `scripts/rewrite_mask_fold.py` | Folds the mask scalar chain + changes the mask multiply to a constant multiply |
@@ -825,13 +865,87 @@ See [`Pitfalls.en.md`](Pitfalls.en.md) §3.13 for details.
 
 ---
 
+### 2.12 tap-split + 16-bit measurements (2026-12-26, SM8550)
+
+tap-split only shows its value under 16-bit activations — the 8-bit value tap step
+of 0.51 breaks the value head; 16-bit rescues it. Measured (b18, same 6-stone
+position, `kata-raw-nn 0`):
+
+| Variant | policy max | whiteWin | whiteLead | varTimeLeft | ownership range |
+| --- | --- | --- | --- | --- | --- |
+| **tap 16-bit (new)** | **0.29297** | **0.629751** | **1.183** | **47.252** | **-0.765 … 0.772** |
+| Device float DLC | 0.28962 | 0.622587 | 1.196 | 47.978 | -0.766 … 0.776 |
+| Desktop full precision | 0.30493 | 0.615682 | 0.976 | 48.463 | -0.769 … 0.776 |
+| Full graph 16-bit (old) | 0.29932 | 0.618881 | 1.091 | 47.707 | -0.707 … 0.700 |
+| Full graph int8 | 0.19394 | 0.797129 | 2.448 | 27.726 | -0.741 … 0.701 |
+| tap 8-bit | 0.23462 | 0.758894 | 2.862 | 35.835 | -0.659 … 0.754 |
+
+Correlation (361 points, against desktop full precision):
+
+| Variant | policy corr | ownership corr |
+| --- | --- | --- |
+| **tap 16-bit** | **0.9984** | **0.9979** |
+| Full graph 16-bit | 0.9986 | 0.9957 |
+| Full graph int8 | 0.9072 | 0.6621 |
+
+Speed (3×2000 visits, warm cache):
+
+| Variant | Time |
+| --- | --- |
+| Full graph 8-bit | 10 s |
+| **tap 16-bit** | **24 s** |
+| Full graph 16-bit | 25 s |
+
+**Conclusion**: tap 16-bit matches full-graph 16-bit on speed (24 vs 25 s) but has
+better ownership correlation (0.9979 vs 0.9957) and a range closer to float
+(0.772 vs 0.700). **b18 has been switched to tap 16-bit.**
+
+### 2.13 The `dlc.cache` trap (why "I changed it but nothing happened")
+
+The engine writes `xxx.dlc.cache` next to the `.dlc` (HTP offline cache). **As long
+as the cache exists, replacing the `.dlc` has no effect** — the engine reads the
+cache.
+
+Hit in practice: after swapping int8 for 16-bit the output was **bit-identical**,
+which looked like "16-bit didn't take effect". In fact
+`taptest/kata1-b18c384nbt-*.dlc.cache` was still the int8 one.
+
+```bash
+adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
+```
+
+Once cleared the output immediately became the 16-bit result (whiteWin 0.759 →
+0.630). **If a swapped DLC shows unchanged output, delete the cache first.**
+
+---
+
 ## 3. DLC: full graph (head inside the graph)
 
-### 3.1 Why switching from tap-split to the full graph
+### 3.1 Why switching from tap-split to the full graph (overturned, see §2.12)
 
-After tap-split moves the head to CPU, the float head consumes int8 taps that were
-**not co-calibrated with the trunk**, so value precision loss is significant. The
-full graph lets the quantizer calibrate trunk + head together, so errors cooperate.
+> **2026-12-26 revision**: the judgement below contradicts the measurements. It is
+> kept to record how the decision was made.
+
+**Original text**: after tap-split moves the head to CPU, the float head consumes
+int8 taps that were **not co-calibrated with the trunk**, so value precision loss is
+significant. The full graph lets the quantizer calibrate trunk + head together, so
+errors cooperate.
+
+**What overturns it** (60 positions seed 99, plus SM8550 same-position runs):
+
+| Variant | policy corr | ownership corr | whiteWin | 3×2000 visits |
+| --- | --- | --- | --- | --- |
+| **tap 16-bit** | **0.9984** | **0.9979** | **0.6298** | **24 s** |
+| Full graph 16-bit | 0.9986 | 0.9957 | 0.6189 | 25 s |
+| tap int8 | 0.9755 | — | 0.7589 | — |
+| Full graph int8 | 0.9072 | 0.6621 | 0.7971 | 10 s |
+
+tap-split's **only real weakness is the value tap's wide range** ([-70, 60], 8-bit
+step 0.51). At 16-bit (step 0.002) it disappears, matching full-graph 16-bit on
+speed while beating it on ownership.
+
+**Current conclusion**: default to tap-split + 16-bit; `dlc.cache` must be cleared
+along with the DLC (§2.13).
 
 ### 3.2 Structure
 

@@ -59,6 +59,8 @@ ordered by rework cost from highest to lowest.
     - [3.23.8 The stub's gzip bytes not matching is normal](#3238-the-stubs-gzip-bytes-not-matching-is-normal)
   - [3.24 Traps for special models (M2 / humanv0 / kata9x9)](#324-traps-for-special-models-m2--humanv0--kata9x9)
   - [3.25 A stub without ModelPostProcessParams → flat policy, inflated noResult](#325-a-stub-without-modelpostprocessparams--flat-policy-inflated-noresult)
+  - [3.26 TAP_POST_ACT disagrees with the cut point → value outputs [0,0,1]](#326-tap_post_act-disagrees-with-the-cut-point--value-outputs-001)
+  - [3.27 Replaced the .dlc but output is bit-identical — dlc.cache](#327-replaced-the-dlc-but-output-is-bit-identical--dlccache)
     - [3.24.1 A 50×50 DLC needs the large-board engine](#3241-a-5050-dlc-needs-the-large-board-engine)
     - [3.24.2 A 50×50 DLC supports all boards from 1 to 50](#3242-a-5050-dlc-supports-all-boards-from-1-to-50)
     - [3.24.3 50×50 calibration data must be built separately](#3243-5050-calibration-data-must-be-built-separately)
@@ -1204,6 +1206,66 @@ existing stubs.
 is no InputMeta). Omitting it makes the engine read the post-process parameters
 as `metaEncoderVersion` and fail with `model failed to parse
 varianceTimeMultiplier`.
+
+---
+
+### 3.26 `TAP_POST_ACT` disagrees with the graph's cut point → value outputs `[0,0,1]`
+
+**Symptom**: a tap-split model loads fine, policy is normal and
+`whiteOwnership` carries values, but `whiteWin = 0.000000`,
+`whiteLoss = 0.000000`, `noResult = 1.000000`, `whiteLead ≈ 0` and
+`varTimeLeft` is only 0.006 — as if the value head were dead.
+
+**Cause**: the stub line `TAP_POST_ACT=v` declares "the value tap is already
+activated in-graph", so `computeNNHeadTaps` on the CPU only runs `actMask` and
+**skips `bnRelu`** (see `nnhead.cpp`). But `cut_taps.py` cuts
+`model.value_head.conv1/944`, which is the `Conv2d` output — **both normalization
+and activation are still outside the graph**. Without that `bnRelu` the value
+numbers are completely wrong.
+
+**Measured** (b18, same 6-stone position):
+
+| Stub | whiteWin | whiteLead | varTimeLeft |
+| --- | --- | --- | --- |
+| with `TAP_POST_ACT=v` | **0.000000** | **-0.000** | **0.006** |
+| without (our cut points) | **0.758894** | **2.862** | **35.835** |
+
+**Fix**: delete the `TAP_POST_ACT` line from the stub. All three of our taps
+(`conv1p` / `biasg` / `value conv1`) sit **before** their activation, so none of
+them should be declared. Only if a cut point is later moved past the activation
+should `p` / `g` / `v` be written accordingly.
+
+**Diagnostic**: `split model detected, head weights loaded` only means the head
+weights parsed — it says nothing about `TAP_POST_ACT` matching the graph.
+All-zero/all-one value is the signature of this bug.
+
+---
+
+### 3.27 Replaced the `.dlc` but the output is bit-identical — `dlc.cache` is at fault
+
+**Symptom**: swap an int8 DLC for a 16-bit one, re-measure, and the output is
+**exactly the same** — down to every policy digit. Easy to misread as "16-bit
+didn't take effect" or "the engine cached the graph".
+
+**Cause**: the engine writes `xxx.dlc.cache` next to the `.dlc` (HTP offline
+cache). **As long as the cache exists the engine reads the cache, not the
+`.dlc`.** Replacing the file does not invalidate it.
+
+**Measured**: the int8 and 16-bit runs produced identical output; `ls` showed
+`kata1-b18c384nbt-*.dlc.cache` (55,739,520 bytes, timestamped from the earlier
+run). After deleting it the result immediately became the 16-bit one
+(whiteWin 0.759 → **0.630**).
+
+**Fix**:
+
+```bash
+adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
+```
+
+**Rule of thumb**: when two runs of the same model under different configurations
+give bit-identical output, the cache was almost certainly not cleared. Either
+replace `.dlc` and `.dlc.cache` together, or leave only the `.dlc` and let the
+engine rebuild.
 
 ---
 

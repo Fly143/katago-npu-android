@@ -31,10 +31,14 @@ SDK = os.environ.get("QAIRT_SDK") or sys.exit("请设置 QAIRT_SDK 指向 QAIRT 
 PY = os.environ.get("KATAGO_PY") or sys.exit("请设置 KATAGO_PY 指向 Python 解释器")
 TMP = os.environ.get("KATAGO_TMP") or sys.exit("请设置 KATAGO_TMP 指向工作目录")
 BIN = os.path.join(SDK, "bin", "x86_64-windows-msvc")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 校准目录与 cTrunk 可用环境变量覆盖：b18 是 384，b28 是 512
+CAL_DIR = os.environ.get("KATAGO_CAL_DIR") or os.path.join(TMP, "calib_set")
+CTRUNK = int(os.environ.get("KATAGO_CTRUNK", "384"))
 ONNX = os.path.join(TMP, "b18_taps_pool_c.onnx")
 F32 = os.path.join(TMP, "b18_taps_c_f32.dlc")
 I8 = os.path.join(TMP, "b18_taps_c_i8c.dlc")
-IL = os.path.join(TMP, "calib_set", "input_list_c.txt")
+IL = os.path.join(CAL_DIR, "input_list_c.txt")
 OVR = os.path.join(TMP, "tap_override.json")
 ENCJSON = os.path.join(TMP, "tap_enc_dump.json")
 
@@ -68,12 +72,17 @@ def run(cmd):
 
 
 def make_override(path, ranges):
+    # 位宽跟着 ACT_BW 走：value tap 的量程宽达 [-70,60]，8-bit 步长 0.51 会
+    # 把 value 头打穿（whiteWin 0.759 vs 参照 0.619）。16-bit 步长 0.002，
+    # 实测 whiteWin 回到 0.62 量级。
+    bw = int(os.environ.get("ACT_BW", "16"))
+    qmax = float((1 << bw) - 1)
     act = {}
     for name, (lo, hi) in ranges.items():
-        scale = (hi - lo) / 255.0
+        scale = (hi - lo) / qmax
         zp = round(-lo / scale)
         act[name] = [{
-            "bitwidth": 8,
+            "bitwidth": bw,
             "min": lo,
             "max": hi,
             "scale": scale,
@@ -82,19 +91,19 @@ def make_override(path, ranges):
     doc = {"activation_encodings": act, "param_encodings": {}}
     with open(path, "w") as f:
         json.dump(doc, f, indent=2)
-    print("wrote", path)
+    print("wrote", path, f"(bitwidth={bw})")
     return doc
 
 
 def convert(overrides=None):
     if os.path.exists(F32):
         os.remove(F32)
-    args = [PY, r"D:\DS\_tmp\conv_wrap.py",
+    args = [PY, os.path.join(REPO, "scripts", "conv_wrap.py"),
             "--input_network", ONNX,
             "--output_path", F32,
             "-d", "InputSpatial", "1,22,19,19",
             "-d", "InputMask", "1,1,19,19",
-            "-d", "ginputresult", "1,384,1,1"]
+            "-d", "ginputresult", f"1,{CTRUNK},1,1"]
     for t in TAPS:
         args += ["--out_name", t]
     if overrides:
@@ -152,7 +161,7 @@ def make_input_list(path=IL):
     """
     import glob
     rows = []
-    for sp in sorted(glob.glob(r"D:\DS\_tmp\calib_set\spatial_*.raw")):
+    for sp in sorted(glob.glob(os.path.join(CAL_DIR, "spatial_*.raw"))):
         gp = sp.replace("spatial_", "gembed_")
         mk = sp.replace("spatial_", "mask_")
         rows.append(f"{sp} {gp} {mk}")

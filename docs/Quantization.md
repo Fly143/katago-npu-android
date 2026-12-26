@@ -38,8 +38,10 @@
   - [2.9 环境变量](#29-环境变量)
   - [2.10 HTP 离线缓存（最容易漏、后果最隐蔽的一步）](#210-htp-离线缓存最容易漏后果最隐蔽的一步)
   - [2.11 脚本清单](#211-脚本清单)
+  - [2.12 tap-split + 16-bit 实测](#212-tap-split--16-bit-实测2026-12-26sm8550)
+  - [2.13 `dlc.cache` 陷阱](#213-dlccache-陷阱会导致改了没效果)
 - [三、DLC：完整图（head 在图内）](#三dlc完整图head-在图内)
-  - [3.1 为什么从 tap-split 改为完整图](#31-为什么从-tap-split-改为完整图)
+  - [3.1 为什么从 tap-split 改为完整图（已推翻）](#31-为什么从-tap-split-改为完整图该判断已被推翻见-212)
   - [3.2 结构](#32-结构)
   - [3.3 构建方法](#33-构建方法)
   - [3.4 实测](#34-实测)
@@ -591,24 +593,48 @@ python scripts/quantize_tflite.py float.tflite int8.tflite --rep-dir ./calib
 
 | tap | 节点 | 通道 | 图内已做什么 | CPU 侧补什么 |
 | --- | --- | --- | --- | --- |
-| policy 局部 | `model.policy_head.conv1p/918` | 48 | 无（pre gpbias） | MISH + mask + 全局偏置 + bnRelu + 1x1 卷积 |
-| policy 全局 | `model.policy_head.biasg/bias/921` | 48 | conv1g + 归一化（pre MISH） | MISH + mask + gpool + 1x1 投影 |
-| value | `model.value_head.conv1/944` | 48 | conv1 + 归一化 + 激活 | mask + gpool + 两层全连接 |
+| policy 局部 | `model.policy_head.conv1p/918` | 48 | Conv1x1（pre gpbias） | MISH + mask + 全局偏置 + bnRelu + 1x1 卷积 |
+| policy 全局 | `model.policy_head.biasg/bias/921` | 48 | Conv1g + bias（pre norm / pre MISH） | bnRelu + MISH + mask + gpool + 1x1 投影 |
+| value | `model.value_head.conv1/944` | 48 | **Conv1x1（pre norm / pre 激活）** | bnRelu + mask + gpool + 两层全连接 |
 
-`TAP_POST_ACT` 声明哪些 tap 已在图内激活。不设则三个 tap 都按「未激活」处理，
-CPU 侧补 `bnRelu`。
+> **2026-12-26 修正**：本表原来把 value 写成「conv1 + 归一化 + 激活」，与实测不符。
+> `cut_taps.py` 切的是 `Conv2d` 的输出，**归一化和激活都还在图外**。
+> 差别很致命：见下面的 `TAP_POST_ACT` 陷阱。
 
-### 2.3 图改写链条（5 步）
+**`TAP_POST_ACT` 陷阱（实测踩过）**
+
+存根里的 `TAP_POST_ACT=p,g,v` 声明哪些 tap **已在图内激活**，声明后 CPU 侧就不再
+补 `bnRelu`。如果声明与图的实际切点不符，value 会直接崩掉：
+
+| 存根声明 | 图的切点 | 结果 |
+| --- | --- | --- |
+| `TAP_POST_ACT=v` | `conv1`（pre norm） | value 输出 `[0, 0, 1]`，whiteWin **0.000000** |
+| 无声明 | `conv1`（pre norm） | whiteWin **0.758894**，value 正常 |
+
+`go/newfolder/3` 分发的 tap 存根**不能有 `TAP_POST_ACT` 行**（我们三个 tap 都在激活之前）。
+若哪天把切点后移到激活之后，才需要按实际情况加 `p` / `g` / `v`。
+
+### 2.3 图改写链条（6 步）
 
 | # | 脚本 | 输入 → 输出 | 做了什么 |
 | --- | --- | --- | --- |
-| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_full.onnx` | 导出全图，**必须** `-skip-scale8` |
-| 2 | （trunk 改接） | `b18_full.onnx` → `b18_gembed.onnx` | 去掉 `InputGlobal`，改喂 CPU 算好的 `ginputresult` |
-| 3 | `scripts/cut_taps.py` | `b18_gembed.onnx` + `b18_full.onnx` → `b18_taps.onnx` | 从 trunk 末尾前向 BFS 到 3 个 tap，把头部第一层卷积嫁接进图 |
+| 1 | `katago dumponnx` | `b18.bin.gz` → `b18_ns8.onnx` | 导出全图，**必须** `-skip-scale8` |
+| 2 | `scripts/trunk_gembed.py` | `b18_ns8.onnx` → `b18_gembed.onnx` | 删 `model.linear_global`，把它的输出改名 `ginputresult` 作为新输入 |
+| 3 | `scripts/cut_taps.py` | `b18_gembed.onnx` + `b18_ns8.onnx` → `b18_taps.onnx` | 从 trunk 末尾前向 BFS 到 3 个 tap，把头部第一层卷积嫁接进图 |
 | 4 | `scripts/rewrite_b18_pool.py` | `b18_taps.onnx` → `b18_taps_pool.onnx` | `ReduceSum/ReduceMax(x,[2,3])` → `AveragePool/MaxPool(19x19)` |
 | 5 | `scripts/rewrite_mask_fold.py` | `b18_taps_pool.onnx` → `b18_taps_pool_c.onnx` | 折叠 mask 标量链；**保留** mask 乘并换成 `Mul(x, const 1.0)` |
+| 6 | `scripts/make_gembed_calib.py` | `b18_ns8.onnx` + `conv-19x19-60e` → `calib/tap-19x19` | 算出 `gembed`（`global @ ginputw`）并写 `input_list_c.txt` |
 
-第 3 步的两个陷阱：
+第 2 步是 2026-12-26 新增的脚本（原来这步没有自动化）。它的两个坑：
+
+- **新输入的名字必须统一成 `ginputresult`**，并**同步改写下游所有引用**。
+  直接改名不改编引用会报 `Node input '...' is not a graph input`；名字不叫
+  `ginputresult` 则后续 `rewrite_*` / `build_t8pc` 都按名字找不到它，
+  `has_ginputresult` 判成 false、静默跳过校验。
+- 删掉的 `model.linear_global.W` 在 `make_gembed_calib.py` 里还要用（从**全图**读），
+  所以第 6 步的 `--onnx` 必须传全图，不能传 trunk 图。
+
+第 3 步的两个坑：
 
 - **输出形状必须写死**。留 `None` 会让转换器的 layout 变换把通道维推成错的 48。
 - **节点必须按全图原始下标排序**。DFS 收集顺序是任意的，而转换器要求生产者先于消费者。
@@ -616,24 +642,28 @@ CPU 侧补 `bnRelu`。
 ### 2.4 量化配方
 
 ```bash
-qairt-quantizer \
-  --input_dlc b18_taps_c_f32.dlc --output_dlc b18_taps_c_i8c.dlc \
-  --input_list calib_set/input_list_c.txt \
-  --act_quantizer_calibration min-max --act_quantizer_schema asymmetric \
-  --param_quantizer_calibration min-max --param_quantizer_schema asymmetric \
-  --apply_algorithms cle --use_per_channel_quantization \
-  --target_backend HTP \
-  --act_bitwidth 8 --weights_bitwidth 8 --bias_bitwidth 8 --float_bitwidth 32
+# 位宽由 ACT_BW 控制：8 = 快（420 nnEvals/s），16 = 准（推荐，见 §2.12）
+ACT_BW=16 python scripts/build_t8pc.py all
+ACT_BW=8  python scripts/build_t8pc.py all     # 速度优先
 ```
+
+`build_t8pc.py` 会依次做 convert（`--quantization_overrides` 带三个 tap 的量程）
+与 quant（`--act_bitwidth $ACT_BW`）。**override 里的 bitwidth 也跟着 `ACT_BW` 走**，
+两者必须一致 —— 否则 DLC 声明 16-bit 但 override 只给了 8-bit 的 scale，
+量化器会用 override 的值把整条支路压回 8-bit 宽度。
 
 三个 tap 的输出量程用 `--quantization_overrides` 显式加宽（标定集 min-max 在
 真实对局会撞顶，value tap 撞顶曾导致胜率尖峰）：
 
-| tap | 标定 min-max | override 后 |
-| --- | --- | --- |
-| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** |
-| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** |
-| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** |
+| tap | 标定 min-max | override 后 | 8-bit 步长 | **16-bit 步长** |
+| --- | --- | --- | --- | --- |
+| conv1p | [-13.5, 8.2] | **[-16.0, 10.0]** | 0.102 | 0.000397 |
+| biasg | [-9.8, 9.4] | **[-12.0, 11.0]** | 0.090 | 0.000351 |
+| value conv1 | [-52.4, 39.7] | **[-70.0, 60.0]** | **0.510** | **0.00198** |
+
+**value tap 是瓶颈**：它的量程宽达 130，8-bit 步长 0.51，直接把 value 头打穿
+（whiteWin 0.759，参照 0.619）。16-bit 步长 0.002，whiteWin 回到 0.630。
+**这也是为什么 tap-split 要用 16-bit，而不是照搬 int8。**
 
 ### 2.5 校准数据
 
@@ -772,6 +802,8 @@ SM8850 用 `sm8850`（v81）。用错 SoC 生成的缓存不会被设备接受�
 
 | 脚本 | 用途 |
 | --- | --- |
+| `scripts/trunk_gembed.py` | trunk 改接：删 `linear_global`，输出改名 `ginputresult` 作为新输入 |
+| `scripts/make_gembed_calib.py` | 算 `gembed`（`global @ ginputw`）补校准列 |
 | `scripts/cut_taps.py` | 把 3 个 tap 嫁接进 trunk 图 |
 | `scripts/rewrite_b18_pool.py` | `ReduceSum/Max` → `AveragePool/MaxPool` |
 | `scripts/rewrite_mask_fold.py` | 折叠 mask 标量链 + mask 乘改常量乘 |
@@ -790,12 +822,79 @@ SM8850 用 `sm8850`（v81）。用错 SoC 生成的缓存不会被设备接受�
 
 ---
 
+### 2.12 tap-split + 16-bit 实测（2026-12-26，SM8550）
+
+tap-split 的价值在 16-bit 激活下才真正体现 —— 8-bit 的 value tap 步长 0.51 会把
+value 头打穿，16-bit 才把它救回来。实测（b18，同一 6 子局面，`kata-raw-nn 0`）：
+
+| 方案 | policy max | whiteWin | whiteLead | varTimeLeft | ownership 范围 |
+| --- | --- | --- | --- | --- | --- |
+| **tap 16-bit（新）** | **0.29297** | **0.629751** | **1.183** | **47.252** | **−0.765 … 0.772** |
+| 设备 float DLC | 0.28962 | 0.622587 | 1.196 | 47.978 | −0.766 … 0.776 |
+| 桌面全精度 | 0.30493 | 0.615682 | 0.976 | 48.463 | −0.769 … 0.776 |
+| 完整图 16-bit（旧） | 0.29932 | 0.618881 | 1.091 | 47.707 | −0.707 … 0.700 |
+| 完整图 int8 | 0.19394 | 0.797129 | 2.448 | 27.726 | −0.741 … 0.701 |
+| tap 8-bit | 0.23462 | 0.758894 | 2.862 | 35.835 | −0.659 … 0.754 |
+
+相关性（361 点，对比桌面全精度）：
+
+| 方案 | policy corr | ownership corr |
+| --- | --- | --- |
+| **tap 16-bit** | **0.9984** | **0.9979** |
+| 完整图 16-bit | 0.9986 | 0.9957 |
+| 完整图 int8 | 0.9072 | 0.6621 |
+
+速度（3×2000 visits，热缓存）：
+
+| 方案 | 耗时 |
+| --- | --- |
+| 完整图 8-bit | 10 秒 |
+| **tap 16-bit** | **24 秒** |
+| 完整图 16-bit | 25 秒 |
+
+**结论**：tap 16-bit 与完整图 16-bit 速度相当（24 vs 25 秒），但
+ownership 相关性更好（0.9979 vs 0.9957），量程也更接近 float（0.772 vs 0.700）。
+**b18 已切到 tap 16-bit。**
+
+### 2.13 `dlc.cache` 陷阱（会导致「改了没效果」）
+
+引擎会在 `.dlc` 旁边生成 `xxx.dlc.cache`（HTP 离线缓存）。**只要 cache 存在，
+换掉 `.dlc` 也不会生效** —— 引擎读的是缓存。
+
+实测踩过：int8 换 16-bit 后输出**逐位相同**，看起来像"16-bit 没生效"，
+实际是 `taptest/kata1-b18c384nbt-*.dlc.cache` 还是 int8 那版。
+
+```bash
+adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
+```
+
+清掉后输出立刻变成 16-bit 的结果（whiteWin 0.759 → 0.630）。
+**凡是换 DLC 后输出没变，第一件事就是删 cache。**
+
+---
+
 ## 三、DLC：完整图（head 在图内）
 
-### 3.1 为什么从 tap-split 改为完整图
+### 3.1 为什么从 tap-split 改为完整图（该判断已被推翻，见 §2.12）
 
-tap-split 把 head 拆到 CPU 后，float head 消费的是**未与主干协同校准**的 int8 tap，
-value 精度损失明显。完整图让量化器把 trunk + head 一起校准，误差协同。
+> **2026-12-26 修正**：本节原判断与实测数据相反，保留原文以记录决策过程。
+
+**原文**：tap-split 把 head 拆到 CPU 后，float head 消费的是**未与主干协同校准**的
+int8 tap，value 精度损失明显。完整图让量化器把 trunk + head 一起校准，误差协同。
+
+**推翻依据**（60 局面 seed 99，以及 SM8550 同局面实测）：
+
+| 方案 | policy corr | ownership corr | whiteWin | 耗时（3×2000 访） |
+| --- | --- | --- | --- | --- |
+| **tap 16-bit** | **0.9984** | **0.9979** | **0.6298** | **24 秒** |
+| 完整图 16-bit | 0.9986 | 0.9957 | 0.6189 | 25 秒 |
+| tap int8 | 0.9755 | — | 0.7589 | — |
+| 完整图 int8 | 0.9072 | 0.6621 | 0.7971 | 10 秒 |
+
+tap-split 的**主要短板只有一个：value tap 的量程太宽**（[-70, 60]，8-bit 步长 0.51）。
+升 16-bit 后（步长 0.002）问题消失，与完整图 16-bit 速度相当而 ownership 更好。
+
+**当前结论**：默认 tap-split + 16-bit；`dlc.cache` 必须随 DLC 一起清（§2.13）。
 
 ### 3.2 结构
 

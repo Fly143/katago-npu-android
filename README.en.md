@@ -54,7 +54,7 @@ plus the LiteRT/QNN, SNPE, and Eigen backends, verified on Xiaomi 13 Pro (SM8550
 | 2 | Native TFLite + QnnTFLiteDelegate (int8 `.tflite`, QNN NPU) | Done, verified on device |
 | 3 | SNPE backend (`.dlc`, HTP v73) | Done, verified on device (all 5 outputs present, healthy reuse, zero crashes over repeated runs) |
 | 4 | Performance tuning | Done (measured on device) |
-| 5 | Model conversion pipeline (b18/b28 full graph, TF3 fp16, `.tflite`) | Working; stub format in the "Stub format" section of [`docs/Quantization.en.md`](docs/Quantization.en.md) |
+| 5 | Model conversion pipeline (b18 tap-split, others full graph, TF3 fp16, `.tflite`) | Working; stub format in the "Stub format" section of [`docs/Quantization.en.md`](docs/Quantization.en.md) |
 
 Completed: toolchain established (NDK r27c + CMake 4.4.5 + Ninja), upstream v1.19.0
 compiles for `arm64-v8a`; the native TFLite + QnnTFLiteDelegate path is verified on
@@ -103,7 +103,7 @@ If you don't want to quantize from scratch, download from [release `0.1.0`](http
 
 | Model | Stub | Accelerator | Size | Board | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 27.4 MB | 1–19 | primary model |
+| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 56.3 MB | 1–19 | primary model, **tap-split + 16-bit** (policy corr 0.9984) |
 | **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 73.7 MB | 1–19 | stronger, ~2× slower |
 | **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | needs the large-board engine |
 | **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | human-profile weights; needs `humanSLProfile` |

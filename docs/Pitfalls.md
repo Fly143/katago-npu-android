@@ -58,6 +58,8 @@
     - [3.23.8 存根的 gzip 字节对不上是正常的](#3238-存根的-gzip-字节对不上是正常的)
   - [3.24 特殊模型的陷阱（M2 / humanv0 / kata9x9）](#324-特殊模型的陷阱m2--humanv0--kata9x9)
   - [3.25 存根缺 ModelPostProcessParams → policy 压平、noResult 虚高](#325-存根缺-modelpostprocessparams--policy-压平noresult-虚高)
+  - [3.26 TAP_POST_ACT 与图的切点不一致 → value 输出 [0,0,1]](#326-tap_post_act-与图的切点不一致--value-输出-001)
+  - [3.27 换了 .dlc 但输出逐位不变 —— dlc.cache 在作祟](#327-换了-dlc-但输出逐位不变--dlccache-在作祟)
     - [3.24.1 50×50 的 DLC 需要大棋盘引擎](#3241-5050-的-dlc-需要大棋盘引擎)
     - [3.24.2 50×50 的 DLC 支持 1–50 全部棋盘](#3242-5050-的-dlc-支持-150-全部棋盘)
     - [3.24.3 50×50 校准数据要单独造](#3243-5050-校准数据要单独造)
@@ -1088,6 +1090,56 @@ outputScaleMultiplier 8
 **注意第 10 字段 `metaEncoderVersion` 必须写**（无 InputMeta 写 `0`）。
 少写会让第 11 字段被误读成 `metaEncoderVersion`，引擎报
 `model failed to parse varianceTimeMultiplier`。
+
+---
+
+### 3.26 `TAP_POST_ACT` 与图的切点不一致 → value 输出 `[0,0,1]`
+
+**症状**：tap-split 模型能加载、policy 正常、`whiteOwnership` 也有值，但
+`whiteWin = 0.000000`、`whiteLoss = 0.000000`、`noResult = 1.000000`，
+`whiteLead ≈ 0`，`varTimeLeft` 只有 0.006。看起来像 value 头整体失效。
+
+**根因**：存根里的 `TAP_POST_ACT=v` 声明「value tap 已在图内激活」，CPU 侧的
+`computeNNHeadTaps` 于是只走 `actMask`、**跳过 `bnRelu`**（见 `nnhead.cpp`）。
+但 `cut_taps.py` 切的是 `model.value_head.conv1/944`，那是 `Conv2d` 的输出 ——
+**归一化和激活都还在图外**。少了这一次 `bnRelu`，value 的数值完全错了。
+
+**实测对比**（b18，同一 6 子局面）：
+
+| 存根 | whiteWin | whiteLead | varTimeLeft |
+| --- | --- | --- | --- |
+| 带 `TAP_POST_ACT=v` | **0.000000** | **−0.000** | **0.006** |
+| 不带（我们的切点） | **0.758894** | **2.862** | **35.835** |
+
+**修复**：把存根里的 `TAP_POST_ACT` 行删掉。我们的三个 tap
+（`conv1p` / `biasg` / `value conv1`）**全部在激活之前**，一个都不该声明。
+只有将来把切点后移到激活之后，才需要按实际情况写 `p` / `g` / `v`。
+
+**排查线索**：`split model detected, head weights loaded` 只说明 head 权重解析成功，
+**不代表 `TAP_POST_ACT` 与图匹配**。value 三件套全 0 / 1 是这条的典型指纹。
+
+---
+
+### 3.27 换了 `.dlc` 但输出逐位不变 —— `dlc.cache` 在作祟
+
+**症状**：把 int8 的 DLC 换成 16-bit，重测后输出**完全相同**（连 policy 的
+每一位都一样）。会误判成「16-bit 没生效」或「引擎缓存了图」。
+
+**根因**：引擎在 `.dlc` 旁边生成 `xxx.dlc.cache`（HTP 离线缓存）。
+**只要 cache 存在，引擎就读 cache，不看 `.dlc`**。换文件不会自动失效。
+
+**实测**：int8 与 16-bit 两次运行输出一模一样；`ls` 看到
+`kata1-b18c384nbt-*.dlc.cache`（55,739,520 字节，时间戳是旧那次）。
+删掉后立刻变成 16-bit 的结果（whiteWin 0.759 → **0.630**）。
+
+**修复**：
+
+```bash
+adb shell "su -c 'rm -f /path/to/*.dlc.cache'"
+```
+
+**判据**：同一模型两次不同配置的运行给出逐位相同的输出，几乎一定是 cache 没清。
+部署时把 `.dlc` 与 `.dlc.cache` 一起替换，或者干脆只留 `.dlc` 让引擎重建。
 
 ---
 

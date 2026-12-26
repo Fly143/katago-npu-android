@@ -118,6 +118,12 @@ for sp in picks:
     if not _has_gembed:
         print("跳过验证: 模型无 ginputresult（完整图用 InputGlobal）")
         break
+    # gembed_*.raw 是 `global @ ginputw` 的预计算向量，只在旧的 tap 校准集里
+    # 存在；conv-19x19-60 没有这一列。缺文件时跳过校验，不影响图的改写
+    # （改写已在第 74 行落盘）。
+    if not os.path.exists(gpath):
+        print(f"跳过验证: 校准集缺 {os.path.basename(gpath)}")
+        break
     _graw = np.fromfile(gpath, dtype=np.float32)
     if _graw.size != _gdim:
         print(f"跳过验证: gembed 维度 {_graw.size} != 模型 {_gdim}")

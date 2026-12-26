@@ -51,10 +51,17 @@ def main():
     d = gzip.decompress(open(stub_in, "rb").read())
     lines = d.split(b"\n")
 
-    # 3. 找插入点：trunk 结构之后（行 0-3 头，4=trunk，5=blocks，6-10=dims，11=下一段）
-    insert_at = 11
+    # 3. 找插入点：必须落在 trunk 的 6 个 dims **之后**。
+    #    早期版本把 insert_at 写死成 11，只对「无 postProcess 的 9 字段存根」成立；
+    #    完整权重存根在通道数后还有 7 个 postProcess（20/20/20/20/40/0.25/150），
+    #    行号整体后移，写死会把 ginputw 插到 trunk 前面，报
+    #    "ginputw: trunk failed to parse num blocks or various channel parameters"。
+    ti = next((i for i, l in enumerate(lines) if l.strip() == b"trunk"), None)
+    if ti is None:
+        raise SystemExit("存根里找不到 trunk 行")
+    insert_at = ti + 7          # trunk + 6 个 dims（blocks, cTrunk, c1..c4 中的后 5 个）
     if len(lines) < insert_at:
-        raise SystemExit(f"存根格式不对（只有 {len(lines)} 行）")
+        raise SystemExit(f"存根格式不对（只有 {len(lines)} 行，trunk 在 {ti}）")
 
     # 4. 构造 ginputw 块
     # nnhead.cpp 的 ginputw 只读 2 个值（ic, oc），不是 ConvLayerDesc 的 6 个

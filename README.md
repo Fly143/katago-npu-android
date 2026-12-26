@@ -52,7 +52,7 @@
 | 2 | 原生 TFLite + QnnTFLiteDelegate（int8 `.tflite`，QNN NPU） | 完成，真机实测跑通 |
 | 3 | SNPE 后端（`.dlc`，HTP v73） | 完成，真机实测跑通（5 输出齐全、reuse 健康、连跑零崩溃） |
 | 4 | 性能调优 | 完成（真机实测） |
-| 5 | 模型转换流水线（b18/b28 完整图、TF3 fp16、`.tflite`） | 已跑通；存根格式见 [`docs/Quantization.md`](docs/Quantization.md) 的「存根格式」一节 |
+| 5 | 模型转换流水线（b18 tap-split、其余完整图、TF3 fp16、`.tflite`） | 已跑通；存根格式见 [`docs/Quantization.md`](docs/Quantization.md) 的「存根格式」一节 |
 
 已完成：工具链打通（NDK r27c + CMake 4.4.5 + Ninja），上游 v1.19.0 在
 `arm64-v8a` 上编译通过；原生 TFLite + QnnTFLiteDelegate 通路在真机实测跑通。
@@ -98,7 +98,7 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 
 | 模型 | 存根 | 加速文件 | 大小 | 棋盘 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 27.4 MB | 1–19 | 主力模型 |
+| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 56.3 MB | 1–19 | 主力模型，**tap-split + 16-bit**（policy corr 0.9984） |
 | **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 73.7 MB | 1–19 | 更强，慢约 2 倍 |
 | **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | 需大棋盘引擎 |
 | **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | 人谱权重，需 `humanSLProfile` |
