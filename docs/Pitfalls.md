@@ -36,7 +36,7 @@
   - [3.14 SNPE runtime id：2 与 3 不可混用](#314-snpe-runtime-id2-与-3-不可混用)
   - [3.15 存根缺 `SNPE_OUTPUT_LAYERS` → 只拿到 1 个输出](#315-存根缺-snpe_output_layers--只拿到-1-个输出)
   - [3.16 tap-split 图在 HTP 上输出恒为零（完整图才行）](#316-tap-split-图在-htp-上输出恒为零完整图才行)
-  - [3.17 ownership 头在 int8 下恒为常数偏置；16-bit 能修 ownership 但会毁掉胜率](#317-ownership-头在-int8-下恒为常数偏置16-bit-能修-ownership-但会毁掉胜率)
+  - [3.17 int8 下 value/ownership 头的精度损失；部分 16-bit 会崩，全 16-bit 可行](#317-int8-下-valueownership-头的精度损失部分-16-bit-会崩全-16-bit-可行)
   - [3.18 从零量化：原始权重 → ONNX 只能用 `katago dumponnx`](#318-从零量化原始权重--onnx-只能用-katago-dumponnx)
   - [3.19 pass 头的层名因模型而异：b18 是 `linear_pass`，b28 是 `linear_pass2`](#319-pass-头的层名因模型而异b18-是-linear_passb28-是-linear_pass2)
   - [3.20 `qairt-quantizer --input_list` 的相对路径按 CWD 解析](#320-qairt-quantizer---input_list-的相对路径按-cwd-解析)
@@ -555,7 +555,7 @@ STATS n=23104 min=0.0000 max=0.0000 mean=0.0000
 
 ---
 
-### 3.17 ownership 头在 int8 下恒为常数偏置；16-bit 能修 ownership 但会毁掉胜率
+### 3.17 int8 下 value/ownership 头的精度损失；部分 16-bit 会崩，全 16-bit 可行
 
 **症状**：完整图在 HTP 上 policy / value / score 都对（corr 0.985 / 0.997 /
 0.989），唯独 **ownership 完全不相关**（corr −0.055）。用 float ONNX 对拍：
@@ -609,13 +609,55 @@ value 头的 logit 被系统性压低（空盘 win logit：float 2.467，8-bit 3
 16-bit 1.408），而 winrate 是 logit 的非线性函数，0.5 的 logit 误差就是十几个
 百分点的胜率误差。
 
-**定案：全 8-bit，接受 ownership 不准。** 8-bit 在空盘上胜率误差只有 −0.2%，
-在其它局面最坏 −5%；ownership 的 −0.055 只影响「形势」图，不影响选点。
+**上面这些尝试有一个共同点：都是「部分 16-bit」，全部失败。**
 
-**如果以后一定要修 ownership**，正确的方向不是 16-bit，而是：
+原因是 HTP 对**输入是 8-bit** 的算子会强制输出 8-bit —— `--quantization_overrides`
+里的 `bitwidth: 16` 只是 encoding 元数据，实际计算仍受上游输入位宽限制。
+所以混合精度下 value 头拿不到精度提升，反而因为中间的 requantization
+引入额外误差。这也是为什么「相关性上去了、胜率却崩了」。
+
+**全 16-bit 激活则是另一回事**（`--act_bitwidth 16`，所有激活一起升）。
+SM8550，b18，同一 6 子局面，`kata-raw-nn 0`：
+
+| 方案 | whiteWin | whiteLead | varTimeLeft | policy max |
+| --- | --- | --- | --- | --- |
+| 设备 float DLC | 0.6226 | 1.196 | 47.978 | 0.2896 |
+| 全 16-bit | **0.6189** | **1.091** | **47.707** | **0.2993** |
+| 桌面全精度 | 0.6157 | 0.976 | 48.463 | 0.3049 |
+| 全 8-bit | 0.7971 | 2.448 | 27.726 | 0.1939 |
+
+全 16-bit 的 value 头与全精度参照吻合（whiteWin 差 0.5%，8-bit 差 29%），
+policy 也更好。
+
+与桌面全精度的**相关性**（同一局面，361 点）：
+
+| 方案 | policy corr | ownership corr |
+| --- | --- | --- |
+| 全 8-bit | 0.9072 | **0.6621** |
+| 全 16-bit | **0.9986** | **0.9957** |
+
+8-bit 的 ownership 相关性只有 0.66 —— 这就是上面「空间上是块状噪声」的量化。
+全 16-bit 把它拉到 0.996。
+
+代价是速度（3×2000 visits，热缓存，SM8550）：
+
+| 方案 | 耗时 |
+| --- | --- |
+| 全 8-bit | 10 秒 |
+| 全 16-bit | 25 秒 |
+
+**结论修正：8-bit 与 16-bit 是精度/速度的取舍，不是「16-bit 一定坏」。**
+
+* 对局 / 追求速度 → 全 8-bit（value 头有偏差，但选点正确）
+* 复盘 / 教学 / 形势判断 → 全 16-bit（value 与 ownership 都准，慢 2.5×）
+
+`build_full18.py` 的 `QUANT_ACT_BITWIDTH=16` 环境变量可切到 16-bit。
+
+**如果以后要兼顾两者**，方向是：
 1. 把空盘/开局局面加进校准集（当前 50 个校准局面里没有空盘，导致
-   `OutputValue` 编码上限 3.178 低于空盘的 3.240，8-bit 直接截断）；
-2. 或者把 ownership 头单独切出来在 CPU 上算 float —— 但它需要
+   `OutputValue` 编码上限 3.178 低于空盘的 3.240，8-bit 直接截断）——
+   这一步能改善 policy，但对 value 头无效（已实测）；
+2. 把 ownership 头单独切出来在 CPU 上算 float —— 但它需要
    `v1/mask`（128×361 = 46208 元素）作为输出，HTP 对大输出会恒为零点（§3.16），
    所以这条路目前走不通。
 

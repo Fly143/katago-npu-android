@@ -37,7 +37,7 @@ ordered by rework cost from highest to lowest.
   - [3.14 SNPE runtime id: 2 and 3 must not be mixed](#314-snpe-runtime-id-2-and-3-must-not-be-mixed)
   - [3.15 A stub missing `SNPE_OUTPUT_LAYERS` → only 1 output](#315-a-stub-missing-snpe_output_layers--only-1-output)
   - [3.16 A tap-split graph always outputs zero on HTP (only the full graph works)](#316-a-tap-split-graph-always-outputs-zero-on-htp-only-the-full-graph-works)
-  - [3.17 The ownership head is a constant bias under int8; 16-bit fixes ownership but destroys win rate](#317-the-ownership-head-is-a-constant-bias-under-int8-16-bit-fixes-ownership-but-destroys-win-rate)
+  - [3.17 value/ownership precision loss under int8; partial 16-bit collapses, full 16-bit works](#317-valueownership-precision-loss-under-int8-partial-16-bit-collapses-full-16-bit-works)
   - [3.18 Quantizing from scratch: raw weights → ONNX only via `katago dumponnx`](#318-quantizing-from-scratch-raw-weights--onnx-only-via-katago-dumponnx)
   - [3.19 The pass head's layer name varies by model](#319-the-pass-heads-layer-name-varies-by-model)
   - [3.20 `qairt-quantizer --input_list` resolves relative paths against the CWD](#320-qairt-quantizer---input_list-resolves-relative-paths-against-the-cwd)
@@ -620,7 +620,7 @@ retry):
 
 ---
 
-### 3.17 The ownership head is a constant bias under int8; 16-bit fixes ownership but destroys win rate
+### 3.17 value/ownership precision loss under int8; partial 16-bit collapses, full 16-bit works
 
 **Symptom**: on HTP the full graph's policy / value / score are all correct (corr
 0.985 / 0.997 / 0.989), but **ownership is completely uncorrelated** (corr
@@ -679,14 +679,58 @@ win logit: float 2.467, 8-bit 3.178, 16-bit 1.408), and winrate is a non-linear
 function of the logit, so a 0.5 logit error is a ten-plus percentage-point win-rate
 error.
 
-**Settled: all 8-bit, accept that ownership is inaccurate.** 8-bit has only −0.2%
-win-rate error on the empty board and at worst −5% elsewhere; ownership's −0.055
-only affects the "position" display, not move selection.
+**Every attempt above has one thing in common: partial 16-bit, and all of them fail.**
 
-**If ownership must be fixed in the future**, the right direction is not 16-bit but:
+The reason is that HTP forces 8-bit output on any operator whose **input** is 8-bit —
+`bitwidth: 16` in `--quantization_overrides` is encoding metadata only, and the actual
+computation is still bounded by the upstream input width. So mixed precision gives the
+value head no precision gain, and the intermediate requantization adds extra error.
+That is also why "correlation went up while win rate collapsed".
+
+**Full 16-bit activations are a different matter** (`--act_bitwidth 16`, everything up
+at once). SM8550, b18, same 6-stone position, `kata-raw-nn 0`:
+
+| Variant | whiteWin | whiteLead | varTimeLeft | policy max |
+| --- | --- | --- | --- | --- |
+| Device float DLC | 0.6226 | 1.196 | 47.978 | 0.2896 |
+| Full 16-bit | **0.6189** | **1.091** | **47.707** | **0.2993** |
+| Desktop full precision | 0.6157 | 0.976 | 48.463 | 0.3049 |
+| Full 8-bit | 0.7971 | 2.448 | 27.726 | 0.1939 |
+
+Full 16-bit matches the full-precision reference on the value head (whiteWin off by
+0.5%, versus 29% for 8-bit), and its policy is better too.
+
+**Correlation with the desktop full-precision output** (same position, 361 points):
+
+| Variant | policy corr | ownership corr |
+| --- | --- | --- |
+| Full 8-bit | 0.9072 | **0.6621** |
+| Full 16-bit | **0.9986** | **0.9957** |
+
+8-bit ownership correlates at only 0.66 — that is the quantitative form of the
+"blocky noise" described above. Full 16-bit lifts it to 0.996.
+
+The cost is speed (3×2000 visits, warm cache, SM8550):
+
+| Variant | Time |
+| --- | --- |
+| Full 8-bit | 10 s |
+| Full 16-bit | 25 s |
+
+**Conclusion revised: 8-bit and 16-bit are a precision/speed trade-off, not
+"16-bit is always bad".**
+
+* Playing / speed matters → full 8-bit (value head is biased, move selection is correct)
+* Review / teaching / position judgement → full 16-bit (value and ownership accurate,
+  2.5× slower)
+
+`build_full18.py`'s `QUANT_ACT_BITWIDTH=16` environment variable switches to 16-bit.
+
+**If both are needed**, the directions are:
 1. Add empty-board/opening positions to the calibration set (the current 50
    calibration positions contain no empty board, so `OutputValue`'s encoding
-   ceiling of 3.178 is below the empty board's 3.240, and 8-bit truncates directly);
+   ceiling of 3.178 is below the empty board's 3.240, and 8-bit truncates directly)
+   — this improves policy but has no effect on the value head (measured);
 2. Or cut the ownership head out and compute it in float on CPU — but it needs
    `v1/mask` (128×361 = 46208 elements) as an output, and HTP always outputs zero
    points for large outputs (§3.16), so that route is currently blocked.

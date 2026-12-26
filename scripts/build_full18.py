@@ -234,7 +234,8 @@ def main():
            "--apply_algorithms", "cle",
            "--use_per_channel_quantization",
            "--target_backend", "HTP",
-           "--act_bitwidth", "8", "--weights_bitwidth", "8",
+           "--act_bitwidth", os.environ.get("QUANT_ACT_BITWIDTH", "8"),
+           "--weights_bitwidth", "8",
            "--bias_bitwidth", "8", "--float_bitwidth", "32"]
     if os.environ.get("DUMP_ENC"):
         cmd.append("--dump_encoding_json")
