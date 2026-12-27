@@ -2117,7 +2117,7 @@ with an unchanging tag and overwritten contents (`libkatago.so` and
 `libkatago_large_boards.so`, 8.5 MB each). The runtime `runtime.7z` (SNPE/QNN + Hexagon skel)
 lives on versioned releases such as
 [`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1). Direct links for
-everything are in README's "Download the engine and runtime".
+everything are in the note at the end of README's "Download quantized weights".
 
 For 50-board you additionally need `gtpForceMaxNNSize = true` — otherwise the engine feeds
 `nnXLen = 19` and reports `SNPE input 'InputMask' expects 2500 elements, engine has 361`.
