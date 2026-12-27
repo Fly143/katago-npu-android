@@ -1,4 +1,5 @@
 #include "../neuralnet/snpebackend.h"
+#include "../neuralnet/rawlayout.h"
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -1345,6 +1346,9 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
   void* snpe = bundle->snpe;
 
   const int area = computeHandle->nnXLen * computeHandle->nnYLen;
+  // raw 布局按实际棋盘面积算：常量偏移只对 19x19 成立，50 路（M2）会写出
+  // 1094 个 float 的缓冲区之外，scudo 报 corrupted chunk header 后 abort。
+  const RawOffsets rl = rawOffsetsFor(area);
   // App 注入不了 env：kt_raw_dump_path 文件里放目标路径即可开启 raw 落盘
   // 调试开关只在启动时设置，探测一次即可；每次 eval 都 fopen 是纯浪费
   //（App 里实测每 eval 2-3 次 fopen 是 pack 段可测的一部分）。
@@ -2156,18 +2160,18 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           float maskSum = 0.0f;
           for (size_t i = 0; i < mask.size(); i++) maskSum += mask[i];
           if (!(maskSum > 0.0f)) maskSum = (float)areaS;
-          computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
+          computeHandle->raw.assign((size_t)rl.total, 0.0f);
           kago::computeNNHeadTaps(computeHandle->headWeights, computeHandle->nnXLen,
                                   computeHandle->nnYLen,
                                   ot[idxP].data(), ot[idxG].data(), ot[idxV].data(),
                                   mask.data(), maskSum,
-                                  computeHandle->raw.data() + kPolicyOffset,
-                                  computeHandle->raw.data() + kValueOffset,
-                                  computeHandle->raw.data() + kScoreOffset,
-                                  computeHandle->raw.data() + kOwnershipOffset);
+                                  computeHandle->raw.data() + rl.policy,
+                                  computeHandle->raw.data() + rl.value,
+                                  computeHandle->raw.data() + rl.score,
+                                  computeHandle->raw.data() + rl.ownership);
           for (int i = 0; i < areaS + 1; i++)
-            computeHandle->raw[kOptimisticPolicyOffset + i] =
-                computeHandle->raw[kPolicyOffset + i];
+            computeHandle->raw[rl.optimistic + i] =
+                computeHandle->raw[rl.policy + i];
           headComputed = true;
           static int loggedTaps = 0;
           if (loggedTaps++ < 1)
@@ -2185,18 +2189,18 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           float maskSum = 0.0f;
           for (size_t i = 0; i < mask.size(); i++) maskSum += mask[i];
           if (!(maskSum > 0.0f)) maskSum = (float)areaS;
-          computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
+          computeHandle->raw.assign((size_t)rl.total, 0.0f);
           kago::computeNNHead(computeHandle->headWeights, computeHandle->nnXLen,
                               computeHandle->nnYLen,
                               computeHandle->outputTensors[0].data(), mask.data(), maskSum,
-                              computeHandle->raw.data() + kPolicyOffset,
-                              computeHandle->raw.data() + kValueOffset,
-                              computeHandle->raw.data() + kScoreOffset,
-                              computeHandle->raw.data() + kOwnershipOffset);
+                              computeHandle->raw.data() + rl.policy,
+                              computeHandle->raw.data() + rl.value,
+                              computeHandle->raw.data() + rl.score,
+                              computeHandle->raw.data() + rl.ownership);
           // 这个导出没有独立的 optimistic 头，镜像 policy 即可
           for (int i = 0; i < areaS + 1; i++)
-            computeHandle->raw[kOptimisticPolicyOffset + i] =
-                computeHandle->raw[kPolicyOffset + i];
+            computeHandle->raw[rl.optimistic + i] =
+                computeHandle->raw[rl.policy + i];
           headComputed = true;
           static int logged = 0;
           if (logged++ < 1)
@@ -2227,7 +2231,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
           static std::atomic<int> rawDumped{0};
           if (rawDumped.fetch_add(1) == 0) {
             if (FILE* rf = fopen(rd, "wb")) {
-              int hdr[4] = {area, kPolicyOffset, kValueOffset, in->symmetry};
+              int hdr[4] = {area, rl.policy, rl.value, in->symmetry};
               fwrite(hdr, sizeof(int), 3, rf);
               fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
               { int64_t npol = (int64_t)computeHandle->policy.size();
@@ -2255,7 +2259,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
     //        bound tensor is NATIVE/NHWC, so the channels interleave at
     //        stride2) and pass = 2         (base + optimism pass)
     // outputTensors is already filled in place (persistent, see above).
-    computeHandle->raw.assign((size_t)kRawOutputs, 0.0f);
+    computeHandle->raw.assign((size_t)rl.total, 0.0f);
     {
       std::vector<std::vector<float>>& ots = computeHandle->outputTensors;
       int iPol = -1, iPol2 = -1, iPass = -1, iPass2 = -1;
@@ -2351,38 +2355,38 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
         if (const char* e = getenv("KATAGO_POL_NCHW")) { if (atoi(e) != 0) channelLast = false; }
         if (channelLast) {
           for (size_t i = 0; i < (size_t)area && i * 2 + 1 < p2.size(); i++) {
-            computeHandle->raw[kPolicyOffset + i] = p2[i * 2];
-            computeHandle->raw[kOptimisticPolicyOffset + i] = p2[i * 2 + 1];
+            computeHandle->raw[rl.policy + i] = p2[i * 2];
+            computeHandle->raw[rl.optimistic + i] = p2[i * 2 + 1];
           }
         } else {
           const size_t half = p2.size() / 2;
           for (size_t i = 0; i < (size_t)area && i < half; i++) {
-            computeHandle->raw[kPolicyOffset + i] = p2[i];
-            computeHandle->raw[kOptimisticPolicyOffset + i] = p2[half + i];
+            computeHandle->raw[rl.policy + i] = p2[i];
+            computeHandle->raw[rl.optimistic + i] = p2[half + i];
           }
         }
       } else {
         const std::vector<float>& pol = ots[(size_t)iPol];
         const size_t n = pol.size() < (size_t)area ? pol.size() : (size_t)area;
-        std::copy(pol.begin(), pol.begin() + n, computeHandle->raw.begin() + kPolicyOffset);
+        std::copy(pol.begin(), pol.begin() + n, computeHandle->raw.begin() + rl.policy);
         // Single-channel export has no optimistic-policy head; mirror policy so
         // the optimism blend below is a no-op rather than a zeroed read.
         std::copy(pol.begin(), pol.begin() + n,
-                  computeHandle->raw.begin() + kOptimisticPolicyOffset);
+                  computeHandle->raw.begin() + rl.optimistic);
       }
       if (iPass2 >= 0) {
         const std::vector<float>& pp = ots[(size_t)iPass2];
         const float base = pp.size() > 0 ? pp[0] : 0.0f;
-        computeHandle->raw[kPolicyOffset + area] = base;
-        computeHandle->raw[kOptimisticPolicyOffset + area] = pp.size() > 1 ? pp[1] : base;
+        computeHandle->raw[rl.policy + area] = base;
+        computeHandle->raw[rl.optimistic + area] = pp.size() > 1 ? pp[1] : base;
       } else {
         const float pass = iPass >= 0 && !ots[(size_t)iPass].empty() ? ots[(size_t)iPass][0] : 0.0f;
-        computeHandle->raw[kPolicyOffset + area] = pass;
-        computeHandle->raw[kOptimisticPolicyOffset + area] = pass;
+        computeHandle->raw[rl.policy + area] = pass;
+        computeHandle->raw[rl.optimistic + area] = pass;
       }
-      copyInto(kValueOffset, iValue, 3);
-      copyInto(kScoreOffset, iScore, 6);
-      copyInto(kOwnershipOffset, iOwn, (size_t)area);
+      copyInto(rl.value, iValue, 3);
+      copyInto(rl.score, iScore, 6);
+      copyInto(rl.ownership, iOwn, (size_t)area);
     }
 
     // 最终 policy/value/score/ownership 落盘。整网与拆分两条路都在这里填 raw，
@@ -2391,7 +2395,7 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
       static std::atomic<int> rawDumped{0};
       if (rawDumped.fetch_add(1) == 0) {
         if (FILE* rf = fopen(rd, "wb")) {
-          int hdr[3] = {area, kPolicyOffset, kValueOffset};
+          int hdr[3] = {area, rl.policy, rl.value};
           fwrite(hdr, sizeof(int), 3, rf);
           fwrite(computeHandle->raw.data(), sizeof(float), computeHandle->raw.size(), rf);
           { int64_t npol = (int64_t)computeHandle->policy.size();
@@ -2409,8 +2413,8 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
 
     if ((int)computeHandle->policy.size() != area) computeHandle->policy.resize(area);
     for (int point = 0; point < area; point++) {
-      computeHandle->policy[point] = raw[kPolicyOffset + point] +
-                                     (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
+      computeHandle->policy[point] = raw[rl.policy + point] +
+                                     (raw[rl.optimistic + point] - raw[rl.policy + point]) * optimism;
     }
 
     NNOutput& out = *outputs[row];
@@ -2432,29 +2436,29 @@ void getOutput(ComputeHandle* computeHandle, InputBuffers* buffers, int numBatch
   }
 
     // pass is the last policy entry, not a separate tensor.
-    out.policyProbs[area] = raw[kPolicyOffset + area] +
-                            (raw[kOptimisticPolicyOffset + area] - raw[kPolicyOffset + area]) * optimism;
+    out.policyProbs[area] = raw[rl.policy + area] +
+                            (raw[rl.optimistic + area] - raw[rl.policy + area]) * optimism;
 
-    out.whiteWinProb = raw[kValueOffset + 0];
-    out.whiteLossProb = raw[kValueOffset + 1];
-    out.whiteNoResultProb = raw[kValueOffset + 2];
-    out.whiteScoreMean = raw[kScoreOffset + 0];
-    out.whiteScoreMeanSq = raw[kScoreOffset + 1];
-    out.whiteLead = raw[kScoreOffset + 2];
-    out.varTimeLeft = raw[kScoreOffset + 3];
-    out.shorttermWinlossError = raw[kScoreOffset + 4];
-    out.shorttermScoreError = raw[kScoreOffset + 5];
+    out.whiteWinProb = raw[rl.value + 0];
+    out.whiteLossProb = raw[rl.value + 1];
+    out.whiteNoResultProb = raw[rl.value + 2];
+    out.whiteScoreMean = raw[rl.score + 0];
+    out.whiteScoreMeanSq = raw[rl.score + 1];
+    out.whiteLead = raw[rl.score + 2];
+    out.varTimeLeft = raw[rl.score + 3];
+    out.shorttermWinlossError = raw[rl.score + 4];
+    out.shorttermScoreError = raw[rl.score + 5];
     out.nnXLen = computeHandle->nnXLen;
     out.nnYLen = computeHandle->nnYLen;
     out.policyOptimismUsed = (float)in->policyOptimism;
 
-    // Ownership map. 之前漏了这一段：raw[kOwnershipOffset] 一直有值
+    // Ownership map. 之前漏了这一段：raw[rl.ownership] 一直有值
     // （SNPE-DUMP 实测 b18 -0.028..0.063、b28 -0.027..0.042），但从来没拷进
     // out.whiteOwnerMap，于是 kata-raw-nn 的 whiteOwnership 恒为 0、App 的
     // 归属图也拿不到数据。LiteRT 后端（litertbackend.cpp）一直有这段，
     // 两条后端对齐即可。
     if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
-      SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1,
+      SymmetryHelpers::copyOutputsWithSymmetry(raw + rl.ownership, out.whiteOwnerMap, 1,
                                                computeHandle->nnYLen, computeHandle->nnXLen,
                                                in->symmetry);
     }

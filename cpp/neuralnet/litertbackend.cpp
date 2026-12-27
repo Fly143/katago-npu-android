@@ -1,4 +1,5 @@
 #include "../neuralnet/litertbackend.h"
+#include "../neuralnet/rawlayout.h"
 
 #ifdef USE_LITERT_BACKEND
 
@@ -779,6 +780,7 @@ void destroySlots(std::vector<BufferSlot>& slots) {
 void packRaw(ComputeHandle* h) {
   std::fill(h->raw.begin(), h->raw.end(), 0.0f);
   const int area = h->nnXLen * h->nnYLen;
+  const RawOffsets rl = rawOffsetsFor(area);
   if (h->outputTensors.empty()) return;
 
   // Identify each output by its element count rather than by position. Converters do not
@@ -832,29 +834,29 @@ void packRaw(ComputeHandle* h) {
     const int P = h->numPolicyChannels > 0 ? h->numPolicyChannels : 1;
     if (P <= 1) {
       const size_t n = polCount < (size_t)area ? polCount : (size_t)area;
-      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + kPolicyOffset);
-      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + kOptimisticPolicyOffset);
+      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + rl.policy);
+      std::copy(pol.begin(), pol.begin() + n, h->raw.begin() + rl.optimistic);
     } else {
       // Interleaved [policy, optimistic] pairs; extra channels are auxiliary heads.
       for (int i = 0; i < area && (size_t)(i * P + 1) < polCount; i++) {
-        h->raw[kPolicyOffset + i] = pol[(size_t)i * P + 0];
-        h->raw[kOptimisticPolicyOffset + i] = pol[(size_t)i * P + 1];
+        h->raw[rl.policy + i] = pol[(size_t)i * P + 0];
+        h->raw[rl.optimistic + i] = pol[(size_t)i * P + 1];
       }
     }
     const float pass = (iPass >= 0 && !h->outputTensors[iPass].empty()) ? h->outputTensors[iPass][0] : 0.0f;
-    h->raw[kPolicyOffset + area] = pass;
-    h->raw[kOptimisticPolicyOffset + area] = pass;
-    copyInto(kValueOffset, iValue, 3);
-    copyInto(kScoreOffset, iScore, 6);
+    h->raw[rl.policy + area] = pass;
+    h->raw[rl.optimistic + area] = pass;
+    copyInto(rl.value, iValue, 3);
+    copyInto(rl.score, iScore, 6);
     fprintf(stderr, "LITE-DBG iPol=%d iPass=%d iValue=%d iScore=%d iOwn=%d | raw724=%.3f %.3f %.3f\n",
             iPol, iPass, iValue, iScore, iOwn,
-            h->raw[kValueOffset], h->raw[kValueOffset+1], h->raw[kValueOffset+2]);
+            h->raw[rl.value], h->raw[rl.value+1], h->raw[rl.value+2]);
     fprintf(stderr, "LITE-POL raw[0..9]=");
-    for (int q = 0; q < 10; q++) fprintf(stderr, "%.2f ", h->raw[kPolicyOffset + q]);
+    for (int q = 0; q < 10; q++) fprintf(stderr, "%.2f ", h->raw[rl.policy + q]);
     fprintf(stderr, "| pol[0..9]=");
     for (int q = 0; q < 10 && q < (int)polCount; q++) fprintf(stderr, "%.2f ", pol[q]);
     fprintf(stderr, "\n");
-    copyInto(kOwnershipOffset, iOwn, (size_t)area);
+    copyInto(rl.ownership, iOwn, (size_t)area);
     return;
   }
 
@@ -864,16 +866,16 @@ void packRaw(ComputeHandle* h) {
   const int channels = h->numPolicyChannels >= 8 ? 8 : 6;
   const size_t plane = (size_t)area + 1;
   for (int i = 0; i <= area && (size_t)i < polCount; i++) {
-    h->raw[kPolicyOffset + i] = pol[i];
+    h->raw[rl.policy + i] = pol[i];
     if (channels > 5 && (size_t)(5 * plane) + (size_t)i < polCount) {
-      h->raw[kOptimisticPolicyOffset + i] = pol[(size_t)5 * plane + (size_t)i];
+      h->raw[rl.optimistic + i] = pol[(size_t)5 * plane + (size_t)i];
     } else {
-      h->raw[kOptimisticPolicyOffset + i] = pol[i];
+      h->raw[rl.optimistic + i] = pol[i];
     }
   }
-  copyInto(kValueOffset, 1, 3);
-  copyInto(kScoreOffset, 2, 4);
-  copyInto(kOwnershipOffset, 4, (size_t)area);
+  copyInto(rl.value, 1, 3);
+  copyInto(rl.score, 2, 4);
+  copyInto(rl.ownership, 4, (size_t)area);
 }
 
 }  // namespace
@@ -1357,7 +1359,7 @@ ComputeHandle* createComputeHandle(ComputeContext* context, const LoadedModel* l
     }
   }
 
-  h->raw.assign(kRawOutputs, 0.0f);
+  h->raw.assign(rawOffsetsFor(h->nnXLen * h->nnYLen).total, 0.0f);
   h->policy.assign((size_t)h->nnXLen * h->nnYLen, 0.0f);
 
   {
@@ -1473,6 +1475,7 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
   }
 
   const int area = h->nnXLen * h->nnYLen;
+  const RawOffsets rl = rawOffsetsFor(area);
 
   // The graph is compiled for batch 1, so a multi-row request is served one row at a
   // time. CpuLocal pins nnMaxBatchSize to 2, which is what makes this reachable.
@@ -1754,13 +1757,13 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
         std::fill(h->raw.begin(), h->raw.end(), 0.0f);
         kago::computeNNHead(h->headWeights, h->nnXLen, h->nnYLen,
                             h->outputTensors[0].data(), mask.data(), (float)area,
-                            h->raw.data() + kPolicyOffset,
-                            h->raw.data() + kValueOffset,
-                            h->raw.data() + kScoreOffset,
-                            h->raw.data() + kOwnershipOffset);
+                            h->raw.data() + rl.policy,
+                            h->raw.data() + rl.value,
+                            h->raw.data() + rl.score,
+                            h->raw.data() + rl.ownership);
         // 这个导出没有独立的 optimistic 头，镜像 policy 即可
         for (int i = 0; i < area + 1; i++) {
-          h->raw[kOptimisticPolicyOffset + i] = h->raw[kPolicyOffset + i];
+          h->raw[rl.optimistic + i] = h->raw[rl.policy + i];
         }
         headComputed = true;
         if (!h->dumpedOutputs) {
@@ -1827,8 +1830,8 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
 
     if ((int)h->policy.size() != area) h->policy.resize(area);
     for (int point = 0; point < area; point++) {
-      h->policy[point] = raw[kPolicyOffset + point] +
-                         (raw[kOptimisticPolicyOffset + point] - raw[kPolicyOffset + point]) * optimism;
+      h->policy[point] = raw[rl.policy + point] +
+                         (raw[rl.optimistic + point] - raw[rl.policy + point]) * optimism;
     }
 
     NNOutput& out = *outputs[row];
@@ -1836,24 +1839,24 @@ void getOutput(ComputeHandle* h, InputBuffers* buffers, int numBatchEltsFilled, 
                                              in->symmetry);
 
     // pass is the last policy entry, not a separate tensor.
-    out.policyProbs[area] = raw[kPolicyOffset + area] +
-                            (raw[kOptimisticPolicyOffset + area] - raw[kPolicyOffset + area]) * optimism;
+    out.policyProbs[area] = raw[rl.policy + area] +
+                            (raw[rl.optimistic + area] - raw[rl.policy + area]) * optimism;
 
-    out.whiteWinProb = raw[kValueOffset + 0];
-    out.whiteLossProb = raw[kValueOffset + 1];
-    out.whiteNoResultProb = raw[kValueOffset + 2];
-    out.whiteScoreMean = raw[kScoreOffset + 0];
-    out.whiteScoreMeanSq = raw[kScoreOffset + 1];
-    out.whiteLead = raw[kScoreOffset + 2];
-    out.varTimeLeft = raw[kScoreOffset + 3];
-    out.shorttermWinlossError = raw[kScoreOffset + 4];
-    out.shorttermScoreError = raw[kScoreOffset + 5];
+    out.whiteWinProb = raw[rl.value + 0];
+    out.whiteLossProb = raw[rl.value + 1];
+    out.whiteNoResultProb = raw[rl.value + 2];
+    out.whiteScoreMean = raw[rl.score + 0];
+    out.whiteScoreMeanSq = raw[rl.score + 1];
+    out.whiteLead = raw[rl.score + 2];
+    out.varTimeLeft = raw[rl.score + 3];
+    out.shorttermWinlossError = raw[rl.score + 4];
+    out.shorttermScoreError = raw[rl.score + 5];
     out.nnXLen = h->nnXLen;
     out.nnYLen = h->nnYLen;
     out.policyOptimismUsed = (float)in->policyOptimism;
 
     if (in->includeOwnerMap && out.whiteOwnerMap != NULL) {
-      SymmetryHelpers::copyOutputsWithSymmetry(raw + kOwnershipOffset, out.whiteOwnerMap, 1, h->nnYLen,
+      SymmetryHelpers::copyOutputsWithSymmetry(raw + rl.ownership, out.whiteOwnerMap, 1, h->nnYLen,
                                                h->nnXLen, in->symmetry);
     }
   }
