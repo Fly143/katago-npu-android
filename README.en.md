@@ -30,6 +30,9 @@ the original upstream README is kept at [`docs/upstream/README.md`](docs/upstrea
 - [Download quantized weights](#download-quantized-weights)
   - [DLC route (Qualcomm HTP / SNPE)](#dlc-route-qualcomm-htp--snpe)
   - [tflite route](#tflite-route)
+- [Download the engine and runtime](#download-the-engine-and-runtime)
+  - [Engine (rolling, stable links)](#engine-rolling-stable-links)
+  - [Runtime (`runtime.7z`)](#runtime-runtime7z)
 - [Quick start](#quick-start)
 - [Building](#building)
 - [Relationship to upstream](#relationship-to-upstream)
@@ -103,13 +106,20 @@ If you don't want to quantize from scratch, download from [release `0.1.0`](http
 
 | Model | Stub | Accelerator | Size | Board | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 56.3 MB | 1–19 | primary model, **tap-split + 16-bit** (policy corr 0.9984) |
-| **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 73.7 MB | 1–19 | stronger, ~2× slower |
-| **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | needs the large-board engine |
-| **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | human-profile weights; needs `humanSLProfile` |
-| **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 27.4 MB | 1–19 | 9×9 only, built for 19×19 |
-| **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 76.9 MB | 1–19 | fp16, transformer, fast |
-| **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 170.7 MB | 1–19 | fp16, transformer, stronger |
+| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 55.7 MB | 1–19 | primary model, **tap-split int8** |
+| **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 151.4 MB | 1–19 | stronger, ~2× slower, **tap-split int8** |
+| **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 152.5 MB | **1–50** | needs the **large-board engine** and `gtpForceMaxNNSize = true` |
+| **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 56.5 MB | 1–19 | human-profile weights; needs `humanSLProfile` |
+| **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 55.7 MB | 1–19 | 9×9 only, built for 19×19 |
+| **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 80.6 MB | 1–19 | fp16, transformer, fast |
+| **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 179.0 MB | 1–19 | fp16, transformer, stronger |
+
+**About tap-split**: b18 / b28 / M2 / humanv0 / kata9x9 are all tap-split — the `.dlc` runs
+only the trunk and emits three tap feature maps; the five heads (policy / pass / value / score /
+ownership) are computed in float on the CPU. This exists because `outputScaleMultiplier` applies to
+*every* in-graph output, so in a full graph policy and value cannot both be scaled correctly. The
+matching `.bin.gz` (336 KB – 836 KB tap stub) is mandatory — do not mix it with the old 142-byte
+metadata stub.
 
 ### tflite route
 
@@ -121,7 +131,67 @@ If you don't want to quantize from scratch, download from [release `0.1.0`](http
 | **b40** | [`kata1-b40c256-s12860905472-d3197353276.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.bin.gz) | [`kata1-b40c256-s12860905472-d3197353276.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.tflite) | 45.1 MB |
 | **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
 
-> Requires SNPE 2.51 (the 27 MB `libSNPE.so`). 2.39 reports `SNPE: DlContainer_OpenBuffer -> FAIL`.
+> The DLC route needs SNPE 2.51 (the 27 MB `libSNPE.so`); 2.39 reports `SNPE: DlContainer_OpenBuffer -> FAIL`.
+> The whole package is under "Download the engine and runtime" below.
+
+## Download the engine and runtime
+
+Besides the weights you also need the **engine binary** (`libkatago*.so`) and the **runtime**
+(SNPE / QNN). They are downloaded separately so upgrades do not affect each other.
+
+### Engine (rolling, stable links)
+
+The latest engine lives at [`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest).
+The tag never changes — its contents are overwritten by each new engine build — so both links
+below stay valid forever:
+
+| File | Size | Purpose |
+| --- | --- | --- |
+| [`libkatago.so`](https://github.com/Fly143/katago-npu-android/releases/download/engine-latest/libkatago.so) | 8.5 MB | **standard-board engine**, `Board::MAX_LEN = 19`, boards up to 19×19 |
+| [`libkatago_large_boards.so`](https://github.com/Fly143/katago-npu-android/releases/download/engine-latest/libkatago_large_boards.so) | 8.1 MB | **large-board engine**, `Board::MAX_LEN = 50`, boards 20–50×50 (required by M2) |
+
+The split is decided by the compile-time constant `Board::MAX_LEN` and cannot be switched at
+runtime. The large-board build also runs 19×19 boards, just with slightly more memory and less speed.
+
+> **Shipping a new engine only means re-uploading those two `.so` files** — no README edit, no
+> change to the weights release:
+>
+> ```bash
+> gh release upload engine-latest build-android/arm64-v8a/libkatago.so --clobber
+> cp build-android-big/arm64-v8a/libkatago.so /tmp/libkatago_large_boards.so
+> gh release upload engine-latest /tmp/libkatago_large_boards.so --clobber
+> ```
+>
+> Builds **with debug symbols** (`katago`, `katago_large_boards`, ~90 MB each, used with
+> `llvm-addr2line -e katago <address>` to resolve crash lines) are only published in
+> **versioned** releases, e.g. [`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1).
+
+### Runtime (`runtime.7z`)
+
+[`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z) (124 MB)
+is the SNPE / QNN runtime plus the Hexagon skel libraries, `dlopen`-ed by the engine at run time.
+It almost never changes, so it is kept on a versioned release instead of the rolling tag:
+
+```
+runtime/
+├── lib/arm64-v8a/    52 native libraries (libkatago.so variants + SNPE/QNN runtime)
+└── hexagon/
+    ├── v68  SM8350 / SA8295 / QCM6490      ├── v75  SM8650
+    ├── v69  SM8450 / SM8475                ├── v79  SM8750
+    ├── v73  SM8550 (validated here)        ├── v81  SM8850
+    └── v85
+```
+
+The Hexagon skel trees are split by SoC version; the engine looks them up through
+`ADSP_LIBRARY_PATH`. Installing the one that matches your device is enough — copy that
+directory's contents next to the engine as `hexagon/`.
+
+Find out which HTP version your device needs:
+
+```bash
+adb shell getprop ro.soc.model      # e.g. SM8550
+adb shell ls /vendor/lib64/libQnnHtpV*.so
+```
 
 ## Quick start
 

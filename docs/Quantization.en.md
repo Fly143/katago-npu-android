@@ -30,7 +30,7 @@ speed measurements.
 - [2. DLC: tap-split int8](#2-dlc-tap-split-int8)
   - [2.1 The cut point decides whether pure int8 is possible](#21-the-cut-point-decides-whether-pure-int8-is-possible)
   - [2.2 Semantics of the three taps](#22-semantics-of-the-three-taps)
-  - [2.3 The graph-rewrite chain (5 steps)](#23-the-graph-rewrite-chain-5-steps)
+  - [2.3 The graph-rewrite chain (6 steps)](#23-the-graph-rewrite-chain-6-steps)
   - [2.4 Quantization recipe](#24-quantization-recipe)
   - [2.5 Calibration data](#25-calibration-data)
   - [2.6 The CPU head and tail](#26-the-cpu-head-and-tail)
@@ -95,8 +95,9 @@ speed measurements.
     - [Build](#build)
   - [11.3 kata9x9 (9×9 small board)](#113-kata9x9-99-small-board)
   - [11.4 Calibration data](#114-calibration-data)
-  - [11.5 Artifacts for the three models](#115-artifacts-for-the-three-models)
-  - [11.6 Engine selection](#116-engine-selection)
+  - [11.5 A 50-board (M2) model must be calibrated on real 50-board positions](#115-a-50-board-m2-model-must-be-calibrated-on-real-50-board-positions)
+  - [11.6 Artifacts for the three models](#116-artifacts-for-the-three-models)
+  - [11.7 Engine selection](#117-engine-selection)
 - [12. Three applicability boundaries of quantized models](#12-three-applicability-boundaries-of-quantized-models)
   - [12.1 Small boards: not quantization's fault, one missing config item](#121-small-boards-not-quantizations-fault-one-missing-config-item)
   - [12.2 Very large boards: the current build has a compile-time limit of 19](#122-very-large-boards-the-current-build-has-a-compile-time-limit-of-19)
@@ -2109,6 +2110,17 @@ The repository provides two variants, both packaged into the APK:
 
 M2's 50×50 DLC is used with `libkatago_large_boards.so`; measured correct on
 50/13/9×9 boards.
+
+**Where to download**: the latest engine is pinned at
+[`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)
+with an unchanging tag and overwritten contents (`libkatago.so` and
+`libkatago_large_boards.so`, 8.5 MB each). The runtime `runtime.7z` (SNPE/QNN + Hexagon skel)
+lives on versioned releases such as
+[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1). Direct links for
+everything are in README's "Download the engine and runtime".
+
+For 50-board you additionally need `gtpForceMaxNNSize = true` — otherwise the engine feeds
+`nnXLen = 19` and reports `SNPE input 'InputMask' expects 2500 elements, engine has 361`.
 
 ---
 

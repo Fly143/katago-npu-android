@@ -28,6 +28,9 @@
 - [下载量化权重](#下载量化权重)
   - [DLC 路线（Qualcomm HTP / SNPE）](#dlc-路线qualcomm-htp--snpe)
   - [tflite 路线](#tflite-路线)
+- [下载引擎与运行库](#下载引擎与运行库)
+  - [引擎（滚动更新 · 直链固定）](#引擎滚动更新--直链固定)
+  - [运行库（`runtime.7z`）](#运行库runtime7z)
 - [快速开始](#快速开始)
 - [构建](#构建)
 - [与上游的关系](#与上游的关系)
@@ -98,13 +101,19 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 
 | 模型 | 存根 | 加速文件 | 大小 | 棋盘 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 56.3 MB | 1–19 | 主力模型，**tap-split + 16-bit**（policy corr 0.9984） |
-| **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 73.7 MB | 1–19 | 更强，慢约 2 倍 |
-| **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 73.7 MB | **1–50** | 需大棋盘引擎 |
-| **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 27.9 MB | 1–19 | 人谱权重，需 `humanSLProfile` |
-| **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 27.4 MB | 1–19 | 9 路专用，按 19×19 构建 |
-| **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 76.9 MB | 1–19 | fp16，transformer，快 |
-| **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 170.7 MB | 1–19 | fp16，transformer，更强 |
+| **b18** | [`kata1-b18c384nbt-s9996604416-d4316597426.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz) | [`kata1-b18c384nbt-s9996604416-d4316597426.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b18c384nbt-s9996604416-d4316597426.dlc) | 55.7 MB | 1–19 | 主力模型，**tap-split int8** |
+| **b28** | [`kata1-b28c512nbt-s13255194368-d5935380940.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.bin.gz) | [`kata1-b28c512nbt-s13255194368-d5935380940.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b28c512nbt-s13255194368-d5935380940.dlc) | 151.4 MB | 1–19 | 更强，慢约 2 倍，**tap-split int8** |
+| **M2** | [`M2-b28c512nbt-s40190750-d164645490.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.bin.gz) | [`M2-b28c512nbt-s40190750-d164645490.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/M2-b28c512nbt-s40190750-d164645490.dlc) | 152.5 MB | **1–50** | 需**大棋盘引擎** + `gtpForceMaxNNSize = true` |
+| **humanv0** | [`b18c384nbt-humanv0.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.bin.gz) | [`b18c384nbt-humanv0.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/b18c384nbt-humanv0.dlc) | 56.5 MB | 1–19 | 人谱权重，需 `humanSLProfile` |
+| **kata9x9** | [`kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.bin.gz) | [`kata9x9-b18c384nbt-s6603587840-d252232394.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata9x9-b18c384nbt-s6603587840-d252232394.dlc) | 55.7 MB | 1–19 | 9 路专用，按 19×19 构建 |
+| **TF3 b10c512** | [`kata1-tf3-b10c512-s3203M-d5937M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.bin.gz) | [`kata1-tf3-b10c512-s3203M-d5937M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b10c512-s3203M-d5937M.dlc) | 80.6 MB | 1–19 | fp16，transformer，快 |
+| **TF3 b11c768** | [`kata1-tf3-b11c768-s12652M-d6659M.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.bin.gz) | [`kata1-tf3-b11c768-s12652M-d6659M.dlc`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-tf3-b11c768-s12652M-d6659M.dlc) | 179.0 MB | 1–19 | fp16，transformer，更强 |
+
+**关于 tap-split**：b18 / b28 / M2 / humanv0 / kata9x9 都是 tap-split 架构 —— `.dlc` 只跑主干、
+输出 3 个 tap 特征图，5 个头（policy / pass / value / score / ownership）在 CPU 上用 float 算。
+这样做是因为 `outputScaleMultiplier` 对**所有图内输出**生效，完整图里 policy 与 value 无法同时
+调到合适尺度。**必须用随附的 `.bin.gz`**（336 KB – 836 KB 的 tap 存根），不能与旧的 142 字节
+元数据存根混用。
 
 ### tflite 路线
 
@@ -116,7 +125,64 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 | **b40** | [`kata1-b40c256-s12860905472-d3197353276.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.bin.gz) | [`kata1-b40c256-s12860905472-d3197353276.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b40c256-s12860905472-d3197353276.tflite) | 45.1 MB |
 | **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
 
-> 需要 SNPE 2.51（27 MB 的 `libSNPE.so`）。2.39 会报 `SNPE: DlContainer_OpenBuffer -> FAIL`。
+> DLC 路线需要 SNPE 2.51（27 MB 的 `libSNPE.so`）。2.39 会报
+> `SNPE: DlContainer_OpenBuffer -> FAIL`。整包见下面「运行库」。
+
+## 下载引擎与运行库
+
+权重之外还需要**引擎二进制**（`libkatago*.so`）和**运行库**（SNPE / QNN 运行时）。
+两者分开下载，所以升级时互不影响。
+
+### 引擎（滚动更新 · 直链固定）
+
+最新引擎固定在 [`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)，
+**标签名不变、内容随版本覆盖**，所以下面两个链接永远有效：
+
+| 文件 | 大小 | 用途 |
+| --- | --- | --- |
+| [`libkatago.so`](https://github.com/Fly143/katago-npu-android/releases/download/engine-latest/libkatago.so) | 8.5 MB | **标准棋盘引擎**，`Board::MAX_LEN = 19`，≤19×19 棋盘 |
+| [`libkatago_large_boards.so`](https://github.com/Fly143/katago-npu-android/releases/download/engine-latest/libkatago_large_boards.so) | 8.1 MB | **大棋盘引擎**，`Board::MAX_LEN = 50`，20–50×50 棋盘（M2 必须） |
+
+两者由编译期常量 `Board::MAX_LEN` 决定，不能运行时切换。大棋盘版跑 19×19 也能用，
+只是内存和速度略差。
+
+> **发新引擎时只需要重新上传这两个 `.so`**，不用改本文档、也不用动权重那个 release：
+>
+> ```bash
+> gh release upload engine-latest build-android/arm64-v8a/libkatago.so --clobber
+> cp build-android-big/arm64-v8a/libkatago.so /tmp/libkatago_large_boards.so
+> gh release upload engine-latest /tmp/libkatago_large_boards.so --clobber
+> ```
+>
+> 带调试符号的版本（`katago`、`katago_large_boards`，各约 90 MB，用于
+> `llvm-addr2line -e katago <地址>` 反查崩溃行）只在**有版本号**的 release 里，
+> 例如 [`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1)。
+
+### 运行库（`runtime.7z`）
+
+[`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)（124 MB）
+是 SNPE / QNN 运行时 + Hexagon skel 的整包，引擎运行期 `dlopen` 加载。它极少变动，
+所以单独挂在有版本号的 release 上：
+
+```
+runtime/
+├── lib/arm64-v8a/    52 个原生库（libkatago.so 各变体 + SNPE/QNN 运行时）
+└── hexagon/
+    ├── v68  SM8350 / SA8295 / QCM6490      ├── v75  SM8650
+    ├── v69  SM8450 / SM8475                ├── v79  SM8750
+    ├── v73  SM8550（本项目实测机型）        ├── v81  SM8850
+    └── v85
+```
+
+Hexagon skel 按 SoC 版本分子目录，引擎按 `ADSP_LIBRARY_PATH` 找对应的 skel。
+只装一个 SoC 的版本即可，把对应目录内容拷到引擎旁的 `hexagon/`。
+
+先查自己的设备要哪个 HTP 版本：
+
+```bash
+adb shell getprop ro.soc.model      # 例如 SM8550
+adb shell ls /vendor/lib64/libQnnHtpV*.so
+```
 
 ## 快速开始
 
@@ -210,12 +276,7 @@ CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 | `libtensorflowlite.so` | TFLite 运行时，`litertbackend.cpp` 用它建解释器 | Apache-2.0 | [TensorFlow Lite Android SDK](https://github.com/tensorflow/tensorflow/releases)，取对应版本 AAR 里的 `jni/arm64-v8a/` |
 | `libQnnTFLiteDelegate.so` | QNN 的 TFLite delegate，挂到解释器上走 NPU | 高通专有（随 QAIRT 分发） | [Qualcomm AI Runtime SDK (QAIRT)](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt)，与 QNN HTP 库同一套 SDK |
 
-先查自己的设备要哪个 HTP 版本：
-
-```bash
-adb shell getprop ro.soc.model      # 例如 SM8550
-adb shell ls /vendor/lib64/libQnnHtpV*.so
-```
+先查自己的设备要哪个 HTP 版本（见上面「运行库」一节的两个命令），再对照下表选 skel 目录。
 
 HTP 版本与 SoC 对应（来源：高通 QAIRT 文档、pytorch/executorch `qc_schema.py`）：
 

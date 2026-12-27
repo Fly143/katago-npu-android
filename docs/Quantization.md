@@ -29,7 +29,7 @@
 - [二、DLC：tap-split int8](#二dlctap-split-int8)
   - [2.1 切点决定能不能纯 int8](#21-切点决定能不能纯-int8)
   - [2.2 三个 tap 的语义](#22-三个-tap-的语义)
-  - [2.3 图改写链条（5 步）](#23-图改写链条5-步)
+  - [2.3 图改写链条（6 步）](#23-图改写链条6-步)
   - [2.4 量化配方](#24-量化配方)
   - [2.5 校准数据](#25-校准数据)
   - [2.6 CPU 头尾部](#26-cpu-头尾部)
@@ -94,8 +94,9 @@
     - [构建](#构建)
   - [11.3 kata9x9（9 路小棋盘）](#113-kata9x99-路小棋盘)
   - [11.4 校准数据](#114-校准数据)
-  - [11.5 三个模型的产物](#115-三个模型的产物)
-  - [11.6 引擎选择](#116-引擎选择)
+  - [11.5 50 路（M2）必须用真实 50 路局面校准](#115-50-路m2必须用真实-50-路局面校准)
+  - [11.6 三个模型的产物](#116-三个模型的产物)
+  - [11.7 引擎选择](#117-引擎选择)
 - [十二、量化模型的三个适用边界](#十二量化模型的三个适用边界)
   - [12.1 小棋盘：不是量化的锅，缺一个配置项](#121-小棋盘不是量化的锅缺一个配置项)
   - [12.2 超大棋盘：当前构建是编译期上限 19](#122-超大棋盘当前构建是编译期上限-19)
@@ -1998,6 +1999,15 @@ python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
 | `libkatago_large_boards_cpu.so` | 7,855,400 | 纯 EIGEN + 大棋盘 |
 
 M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全部正常。
+
+**从哪下载**：最新引擎固定在 [`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)，
+标签名不变、内容随版本覆盖（`libkatago.so` 与 `libkatago_large_boards.so` 各 8.5 MB）。
+运行库 `runtime.7z`（SNPE/QNN + Hexagon skel）挂在有版本号的 release 上，例如
+[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1)。README 的
+「下载引擎与运行库」一节给了全部直链。
+
+跑 50 路除了大棋盘引擎，还需要 `gtpForceMaxNNSize = true`（否则引擎按 `nnXLen = 19` 喂，
+报 `SNPE input 'InputMask' expects 2500 elements, engine has 361`）。
 
 ---
 
