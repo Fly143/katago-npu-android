@@ -1844,6 +1844,12 @@ python scripts/make_calib_board.py \
 把 19×19 的 spatial/mask padding 到 50×50（**居中**，offset `(50-19)//2 = 15`，
 和引擎的 `NNPos::getLoc` 一致），global 原样复制。
 
+> **重要限制**：这套 padding 数据只等价于「小棋盘下到 50 路 DLC 里」的推理
+> （mask 只有 361 个 1，其余 2122 格全 0）。**真实 50 路对局完全不同** ——
+> mask 是 2500 个 1、每个位置都可能落子，激活分布差一个量级。
+> 用它量化出的 M2 tap 模型实测 `whiteWin` 偏 0.40、`whiteLead` 偏 +18 目（见 §11.5）。
+> 真要跑 50 路，必须用真实 50 路局面校准。
+
 **4 列（humanv0 等带 InputMeta 的模型）**：
 
 ```bash
@@ -1893,15 +1899,81 @@ python scripts/make_calib_meta.py \
 
 `input_list.txt` 的列顺序**不能换** —— 量化器按列顺序绑输入。
 
-### 11.5 三个模型的产物
+### 11.5 50 路（M2）必须用真实 50 路局面校准
+
+**结论先行**：把 19×19 数据 padding 到 50×50 得到的校准集，只能反映「小棋盘 downcast 到
+50 路」的分布。真实 50 路对局里 `InputMask` 是 2500 个 1、每个位置都可能落子，激活分布
+完全不同 —— 用它量化，M2 的 tap 模型 `whiteWin` 会偏 0.4 以上。
+
+**采集方法**（在真机上，用原版模型跑，`KATAGO_DUMP_INPUTS` 会把**实际喂给 DLC 的字节**
+逐行落盘，正是量化器需要的）：
+
+```bash
+# 1) 生成采集脚本：50 路棋盘 + 每 2 手调一次 kata-raw-nn
+#    棋盘尺寸必须写死（见 Pitfalls 3.34：gtpForceMaxNNSize 会强制成 nnXLen）
+#    boardsize 50
+#    kata-set-rules chinese
+#    clear_board
+#    play b <pt1> / play w <pt2> / kata-raw-nn 0   …重复 60 次
+#    quit
+
+adb push cal50.gtp /data/local/tmp/
+adb shell su -c 'rm -rf /data/local/tmp/dump; mkdir -p /data/local/tmp/dump; chmod 777 /data/local/tmp/dump'
+adb shell su -c 'KATAGO_DUMP_INPUTS=/data/local/tmp/dump \
+  GTP_FILE=/data/local/tmp/cal50.gtp KATAGO_BIN=/data/local/tmp/libkatago_large_boards.so \
+  MODEL_DIR=<原版模型目录> MODEL_NAME=<模型名> sh /data/local/tmp/probe.sh'
+
+adb pull /data/local/tmp/dump/ cal50real/
+```
+
+每行得到 `spatial_NNNN.raw`（55000 = 22×50×50）、`mask_NNNN.raw`（2500）、
+`global_NNNN.raw`（19）。
+
+**tap 模式的 `ginputresult` 列要自己算** —— DLC 收到的不是 19 维 global，而是
+`W @ global`（512 维）。引擎的 dump 对 tap 分支会自动多写一列 `gembed_NNNN.raw`；
+自己拼的话：
+
+```python
+import numpy as np, onnx
+from onnx import numpy_helper as nh
+m = onnx.load('m2_50.onnx', load_external_data=False)
+W = nh.to_array({i.name: i for i in m.graph.initializer}['model.linear_global.W']).reshape(512, 19)
+for i in range(n):
+    g = np.fromfile(f'cal50real/global_{i:04d}.raw', dtype='<f4').astype(np.float64)
+    (W @ g).astype('<f4').tofile(f'cal50real/gembed_{i:04d}.raw')
+```
+
+`input_list.txt` 的列顺序按 DLC 输入名排序，即 `mask spatial gembed`。
+
+**实测对比**（M2，50 路，`boardsize 50` 星位局面）：
+
+| 校准集 | whiteWin | whiteLead | scoreSelfplay | policyPass |
+| --- | --- | --- | --- | --- |
+| 19×19 padding（62 组） | 0.179 | +9.30 | +75.6 | 0.000716 |
+| 真实 50 路（14 组） | 0.393 | −1.23 | −4.26 | 0.000005 |
+| 真实 50 路（61 组） | **0.478** | **−2.86** | −5.08 | 0.000005 |
+| 原版 16-bit 完整图（参考） | 0.575 | −8.74 | −3.32 | 0.000459 |
+
+三个 tap 与 ORT 浮点的相关性也同步恢复（`KATAGO_HEAD_DBG` dump 头中间量后对比）：
+
+| tap | padding 校准 | 真实 50 路（61 组） |
+| --- | --- | --- |
+| conv1p | 0.441 | **0.982** |
+| biasg | 0.657 | **0.960** |
+| conv1（value） | 0.905 | **0.981** |
+
+另需注意：`raw` 缓冲区的偏移曾按 19×19 硬编码，50 路会越界踩坏堆（Pitfalls 3.34）；
+修复前同一个模型能出结果但进程必然 abort。
+
+### 11.6 三个模型的产物
 
 | 模型 | dlc | 存根 | 输入 |
 | --- | --- | --- | --- |
-| `M2-b28c512nbt-s40190750-d164645490` | 77,313,088 | 140 | 3（50×50） |
-| `b18c384nbt-humanv0` | 29,211,416 | 128 | 4（含 InputMeta） |
-| `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3（19×19） |
+| `M2-b28c512nbt-s40190750-d164645490` | 152,471,576 | 836,206 | 3（50×50，tap-split） |
+| `b18c384nbt-humanv0` | 56,535,752 | 473,799 | 4（含 InputMeta） |
+| `kata9x9-b18c384nbt-s6603587840-d252232394` | 55,684,424 | 338,606 | 3（19×19） |
 
-### 11.6 引擎选择
+### 11.7 引擎选择
 
 | 棋盘 | 用哪个引擎 |
 | --- | --- |

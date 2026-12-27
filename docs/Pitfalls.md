@@ -1321,6 +1321,58 @@ normed → scaled → affine → silu → mask`，没有 mean/var）。
 
 ---
 
+### 3.34 50 路模型会堆越界：raw 布局的偏移原来是编译期常量（只为 19×19 成立）
+
+**现象**：M2-b28c512nbt（50 路）在设备上能正常输出 `whiteWin` / `whiteLead`（数值是错的），
+进程结束时 `SIGABRT`：
+
+```
+signal 6 (SIGABRT), code -1 (SI_QUEUE)
+Abort message: 'Scudo ERROR: corrupted chunk header at address 0x200007ae10d6c70:
+                most likely due to memory corruption'
+```
+
+**根因**：`snpebackend.h` / `litertbackend.h` 里的归一化输出缓冲区布局是编译期常量，
+只在 `area = 361` 时成立：
+
+```cpp
+constexpr int kRawOutputs = 1094;              // 2*(361+1) + 3 + 6 + 361
+constexpr int kPolicyOffset = 0;               // 361 + pass
+constexpr int kOptimisticPolicyOffset = 362;   // 361 + pass
+constexpr int kValueOffset = 724;              // 3
+constexpr int kScoreOffset = 727;              // 6
+constexpr int kOwnershipOffset = 733;          // 361 -> 1094
+```
+
+`area = 2500`（50 路）时，`raw[kPolicyOffset + i]` 写到 2500，
+`raw[kOwnershipOffset + 2500]` 写到 3233，而 `raw` 只有 1094 个 float ——
+越界约 2.1K float，直接把堆踩坏。
+
+**判据**：不要用 `free -m` 判断。堆破坏的特征是「先出结果、后 abort」，
+且 `tombstone` 里是 `Scudo ERROR: corrupted chunk header` 而不是 OOM。
+（本例最初被误判成内存不足，因为设备可用内存确实只有 1.5–1.9 GB。）
+
+**修复**：`cpp/neuralnet/rawlayout.h` 提供 `rawOffsetsFor(area)`：
+
+```cpp
+policy = 0
+optimistic = area + 1
+value = 2 * (area + 1)
+score = value + 3
+ownership = score + 6
+total = ownership + area
+```
+
+`area = 361` 时结果恰为 `0/362/724/727/733/1094`，与旧常量逐位相同，19 路行为零变化。
+两个 backend 全部改用 `RawOffsets`。
+
+**push 到设备上跑 50 路还需要**：`gtpForceMaxNNSize = true`（否则引擎会拒绝超过 nnXLen 的棋盘），
+**并且 GTP 脚本必须显式写 `boardsize`** —— `gtp.cpp` 在 `wasDefault` 时会把棋盘尺寸
+强制成 `nnEval->getNNXLen()`，也就是 50。不写 `boardsize` 就会变成「在 50×50 棋盘上
+用 19 路坐标下子」，棋子全挤在左上角，symmetry 再把它转到右下角，看起来完全像模型坏了。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |

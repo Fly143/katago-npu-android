@@ -1414,6 +1414,82 @@ That is the real reason tap-split exists — not accuracy, but **output scale co
 
 ---
 
+### 3.32 A tap stub must declare `META_ENCODER_VERSION`, otherwise humanv0's human prior silently disappears
+
+A tap stub is a copy of the full model file (line 5 is `trunk`), so it goes through the
+`fullModelSidecar` branch, where `desc.metaEncoderVersion` never gets a value — that field is
+only read from the 10th token of a *metadata* stub. With `metaEncoderVersion = 0`,
+`requiresSGFMetadata()` is false and the engine rejects `humanSLProfile` with
+"model(s) don't use it"; the `InputMeta` tensor is fed zeros, so the human prior is lost with
+no error at all.
+
+Marker: append `META_ENCODER_VERSION=1` to the stub (alongside `SNPE_OUTPUT_LAYERS`).
+Verified by the log line `SNPE: stub tail META_ENCODER_VERSION=1 -> numInputMetaChannels=192`.
+
+### 3.33 tf3 (transformer) cannot use tap-split yet: `trunk/norm` is an RMSNorm
+
+The transformer's trunkfinal is `inmask → sq → meansqfull → meansq → denom → rmsstd →
+normed → scaled → affine → silu → mask` — no mean/var. `nnhead.cpp` parses four blocks as
+BatchNorm, so it fails with `loadNNHeadWeights FAILED: trunk/norm gamma 解析失败`.
+
+**Conclusion**: keep the fp16 build for tf3. Supporting int8 would require changing both the
+parser and the CPU head's normalisation, and fp16 is tf3's intended precision anyway
+(see Quantization §10).
+
+### 3.34 50-board models corrupt the heap: the `raw` layout offsets were compile-time constants valid only for 19×19
+
+**Symptom**: M2-b28c512nbt (50-board) produced `whiteWin` / `whiteLead` (wrong numbers) and
+then died with `SIGABRT` at process exit:
+
+```
+signal 6 (SIGABRT), code -1 (SI_QUEUE)
+Abort message: 'Scudo ERROR: corrupted chunk header at address 0x200007ae10d6c70:
+                most likely due to memory corruption'
+```
+
+**Root cause**: the normalised-output buffer layout was a set of compile-time constants that
+only hold for `area = 361`:
+
+```cpp
+constexpr int kRawOutputs = 1094;              // 2*(361+1) + 3 + 6 + 361
+constexpr int kPolicyOffset = 0;               // 361 + pass
+constexpr int kOptimisticPolicyOffset = 362;   // 361 + pass
+constexpr int kValueOffset = 724;              // 3
+constexpr int kScoreOffset = 727;              // 6
+constexpr int kOwnershipOffset = 733;          // 361 -> 1094
+```
+
+With `area = 2500` (50-board), `raw[kPolicyOffset + i]` reaches 2500 and
+`raw[kOwnershipOffset + 2500]` reaches 3233 — about 2.1K floats past the end of a
+1094-float buffer. That trashes the heap.
+
+**How to tell it apart**: do not diagnose with `free -m`. Heap corruption shows up as
+"prints results, then aborts", and the tombstone says `Scudo ERROR: corrupted chunk header`,
+not OOM. (This case was initially misdiagnosed as insufficient memory, because the device
+really only had 1.5–1.9 GB free.)
+
+**Fix**: `cpp/neuralnet/rawlayout.h` provides `rawOffsetsFor(area)`:
+
+```cpp
+policy = 0
+optimistic = area + 1
+value = 2 * (area + 1)
+score = value + 3
+ownership = score + 6
+total = ownership + area
+```
+
+At `area = 361` this yields exactly `0/362/724/727/733/1094`, i.e. bit-identical to the old
+constants, so 19×19 behaviour is unchanged. Both backends now use `RawOffsets`.
+
+**Still needed to run 50-board on device**: `gtpForceMaxNNSize = true`, **and the GTP script
+must set `boardsize` explicitly** — when `wasDefault` is true, `gtp.cpp` forces the board size
+to `nnEval->getNNXLen()` (i.e. 50). Without an explicit `boardsize`, 19×19 coordinates get
+played on a 50×50 board, all stones land in the top-left corner, and the symmetry transform
+moves them to the bottom-right — which looks exactly like a broken model.
+
+---
+
 ## 4. Directions measured to have no benefit (do not retry)
 
 | Direction | Result |
