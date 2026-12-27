@@ -818,6 +818,45 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
         }
       }
     }
+    // tap 存根同样要能声明 ModelPostProcessParams。
+    // 元数据存根走第 11-18 号 token，tap 存根是完整模型文件、没有 token 位，
+    // 改用尾部标记：
+    //   POST_PROCESS=tdScore,scoreMean,scoreStdev,lead,varTime,stValueError,stScoreError,outputScale
+    // 不声明的话 desc.postProcessParams 全是 ModelDesc 的默认值 1.0，
+    // 实测 M2（50 路）whiteLead 会偏到 -72 目（score 头按 1.0 缩放）。
+    {
+      const size_t at = uncompressed.find("\nPOST_PROCESS=");
+      if (at != std::string::npos) {
+        const size_t v = at + 14;   // "\nPOST_PROCESS=" 的长度
+        const size_t e = uncompressed.find('\n', v);
+        const std::string tok = uncompressed.substr(v, e == std::string::npos
+                                                              ? std::string::npos
+                                                              : e - v);
+        double pp[8];
+        int n = 0;
+        size_t p = 0;
+        while (p < tok.size() && n < 8) {
+          size_t c = tok.find(',', p);
+          if (c == std::string::npos) c = tok.size();
+          if (c > p) pp[n++] = atof(tok.substr(p, c - p).c_str());
+          p = c + 1;
+        }
+        if (n >= 7) {
+          desc.postProcessParams.tdScoreMultiplier = pp[0];
+          desc.postProcessParams.scoreMeanMultiplier = pp[1];
+          desc.postProcessParams.scoreStdevMultiplier = pp[2];
+          desc.postProcessParams.leadMultiplier = pp[3];
+          desc.postProcessParams.varianceTimeMultiplier = pp[4];
+          desc.postProcessParams.shorttermValueErrorMultiplier = pp[5];
+          desc.postProcessParams.shorttermScoreErrorMultiplier = pp[6];
+          if (n >= 8) desc.postProcessParams.outputScaleMultiplier = (float)pp[7];
+          fprintf(stderr,
+                  "SNPE: stub tail POST_PROCESS=%g,%g,%g,%g,%g,%g,%g osm=%g\n",
+                  pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6],
+                  (double)desc.postProcessParams.outputScaleMultiplier);
+        }
+      }
+    }
   } else {
   std::istringstream stubIn(uncompressed);
   stubIn >> desc.name >> desc.modelVersion >> desc.numInputChannels
