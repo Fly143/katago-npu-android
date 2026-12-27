@@ -476,18 +476,21 @@ value 全部错乱。**8-bit 分辨率 × 11 层累积是数学限制，不是�
 
 | 模型 | 大小 | 路线 | 精度（对 fp32 基准） | 速度（nnEvals/s） |
 | --- | --- | --- | --- | --- |
-| b18 | 28.7 MB | 完整图 int8 | policy corr 1.0000 | 530.6 |
-| b28 | 77.2 MB | 完整图 int8 | policy corr 1.0000 | 338.7 |
+| b18 | 55.7 MB | tap-split int8 | policy corr 1.0000 | 530.6 |
+| b28 | 151.4 MB | tap-split int8 | policy corr 1.0000 | 338.7 |
 | **TF3 b11c768** | 179 MB | 完整图 fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
 | **TF3 b10c512** | 80.6 MB | 完整图 fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
+
+> b18/b28 的速度是完整图 int8 时期的实测值；tap-split 把 5 个头挪到 CPU 后，
+> 主干计算量不变，速度同档。
 
 其他模型（§11）：
 
 | 模型 | 大小 | 路线 | 棋盘 | 备注 |
 | --- | --- | --- | --- | --- |
-| `M2-b28c512nbt-s40190750-…` | 77.3 MB | 完整图 int8 | **1–50** | 大棋盘模型，需大棋盘引擎 |
-| `b18c384nbt-humanv0` | 29.2 MB | 完整图 int8 | 1–19 | 人谱权重，需 `humanSLProfile` |
-| `kata9x9-…-s6603587840-…` | 28.7 MB | 完整图 int8 | 1–19 | 9 路模型，按 19×19 构建 |
+| `M2-b28c512nbt-s40190750-…` | 152.5 MB | tap-split int8 | **1–50** | 大棋盘模型，需大棋盘引擎 |
+| `b18c384nbt-humanv0` | 56.5 MB | tap-split int8 | 1–19 | 唯一带 `InputMeta`（192 通道），需 `humanSLProfile` |
+| `kata9x9-…-s6603587840-…` | 55.7 MB | tap-split int8 | 1–19 | 9 路模型，按 19×19 构建 |
 
 tflite 路线（精度为 60 局面 meanCorr，详见 §5.4）：
 

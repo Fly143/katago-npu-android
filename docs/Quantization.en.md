@@ -495,18 +495,21 @@ This pipeline has been run end-to-end on Windows + SM8550 (Android 17 / HTP):
 
 | Model | Size | Route | Precision (vs fp32 baseline) | Speed (nnEvals/s) |
 | --- | --- | --- | --- | --- |
-| b18 | 28.7 MB | Full graph int8 | policy corr 1.0000 | 530.6 |
-| b28 | 77.2 MB | Full graph int8 | policy corr 1.0000 | 338.7 |
+| b18 | 55.7 MB | tap-split int8 | policy corr 1.0000 | 530.6 |
+| b28 | 151.4 MB | tap-split int8 | policy corr 1.0000 | 338.7 |
 | **TF3 b11c768** | 179 MB | Full graph fp16 | policy 1.00000 / value 1.00000 / own 0.99788 | **32.40** |
 | **TF3 b10c512** | 80.6 MB | Full graph fp16 | policy 0.999996 / value 0.999999 / own 0.99511 | **64.93** |
+
+> The b18/b28 speeds were measured on the full-graph int8 build. tap-split moves the
+> 5 heads to the CPU, but the trunk workload is unchanged, so the speed is in the same class.
 
 Other models (§11):
 
 | Model | Size | Route | Board | Notes |
 | --- | --- | --- | --- | --- |
-| `M2-b28c512nbt-s40190750-…` | 77.3 MB | Full graph int8 | **1–50** | Large-board model; needs the large-board engine |
-| `b18c384nbt-humanv0` | 29.2 MB | Full graph int8 | 1–19 | Human-profile weights; needs `humanSLProfile` |
-| `kata9x9-…-s6603587840-…` | 28.7 MB | Full graph int8 | 1–19 | 9×9 model, built for 19×19 |
+| `M2-b28c512nbt-s40190750-…` | 152.5 MB | tap-split int8 | **1–50** | Large-board model; needs the large-board engine |
+| `b18c384nbt-humanv0` | 56.5 MB | tap-split int8 | 1–19 | The only model with `InputMeta` (192 channels); needs `humanSLProfile` |
+| `kata9x9-…-s6603587840-…` | 55.7 MB | tap-split int8 | 1–19 | 9×9 model, built for 19×19 |
 
 tflite route (precision is 60-position meanCorr, see §5.4):
 
