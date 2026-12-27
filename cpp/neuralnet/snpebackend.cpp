@@ -794,6 +794,30 @@ LoadedModel* loadModelFile(const std::string& file, const std::string& expectedS
                 model->outputNames.size(), tok.c_str());
       }
     }
+    // tap 存根同样要能声明 metaEncoderVersion（humanv0 有 InputMeta）。
+    // 元数据存根走第 10 个 token，tap 存根是完整模型文件、没有 token 位，
+    // 改用尾部标记：
+    //   META_ENCODER_VERSION=1
+    // 不声明的话 desc.metaEncoderVersion 停在 0，requiresSGFMetadata() 为 false，
+    // 引擎会以 "model(s) don't use it" 拒绝 humanSLProfile —— 人谱静默失效。
+    {
+      const size_t at = uncompressed.find("\nMETA_ENCODER_VERSION=");
+      if (at != std::string::npos) {
+        const size_t v = at + 22;   // "\nMETA_ENCODER_VERSION=" 的长度
+        const size_t e = uncompressed.find('\n', v);
+        const std::string tok = uncompressed.substr(v, e == std::string::npos
+                                                              ? std::string::npos
+                                                              : e - v);
+        const int metaVer = atoi(tok.c_str());
+        if (metaVer > 0) {
+          desc.metaEncoderVersion = metaVer;
+          desc.numInputMetaChannels = NNModelVersion::getNumInputMetaChannels(metaVer);
+          fprintf(stderr,
+                  "SNPE: stub tail META_ENCODER_VERSION=%d -> numInputMetaChannels=%d\n",
+                  metaVer, desc.numInputMetaChannels);
+        }
+      }
+    }
   } else {
   std::istringstream stubIn(uncompressed);
   stubIn >> desc.name >> desc.modelVersion >> desc.numInputChannels

@@ -1278,6 +1278,49 @@ top-1 相同 6/10，top-5 命中 ≥4 的 7/10 —— 排序会变，但合理�
 
 ---
 
+### 3.32 tap 存根要声明 `META_ENCODER_VERSION`，否则 humanv0 的人谱静默失效
+
+**症状**：humanv0 的 tap-split 能加载、能算（`whiteWin` 0.58–0.62，`policyPass` 正常），
+但一旦 `metaEncoderVersion` 非 0，引擎就抛
+`SGFMetadata is required ... Did you specify humanSLProfile=...`；
+若停在 0，则 `requiresSGFMetadata()` 为 false，`humanSLProfile` 被
+`model(s) don't use it` 拒绝 —— 人谱无论哪种都不生效。
+
+**根因**：`metaEncoderVersion` 原来只在**元数据存根**分支解析（第 10 个 token），
+tap 存根走的是 `fullModelSidecar` 分支（第 5 行是 `trunk` 的完整模型文件），
+没有 token 位，于是 `desc.metaEncoderVersion` 永远停在 0。
+
+**做法**：tap 存根尾部加一行标记，与 `SNPE_OUTPUT_LAYERS` 并列：
+
+```
+META_ENCODER_VERSION=1
+```
+
+`snpebackend.cpp` 在 `fullModelSidecar` 分支里找这个标记并设
+`desc.metaEncoderVersion` / `numInputMetaChannels`（1 → 192 通道）。
+
+**注意**：humanv0 有第 4 个输入 `InputMeta [1,192,1,1]`，tap 图必须保留它，
+`conv_wrap` 要一起声明。量化时校准集也要有 meta 列
+（`calib/conv-19x19-60-meta/meta_*.raw`）。
+
+**实测**：声明后日志出现 `SNPE: stub tail META_ENCODER_VERSION=1 -> numInputMetaChannels=192`，
+引擎正确要求 `humanSLProfile`（这是 humanv0 的设计，不是错误）。
+
+### 3.33 tf3（transformer）暂不能走 tap-split：trunk/norm 是 RMSNorm
+
+**症状**：tf3 b10c512 的 tap 图能转换、能量化、能生成 HTP 缓存，
+但引擎加载报 `loadNNHeadWeights FAILED: trunk/norm gamma 解析失败`。
+
+**根因**：`nnhead.cpp` 的 `trunk/norm` 解析器按 BatchNorm 读四块
+（mean / var / gamma / beta），而 transformer 的 trunkfinal 是 **RMSNorm**
+（`model.norm_trunkfinal` 走 `inmask → sq → meansqfull → meansq → denom → rmsstd →
+normed → scaled → affine → silu → mask`，没有 mean/var）。
+
+**结论**：tf3 保留 fp16 版本。要支持需同时改解析器与 CPU 头的 norm 计算，
+且 fp16 本来就是 tf3 的设计选择（见 Quantization §10）。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |
