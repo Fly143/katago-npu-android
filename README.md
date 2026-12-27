@@ -112,8 +112,8 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 **关于 tap-split**：b18 / b28 / M2 / humanv0 / kata9x9 都是 tap-split 架构 —— `.dlc` 只跑主干、
 输出 3 个 tap 特征图，5 个头（policy / pass / value / score / ownership）在 CPU 上用 float 算。
 这样做是因为 `outputScaleMultiplier` 对**所有图内输出**生效，完整图里 policy 与 value 无法同时
-调到合适尺度。**必须用随附的 `.bin.gz`**（336 KB – 836 KB 的 tap 存根），不能与旧的 142 字节
-元数据存根混用。
+调到合适尺度。每个模型的 `.bin.gz` 里都带着对应的 tap 存根（336 KB – 836 KB）与它需要的
+`POST_PROCESS` / `SNPE_OUTPUT_LAYERS` 标记，和 `.dlc` 一起下载、放在同一目录即可。
 
 ### tflite 路线
 

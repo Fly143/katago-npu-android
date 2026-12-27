@@ -117,9 +117,10 @@ If you don't want to quantize from scratch, download from [release `0.1.0`](http
 **About tap-split**: b18 / b28 / M2 / humanv0 / kata9x9 are all tap-split — the `.dlc` runs
 only the trunk and emits three tap feature maps; the five heads (policy / pass / value / score /
 ownership) are computed in float on the CPU. This exists because `outputScaleMultiplier` applies to
-*every* in-graph output, so in a full graph policy and value cannot both be scaled correctly. The
-matching `.bin.gz` (336 KB – 836 KB tap stub) is mandatory — do not mix it with the old 142-byte
-metadata stub.
+*every* in-graph output, so in a full graph policy and value cannot both be scaled correctly. Each
+model's `.bin.gz` carries its matching tap stub (336 KB – 836 KB) plus the `POST_PROCESS` /
+`SNPE_OUTPUT_LAYERS` markers it needs — download it together with the `.dlc` and keep the two in
+the same directory.
 
 ### tflite route
 
