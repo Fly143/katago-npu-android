@@ -1490,6 +1490,40 @@ moves them to the bottom-right — which looks exactly like a broken model.
 
 ---
 
+### 3.35 A tap stub's `POST_PROCESS` needs 7 values plus `osm=1` (an off-by-one costs 72 points of lead)
+
+Tap stubs go through the `fullModelSidecar` branch, so they have no token slots 11-18 and
+declare `ModelPostProcessParams` with a trailing marker instead:
+
+```
+POST_PROCESS=tdScore,scoreMean,scoreStdev,lead,varTime,stValueError,stScoreError,outputScale
+```
+
+Three things to get right:
+
+1. **One source of truth**: the full model file's lines 5-11 already carry these seven
+   (b18/b28/M2/humanv0 are all `20,20,20,20,40,0.25,150`). kata9x9 is ver 12, its file has no
+   such lines, so it must **not** get a marker and should keep `ModelDesc`'s defaults
+   (`shorttermScoreError` 30 instead of 150).
+2. **`outputScale` must be 1 in tap mode.** The model file says 8, which is for the full graph:
+   in-graph policy was divided by 8 and needs scaling back up. In tap mode the graph outputs raw
+   conv features and the value head runs on CPU, so multiplying by 8 inflates all three taps.
+3. **Don't hand-write it.** Writing `0,20,20,20,20,40,0.25` (shifted by one against the correct
+   values, so tdScore/varTime/stValueError/shorttermScoreError are all wrong) put M2's
+   `whiteLead` at **-72 points** on a 50-board (max 2500 — obviously broken).
+
+Use the script (idempotent, replaces an existing marker):
+
+```bash
+python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
+```
+
+Without a marker the first six values equal the defaults and only `stScoreError` differs
+(30 vs 150), which is nearly harmless — that is why the bug stays invisible unless someone
+hand-writes wrong values.
+
+---
+
 ## 4. Directions measured to have no benefit (do not retry)
 
 | Direction | Result |

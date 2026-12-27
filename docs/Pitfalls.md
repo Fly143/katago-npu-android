@@ -1373,6 +1373,38 @@ total = ownership + area
 
 ---
 
+### 3.35 tap 存根的 `POST_PROCESS` 必须 7 个值 + `osm=1`（错位一格会让 lead 偏 -72 目）
+
+tap 存根走 `fullModelSidecar` 分支，没有元数据存根的第 11-18 号 token 位，
+所以 `ModelPostProcessParams` 用尾部标记声明：
+
+```
+POST_PROCESS=tdScore,scoreMean,scoreStdev,lead,varTime,stValueError,stScoreError,outputScale
+```
+
+三个易错点：
+
+1. **值只有一个来源**：完整模型文件第 5-11 行就是这 7 个（b18/b28/M2/humanv0 都是
+   `20,20,20,20,40,0.25,150`）。kata9x9 是 ver 12，文件里没有这些行，应**不加标记**、
+   走 `ModelDesc` 默认值（`stScoreError` 是 30 而不是 150）。
+2. **`outputScale` 在 tap 模式下必须是 1**。模型文件里写 8，那是给完整图的：
+   图内 policy 被 scale8 压过，要 ×8 补回来；tap 模式的图输出是卷积原始输出、
+   value head 在 CPU 上算，再乘 8 会让三个 tap 特征整体放大 8 倍。
+3. **别手写**。实测把 `0,20,20,20,20,40,0.25` 当成 7 个值（相对正确值整体错位一格，
+   `tdScore`/`varTime`/`stValueError`/`stScoreError` 全错），
+   M2 的 `whiteLead` 偏到 **-72 目**（50 路满分 2500，明显不合理）。
+
+用脚本（幂等，会替换已有标记）：
+
+```bash
+python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
+```
+
+不写标记时前 6 个值等于默认值，只有 `stScoreError` 是 30 vs 150，影响很小 ——
+所以这个 bug 平时不显形，只有手写成错值才会暴露。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |

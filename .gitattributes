@@ -1,2 +1,9 @@
 cpp/external/mozilla-cacerts/cacert.pem binary
 *.sh text eol=lf
+
+# 量化器的 --input_list 里是文件路径，CRLF 会让工具把它当成路径的一部分
+# （表现为 "file not found"）。仓库里统一存 LF、检出也保持 LF。
+calib/**/input_list*.txt text eol=lf
+
+# .raw 是二进制 float32，绝不能被换行符转换
+calib/**/*.raw binary

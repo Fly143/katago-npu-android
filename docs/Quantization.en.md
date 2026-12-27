@@ -1948,6 +1948,13 @@ python scripts/make_calib_board.py \
 Pads the 19×19 spatial/mask to 50×50 (**centred**, offset `(50-19)//2 = 15`, matching
 the engine's `NNPos::getLoc`), copying global unchanged.
 
+> **Important limitation**: this set is only equivalent to feeding a **small board** into a
+> 50×50 DLC (the mask has 361 ones and 2122 zeros). A real 50×50 game is completely
+> different — 2500 ones in the mask, stones anywhere — so the activation distribution is off
+> by an order of magnitude. Quantising M2 with it leaves `whiteWin` off by 0.4 and
+> `whiteLead` off by +18 points. For real 50-board play use `calib/tap-50x50-m2/` (61 real
+> positions), see §11.5.
+
 **4 columns (humanv0 and other models with InputMeta)**:
 
 ```bash
@@ -2004,15 +2011,87 @@ order of `input_list.txt` is always `mask spatial global [meta]`.
 The column order of `input_list.txt` **cannot be changed** — the quantizer binds
 inputs by column order.
 
-### 11.5 Artifacts for the three models
+### 11.5 A 50-board (M2) model must be calibrated on real 50-board positions
+
+**Bottom line**: a calibration set made by padding 19×19 data to 50×50 only reflects
+"small board downcast into a 50×50 DLC". In a real 50-board game `InputMask` is 2500 ones and
+any point may hold a stone — a completely different distribution. Measured with the padded
+set, the M2 tap model was off by 0.4 in `whiteWin`.
+
+**Collection** (on device, with the *original* model; `KATAGO_DUMP_INPUTS` writes the exact
+bytes handed to the DLC, which is what the quantiser needs). Two scripts cover the whole flow:
+
+```bash
+# 1) replay script; --random when no 50-board SGF is available
+python scripts/make_calib_gtp.py --random 60 --board 50 --out cal50.gtp
+#    with SGF records: --sgf-dir ./sgfs50 --board 50 --every 12
+
+# 2) push
+adb push cal50.gtp /data/local/tmp/
+adb push scripts/collect_calib.sh /data/local/tmp/
+
+# 3) run as root. NN_MAX=1 turns on gtpForceMaxNNSize — without it a 50-board DLC
+#    fails with "InputMask expects 2500 elements, engine has 361"
+adb shell su -c 'KATAGO_APP=/data/data/com.wenqiugo.app/files/app \
+    MODEL_DIR=/data/local/tmp/mm2 \
+    MODEL_NAME=M2-b28c512nbt-s40190750-d164645490 NN_MAX=1 \
+    sh /data/local/tmp/collect_calib.sh \
+    /data/local/tmp/libkatago_large_boards.so /data/local/tmp/cal50.gtp \
+    /data/local/tmp/dump'
+
+# 4) pull
+adb pull /data/local/tmp/dump/ calib/tap-50x50-m2/
+```
+
+Each eval writes `spatial_NNNN.raw` (55000 = 22×50×50), `mask_NNNN.raw` (2500),
+`global_NNNN.raw` (19); the tap branch additionally writes `gembed_NNNN.raw`.
+
+> **`dumpCounter` is capped**: one run yields a limited number of positions (about 14 at
+> 19×19). To reach ~60, rerun with a different `--seed` and renumber/merge the dump folders.
+
+**The tap-mode `ginputresult` column is `W @ global`** (cTrunk wide), not the 19-wide global.
+The tap engine writes `gembed_NNNN.raw` automatically; to derive it from `global_*.raw`:
+
+```bash
+python scripts/make_gembed_calib.py \
+    --onnx m2_50_ns8.onnx --cal-dir calib/tap-50x50-m2 --out calib/tap-50x50-m2
+```
+
+`input_list_c.txt` columns follow the DLC input names, i.e. `mask spatial gembed`.
+`calib/tap-50x50-m2/` in this repo is exactly this pipeline's output (61 positions).
+
+**Patch the stub** (`POST_PROCESS` trailing marker, see Pitfalls §3.35):
+
+```bash
+python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
+```
+
+Measured, M2, `boardsize 50`:
+
+| Calibration | whiteWin | whiteLead | scoreSelfplay | policyPass |
+| --- | --- | --- | --- | --- |
+| 19×19 padded (62) | 0.179 | +9.30 | +75.6 | 0.000716 |
+| real 50-board (14) | 0.393 | −1.23 | −4.26 | 0.000005 |
+| real 50-board (61) | **0.478** | **−2.86** | −5.08 | 0.000005 |
+| original 16-bit full graph (reference) | 0.575 | −8.74 | −3.32 | 0.000459 |
+
+Tap correlation against ORT float (`KATAGO_HEAD_DBG`):
+
+| tap | padded | real 50-board (61) |
+| --- | --- | --- |
+| conv1p | 0.441 | **0.982** |
+| biasg | 0.657 | **0.960** |
+| conv1 (value) | 0.905 | **0.981** |
+
+### 11.6 Artifacts for the three models
 
 | Model | dlc | Stub | Inputs |
 | --- | --- | --- | --- |
-| `M2-b28c512nbt-s40190750-d164645490` | 77,313,088 | 140 | 3 (50×50) |
-| `b18c384nbt-humanv0` | 29,211,416 | 128 | 4 (including InputMeta) |
-| `kata9x9-b18c384nbt-s6603587840-d252232394` | 28,712,736 | 143 | 3 (19×19) |
+| `M2-b28c512nbt-s40190750-d164645490` | 152,471,576 | 836,206 | 3 (50×50, tap-split) |
+| `b18c384nbt-humanv0` | 56,535,752 | 473,799 | 4 (including InputMeta) |
+| `kata9x9-b18c384nbt-s6603587840-d252232394` | 55,684,424 | 338,606 | 3 (19×19) |
 
-### 11.6 Engine selection
+### 11.7 Engine selection
 
 | Board | Which engine |
 | --- | --- |

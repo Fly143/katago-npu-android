@@ -1905,45 +1905,53 @@ python scripts/make_calib_meta.py \
 50 路」的分布。真实 50 路对局里 `InputMask` 是 2500 个 1、每个位置都可能落子，激活分布
 完全不同 —— 用它量化，M2 的 tap 模型 `whiteWin` 会偏 0.4 以上。
 
-**采集方法**（在真机上，用原版模型跑，`KATAGO_DUMP_INPUTS` 会把**实际喂给 DLC 的字节**
-逐行落盘，正是量化器需要的）：
+**采集方法**（在真机上，用**原版模型**跑，`KATAGO_DUMP_INPUTS` 会把**实际喂给 DLC 的字节**
+逐行落盘，正是量化器需要的）。全程两个脚本：
 
 ```bash
-# 1) 生成采集脚本：50 路棋盘 + 每 2 手调一次 kata-raw-nn
-#    棋盘尺寸必须写死（见 Pitfalls 3.34：gtpForceMaxNNSize 会强制成 nnXLen）
-#    boardsize 50
-#    kata-set-rules chinese
-#    clear_board
-#    play b <pt1> / play w <pt2> / kata-raw-nn 0   …重复 60 次
-#    quit
+# 1) 生成采集脚本。无 50 路棋谱时用 --random（随机落子，够做量程统计）
+python scripts/make_calib_gtp.py --random 60 --board 50 --out cal50.gtp
+#    有棋谱时：--sgf-dir ./sgfs50 --board 50 --every 12
 
+# 2) 推到设备
 adb push cal50.gtp /data/local/tmp/
-adb shell su -c 'rm -rf /data/local/tmp/dump; mkdir -p /data/local/tmp/dump; chmod 777 /data/local/tmp/dump'
-adb shell su -c 'KATAGO_DUMP_INPUTS=/data/local/tmp/dump \
-  GTP_FILE=/data/local/tmp/cal50.gtp KATAGO_BIN=/data/local/tmp/libkatago_large_boards.so \
-  MODEL_DIR=<原版模型目录> MODEL_NAME=<模型名> sh /data/local/tmp/probe.sh'
+adb push scripts/collect_calib.sh /data/local/tmp/
 
-adb pull /data/local/tmp/dump/ cal50real/
+# 3) 真机上跑（必须 root）。NN_MAX=1 打开 gtpForceMaxNNSize ——
+#    50 路 DLC 不开会报 "InputMask expects 2500 elements, engine has 361"
+adb shell su -c 'KATAGO_APP=/data/data/com.wenqiugo.app/files/app \
+    MODEL_DIR=/data/local/tmp/mm2 \
+    MODEL_NAME=M2-b28c512nbt-s40190750-d164645490 NN_MAX=1 \
+    sh /data/local/tmp/collect_calib.sh \
+    /data/local/tmp/libkatago_large_boards.so /data/local/tmp/cal50.gtp \
+    /data/local/tmp/dump'
+
+# 4) 拉回来
+adb pull /data/local/tmp/dump/ calib/tap-50x50-m2/
 ```
 
-每行得到 `spatial_NNNN.raw`（55000 = 22×50×50）、`mask_NNNN.raw`（2500）、
-`global_NNNN.raw`（19）。
+每个 eval 落一行，得到 `spatial_NNNN.raw`（55000 = 22×50×50）、`mask_NNNN.raw`（2500）、
+`global_NNNN.raw`（19）；tap 分支还会多写一列 `gembed_NNNN.raw`（见下）。
 
-**tap 模式的 `ginputresult` 列要自己算** —— DLC 收到的不是 19 维 global，而是
-`W @ global`（512 维）。引擎的 dump 对 tap 分支会自动多写一列 `gembed_NNNN.raw`；
-自己拼的话：
+> **`dumpCounter` 有上限**：单次运行采到的局面数有限（19 路约 14 组）。
+> 想凑 60 组就换 `--seed` 多跑几轮，把各轮 dump 目录按 `0000..` 顺序重编号后合并。
 
-```python
-import numpy as np, onnx
-from onnx import numpy_helper as nh
-m = onnx.load('m2_50.onnx', load_external_data=False)
-W = nh.to_array({i.name: i for i in m.graph.initializer}['model.linear_global.W']).reshape(512, 19)
-for i in range(n):
-    g = np.fromfile(f'cal50real/global_{i:04d}.raw', dtype='<f4').astype(np.float64)
-    (W @ g).astype('<f4').tofile(f'cal50real/gembed_{i:04d}.raw')
+**tap 模式的 `ginputresult` 列**是 `W @ global`（cTrunk 维），不是 19 维 global。
+用 tap 引擎跑时 dump 会自动多写 `gembed_NNNN.raw`；如果只有 `global_*.raw`，用脚本补：
+
+```bash
+python scripts/make_gembed_calib.py \
+    --onnx m2_50_ns8.onnx --cal-dir calib/tap-50x50-m2 --out calib/tap-50x50-m2
 ```
 
-`input_list.txt` 的列顺序按 DLC 输入名排序，即 `mask spatial gembed`。
+`input_list_c.txt` 的列顺序按 DLC 输入名排序，即 `mask spatial gembed`。
+仓库里的 `calib/tap-50x50-m2/` 就是这套流程的产物（61 组）。
+
+**补齐存根**（`POST_PROCESS` 尾部标记，见 Pitfalls 3.35）：
+
+```bash
+python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
+```
 
 **实测对比**（M2，50 路，`boardsize 50` 星位局面）：
 

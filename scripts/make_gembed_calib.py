@@ -17,7 +17,10 @@ W 取自 `dumponnx` 全图的 `model.linear_global.W`（shape [cTrunk, 19, 1, 1]
 
 输出目录里会放：
     spatial_NNNN.raw  mask_NNNN.raw  gembed_NNNN.raw  input_list_c.txt
-`input_list_c.txt` 的列序是 DLC 输入序：`InputSpatial ginputresult InputMask`。
+`input_list_c.txt` 的列序必须按 DLC 输入名排序（`--input_list` 是按位置喂的）：
+    mask spatial gembed
+对应 InputMask / InputSpatial / ginputresult。`--cal-dir` 与 `--out` 可以是同一个
+目录（只补 gembed 列，不会自我覆盖）。
 """
 import argparse
 import glob
@@ -66,13 +69,14 @@ def main() -> None:
             continue
         gem = W @ gl                                   # [cTrunk]
         gem.astype(np.float32).tofile(os.path.join(args.out, f"gembed_{stem}.raw"))
-        shutil.copyfile(sp, os.path.join(args.out, f"spatial_{stem}.raw"))
-        shutil.copyfile(mp, os.path.join(args.out, f"mask_{stem}.raw"))
+        # out 与 cal_dir 相同时不要 self-copy（shutil 会报 SameFileError）
+        for src_path, name in ((sp, "spatial"), (mp, "mask")):
+            dst_path = os.path.join(args.out, f"{name}_{stem}.raw")
+            if os.path.abspath(src_path) != os.path.abspath(dst_path):
+                shutil.copyfile(src_path, dst_path)
         lines.append(
-            f"{args.out}/spatial_{stem}.raw {args.out}/ginputresult_{stem}.raw {args.out}/mask_{stem}.raw"
+            f"{args.out}/mask_{stem}.raw {args.out}/spatial_{stem}.raw {args.out}/gembed_{stem}.raw"
         )
-        # input_list 里第二列引用 gembed 文件（名字与 DLC 输入一致由列序决定）
-        lines[-1] = f"{args.out}/spatial_{stem}.raw {args.out}/gembed_{stem}.raw {args.out}/mask_{stem}.raw"
 
     with open(os.path.join(args.out, "input_list_c.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
