@@ -117,8 +117,6 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 | **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
 
 > DLC 路线需要 SNPE 2.51（27 MB 的 `libSNPE.so`）。2.39 会报 `SNPE: DlContainer_OpenBuffer -> FAIL`。
-> 引擎与运行库同样随 release 发布：[最新引擎](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)
-> （`libkatago.so` / `libkatago_large_boards.so`）、[`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)（SNPE/QNN + Hexagon skel）。
 
 ## 快速开始
 
@@ -194,6 +192,8 @@ CMake 里没有 `LITERT_SDK_DIR` 或任何 TFLite/LiteRT 头文件依赖。
 ### 运行期
 
 运行库分两类：**高通专有**（设备通常预装）和 **Google / 开源**（需自行获取部署）。
+
+> 打包好的运行库：[`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z)（118 MB，SNPE/QNN + Hexagon skel）。
 
 **高通专有库——手机上通常已预装，不需要下载任何额外组件。** 引擎在运行时按 SoC 自动选择对应的 Stub：
 

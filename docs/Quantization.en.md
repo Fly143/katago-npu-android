@@ -2111,13 +2111,10 @@ The repository provides two variants, both packaged into the APK:
 M2's 50×50 DLC is used with `libkatago_large_boards.so`; measured correct on
 50/13/9×9 boards.
 
-**Where to download**: the latest engine is pinned at
-[`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)
-with an unchanging tag and overwritten contents (`libkatago.so` and
-`libkatago_large_boards.so`, 8.5 MB each). The runtime `runtime.7z` (SNPE/QNN + Hexagon skel)
-lives on versioned releases such as
-[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1). Direct links for
-everything are in the note at the end of README's "Download quantized weights".
+**Where to download**: the engine ships with each versioned release
+(`libkatago.so` and `libkatago_large_boards.so`, 8.5 MB each), for example
+[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1).
+The runtime `runtime.7z` (SNPE/QNN + Hexagon skel) is in the same releases.
 
 For 50-board you additionally need `gtpForceMaxNNSize = true` — otherwise the engine feeds
 `nnXLen = 19` and reports `SNPE input 'InputMask' expects 2500 elements, engine has 361`.

@@ -122,8 +122,6 @@ If you don't want to quantize from scratch, download from [release `0.1.0`](http
 | **b60** | [`kata1-b60c320-s8974867712-d3726032357.bin.gz`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.bin.gz) | [`kata1-b60c320-s8974867712-d3726032357.tflite`](https://github.com/Fly143/katago-npu-android/releases/download/0.1.0/kata1-b60c320-s8974867712-d3726032357.tflite) | 104.6 MB |
 
 > The DLC route needs SNPE 2.51 (the 27 MB `libSNPE.so`); 2.39 reports `SNPE: DlContainer_OpenBuffer -> FAIL`.
-> The engine and runtime are published with the releases too: [latest engine](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)
-> (`libkatago.so` / `libkatago_large_boards.so`) and [`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z) (SNPE/QNN + Hexagon skel).
 
 ## Quick start
 
@@ -210,6 +208,8 @@ TFLite/LiteRT header dependency.
 Runtime libraries fall into two classes: **Qualcomm proprietary** (usually
 preinstalled on devices) and **Google / open source** (must be obtained and
 deployed yourself).
+
+> Pre-packed runtime: [`runtime.7z`](https://github.com/Fly143/katago-npu-android/releases/download/0.2.1/runtime.7z) (118 MB, SNPE/QNN + Hexagon skel).
 
 **Qualcomm proprietary libraries — usually preinstalled, nothing extra to download.**
 The engine picks the matching Stub for the SoC at runtime:

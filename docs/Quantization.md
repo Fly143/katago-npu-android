@@ -2000,11 +2000,10 @@ python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
 
 M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全部正常。
 
-**从哪下载**：最新引擎固定在 [`release engine-latest`](https://github.com/Fly143/katago-npu-android/releases/tag/engine-latest)，
-标签名不变、内容随版本覆盖（`libkatago.so` 与 `libkatago_large_boards.so` 各 8.5 MB）。
-运行库 `runtime.7z`（SNPE/QNN + Hexagon skel）挂在有版本号的 release 上，例如
-[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1)。README 的
-「下载量化权重」一节末尾给了这两者的直链。
+**从哪下载**：引擎随每个有版本号的 release 发布（`libkatago.so` 与
+`libkatago_large_boards.so` 各 8.5 MB），例如
+[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1)。
+运行库 `runtime.7z`（SNPE/QNN + Hexagon skel）也在同一批 release 里。
 
 跑 50 路除了大棋盘引擎，还需要 `gtpForceMaxNNSize = true`（否则引擎按 `nnXLen = 19` 喂，
 报 `SNPE input 'InputMask' expects 2500 elements, engine has 361`）。
