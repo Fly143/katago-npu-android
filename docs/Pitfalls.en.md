@@ -1331,6 +1331,59 @@ empty. Note that `linear_pass` is followed by **two** marker lines (`act_pass` a
 
 ---
 
+### 3.30 int8's accuracy loss is an inherent cost of quantisation, not caused by tap-split (10-position measurement)
+
+**Question**: b28 tap-split int8's `whiteWin` drops from 0.665 (f32) to 0.403 —
+is that introduced by the tap cut, or is it int8's own loss?
+
+**Method**: quantise the **full graph** (no tap) with the same parameters and compare
+against the tap graph over the same 10 positions. The full graph needs a **metadata
+stub** (5th line is *not* `trunk`), and line 9 must carry **layer names**, not tensor names:
+
+```
+model.policy_head.conv2p,model.policy_head.linear_pass2,model.value_head.linear_valuehead,
+model.value_head.linear_miscvaluehead,model.value_head.conv_ownership
+```
+
+postProcess `0,20,20,20,20,40,0.25,150` and **`outputScaleMultiplier` must be 1**.
+Setting it to 8 saturates the value output to 0.99 (only tap mode needs 8).
+
+**Result (whiteWin, 10 positions)**:
+
+| | mean shift | median | range |
+|---|---|---|---|
+| full graph int8 vs f32 | **-0.1248** | -0.0792 | [-0.4542, +0.0441] |
+| tap graph int8 vs f32 | **-0.1220** | -0.0770 | [-0.4932, -0.0063] |
+
+Correlation of the two shift vectors **0.9392**; `tap_f32` vs `full_f32` differs by < 0.003
+per position. Encoder-level confirmation: trunk step ratios have median **1.000**
+(only 12 of 1276 layers deviate >20%), and `conv1p` is bit-identical
+(`[-14.986, 5.896] step=0.081892`).
+
+**Conclusion**: tap-split introduces **no extra error**. int8 on b28 shifts win rate by
+8–12 percentage points (up to 49 on individual positions). Exact results need f32
+(411 ms/inference vs 222 ms for int8, i.e. 1.85x slower).
+
+**Actual impact on move choice** (10 positions): policy nan-safe corr **0.887**,
+top-1 identical 6/10, top-5 hit >=4 in 7/10 — ordering changes, but the reasonable
+move set is largely preserved.
+
+**Directions measured to have no benefit** (all tested):
+
+| Direction | Result |
+|---|---|
+| Per-channel scaling of value tap (ONNX equivalent transform + stub BN sync) | 0.396 vs 0.403, no effect |
+| CLE gain compensation (regressed k folded into stub BN) | 0.876, worse |
+| Move the tap cut after BN (`TAP_POST_NORM=v`) | 0.399, no effect |
+| 16-bit (act+weights) | device `ValidateCache -> FAIL` (1700), whiteWin 0.522, 396 ms ≈ f32 — not viable |
+| Calibration set 62 → 122 positions | mean shift -0.122 → -0.024, but mean absolute 0.122 → 0.177 (more variance), net gain unclear |
+
+**Calibration coverage**: the 62-position set spans v tap `[-53.053, 46.301]`; entropy
+picks `[-40.163, 43.102]` (long-tail clipping, expected). After enlarging the set the
+v encoding is **bit-identical**, i.e. entropy had already converged.
+
+---
+
 ## 4. Directions measured to have no benefit (do not retry)
 
 | Direction | Result |
