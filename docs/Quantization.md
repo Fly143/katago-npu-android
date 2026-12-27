@@ -1989,20 +1989,21 @@ python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
 | ≤19 路 | `libkatago.so`（标准，`Board::MAX_LEN = 19`） |
 | 20–50 路 | `libkatago_large_boards.so`（大棋盘，`Board::MAX_LEN = 50`） |
 
-仓库提供两个变体，都已打进 APK：
+每个 release 提供 4 个文件（2 个 stripped 生产版 + 2 个调试版）：
 
 | 文件 | 大小 | 用途 |
 | --- | --- | --- |
-| `libkatago.so` | 8,523,400 | 标准棋盘（HYBRID：Eigen + LiteRT + SNPE） |
-| `libkatago_large_boards.so` | 8,513,848 | 20–50 路（HYBRID） |
-| `libkatago_cpu.so` | 7,865,256 | 纯 EIGEN 回退 |
-| `libkatago_large_boards_cpu.so` | 7,880,744 | 纯 EIGEN + 大棋盘 |
+| `libkatago.so` | 8,523,400 | 标准棋盘（HYBRID：Eigen + LiteRT + SNPE），stripped |
+| `libkatago_large_boards.so` | 8,513,848 | 20–50 路（HYBRID），stripped |
+| `katago` | 98,979,792 | 标准棋盘，**调试版**（保留符号，崩溃回溯用） |
+| `katago_large_boards` | 94,495,328 | 20–50 路，**调试版** |
+
+HYBRID 已包含 Eigen 后端，CPU 回退不需要单独构建。
 
 M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全部正常。
 
-**从哪下载**：引擎随每个有版本号的 release 发布（`libkatago.so` 与
-`libkatago_large_boards.so` 各 8.5 MB），例如
-[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1)。
+**从哪下载**：引擎随每个有版本号的 release 发布，例如
+[`0.3.0`](https://github.com/Fly143/katago-npu-android/releases/tag/0.3.0)。
 运行库 `runtime.7z`（SNPE/QNN + Hexagon skel）也在同一批 release 里。
 
 跑 50 路除了大棋盘引擎，还需要 `gtpForceMaxNNSize = true`（否则引擎按 `nnXLen = 19` 喂，

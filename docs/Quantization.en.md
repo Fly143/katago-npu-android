@@ -2099,21 +2099,22 @@ Tap correlation against ORT float (`KATAGO_HEAD_DBG`):
 | ≤19×19 | `libkatago.so` (standard, `Board::MAX_LEN = 19`) |
 | 20–50×50 | `libkatago_large_boards.so` (large board, `Board::MAX_LEN = 50`) |
 
-The repository provides two variants, both packaged into the APK:
+Each release ships 4 files (2 stripped production builds + 2 debug builds):
 
 | File | Size | Purpose |
 | --- | --- | --- |
-| `libkatago.so` | 8,523,400 | Standard boards (HYBRID: Eigen + LiteRT + SNPE) |
-| `libkatago_large_boards.so` | 8,513,848 | 20–50×50 (HYBRID) |
-| `libkatago_cpu.so` | 7,865,256 | Pure EIGEN fallback |
-| `libkatago_large_boards_cpu.so` | 7,880,744 | Pure EIGEN + large boards |
+| `libkatago.so` | 8,523,400 | Standard boards (HYBRID: Eigen + LiteRT + SNPE), stripped |
+| `libkatago_large_boards.so` | 8,513,848 | 20–50×50 (HYBRID), stripped |
+| `katago` | 98,979,792 | Standard boards, **debug build** (symbols kept, for crash backtraces) |
+| `katago_large_boards` | 94,495,328 | 20–50×50, **debug build** |
+
+HYBRID already includes the Eigen backend, so a separate CPU-only build is not needed.
 
 M2's 50×50 DLC is used with `libkatago_large_boards.so`; measured correct on
 50/13/9×9 boards.
 
-**Where to download**: the engine ships with each versioned release
-(`libkatago.so` and `libkatago_large_boards.so`, 8.5 MB each), for example
-[`0.2.1`](https://github.com/Fly143/katago-npu-android/releases/tag/0.2.1).
+**Where to download**: the engine ships with each versioned release, for example
+[`0.3.0`](https://github.com/Fly143/katago-npu-android/releases/tag/0.3.0).
 The runtime `runtime.7z` (SNPE/QNN + Hexagon skel) is in the same releases.
 
 For 50-board you additionally need `gtpForceMaxNNSize = true` — otherwise the engine feeds

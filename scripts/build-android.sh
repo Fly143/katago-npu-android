@@ -10,6 +10,7 @@
 #   ABI=arm64-v8a BACKEND=HYBRID scripts/build-android.sh
 #
 # 可用环境变量覆盖：NDK / EIGEN3_INCLUDE_DIRS / BUILD_DIR / EXTRA_CMAKE_ARGS
+#   NO_STRIP=1  保留符号表，产出调试版（~94MB，用于崩溃回溯）
 #
 # 大棋盘版（50x50）单独编译，与标准版共存：
 #   EXTRA_CMAKE_ARGS="-DUSE_BIGGER_BOARDS_EXPENSIVE=1" \
@@ -83,7 +84,10 @@ OUT="$BUILD_DIR/katago"
 if [ -f "$OUT" ]; then
   echo "==> 完成：$OUT ($(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") 字节)"
   # strip 符号表，从 ~90MB 降到 ~8MB（对齐参考引擎 7.9MB）
-  if [ -x "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" ]; then
+  # NO_STRIP=1 保留符号表，产出调试版（~94MB），用于崩溃回溯。
+  if [ -n "${NO_STRIP:-}" ]; then
+    echo "==> NO_STRIP=1，跳过 strip（调试版）"
+  elif [ -x "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" ]; then
     # strip 到临时文件（Windows 上直接改原文件会 Permission denied）
     "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe" -o "$OUT.stripped" "$OUT" 2>/dev/null || true
     [ -f "$OUT.stripped" ] && mv -f "$OUT.stripped" "$OUT"
