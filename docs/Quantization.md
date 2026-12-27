@@ -1443,8 +1443,10 @@ python scripts/conv_wrap.py --input_network b28_orig.onnx --output_path b28_f32.
   --out_name OutputOwnership --out_name OutputPolicyPass
 
 # 3) 量化（60 校准局面）
+#    激活校准必须用 entropy，不能用 min-max：
+#    min-max 会让 int8 的 whiteWin 饱和到 0.9999，entropy 回到可用区间（§13）。
 qairt-quantizer --input_dlc b28_f32.dlc --output_dlc b28_i8.dlc \
-  --input_list <calib.txt> --act_quantizer_calibration min-max \
+  --input_list <calib.txt> --act_quantizer_calibration entropy \
   --act_quantizer_schema asymmetric --param_quantizer_calibration min-max \
   --param_quantizer_schema asymmetric --apply_algorithms cle \
   --use_per_channel_quantization --target_backend HTP \

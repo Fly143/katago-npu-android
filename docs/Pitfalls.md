@@ -1250,6 +1250,34 @@ top-1 相同 6/10，top-5 命中 ≥4 的 7/10 —— 排序会变，但合理�
 
 ---
 
+### 3.31 为什么必须用 tap-split：完整图的 `outputScaleMultiplier` 无法同时满足 policy 与 value
+
+**观察**：完整图 int8 与 tap 图 int8 的精度几乎相同 ——
+
+| | policy corr | whiteWin 偏移 |
+|---|---|---|
+| 完整图 int8 | 0.88828 | -0.1248 |
+| tap 图 int8 | 0.88731 | -0.1220 |
+
+那为什么还要多此一举切 tap？
+
+**根因**：`outputScaleMultiplier`（存根第 18 字段）对**所有图内输出**生效。
+
+- 完整图里 policy 与 value 都是图内输出。`osm=8` 时 policy 正常，
+  但 value 被放大 8 倍 → `whiteWin` 饱和到 0.997；`osm=1` 时 value 正常，
+  但 policy 幅度只剩 1/8 → 压平。**两者不可兼得。**
+- tap 模式下 value head 在 CPU 上算（用存根里的头权重），**不受 `osm` 影响**；
+  只有 policy 受 `osm` 支配。所以 `osm=8` 能让 policy 正常而 value 不受扰动。
+
+这就是 tap-split 存在的真正理由，不是精度，是**输出尺度控制**。
+
+**实测**：完整图 `osm=8` → `whiteWin` 0.997917（饱和）；`osm=1` → 0.682452（与 tap f32 差 <0.003）。
+
+**推论**：凡是 policy 与 value 同在 DLC 内的方案，都无法正确设置 `osm`。
+要么切 tap，要么接受 policy 压平或 value 饱和。
+
+---
+
 ## 四、实测无收益的方向（不要重试）
 
 | 方向 | 结果 |

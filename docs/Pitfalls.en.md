@@ -1384,6 +1384,36 @@ v encoding is **bit-identical**, i.e. entropy had already converged.
 
 ---
 
+### 3.31 Why tap-split is required: the full graph's `outputScaleMultiplier` cannot satisfy policy and value at once
+
+**Observation**: full-graph int8 and tap-graph int8 have essentially the same accuracy —
+
+| | policy corr | whiteWin shift |
+|---|---|---|
+| full graph int8 | 0.88828 | -0.1248 |
+| tap graph int8 | 0.88731 | -0.1220 |
+
+So why bother cutting taps at all?
+
+**Root cause**: `outputScaleMultiplier` (stub field 18) applies to **every in-graph output**.
+
+- In the full graph both policy and value are in-graph. With `osm=8` policy is correct,
+  but value is scaled 8x → `whiteWin` saturates to 0.997. With `osm=1` value is correct,
+  but policy amplitude drops to 1/8 → flattened. **Cannot have both.**
+- In tap mode the value head runs on the CPU (using the stub's head weights) and is
+  therefore **immune to `osm`**; only policy is governed by `osm`. So `osm=8` makes policy
+  correct without disturbing value.
+
+That is the real reason tap-split exists — not accuracy, but **output scale control**.
+
+**Measured**: full graph `osm=8` → `whiteWin` 0.997917 (saturated); `osm=1` → 0.682452
+(differs from tap f32 by <0.003).
+
+**Implication**: any design that keeps policy and value inside the same DLC cannot set
+`osm` correctly. Either cut taps, or accept a flattened policy or a saturated value.
+
+---
+
 ## 4. Directions measured to have no benefit (do not retry)
 
 | Direction | Result |
