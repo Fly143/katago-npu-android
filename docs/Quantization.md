@@ -1838,7 +1838,7 @@ FULL_ONNX=k9_19.onnx OUT_DIR=out MODEL_NAME=kata9x9-b18c384nbt-s6603587840-d2522
 
 ```bash
 python scripts/make_calib_board.py \
-    --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-60 --board 50
+    --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-62 --board 50
 ```
 
 把 19×19 的 spatial/mask padding 到 50×50（**居中**，offset `(50-19)//2 = 15`，

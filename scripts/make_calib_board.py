@@ -15,7 +15,7 @@ KataGo 把小棋盘**居中**放进 NN buffer（`NNPos::getLoc` 的 offset 是
 ----
     # 50×50（M2 等）
     python scripts/make_calib_board.py \
-        --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-60 --board 50
+        --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-62 --board 50
 
     # 19×19（原样复制，用于验证脚本本身）
     python scripts/make_calib_board.py \

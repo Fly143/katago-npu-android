@@ -1942,7 +1942,7 @@ Two scripts generate what is needed:
 
 ```bash
 python scripts/make_calib_board.py \
-    --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-60 --board 50
+    --cal-dir calib/conv-19x19-60 --out calib/conv-50x50-62 --board 50
 ```
 
 Pads the 19×19 spatial/mask to 50×50 (**centred**, offset `(50-19)//2 = 15`, matching
