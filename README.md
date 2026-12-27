@@ -149,9 +149,13 @@ App ──stdin/stdout──> libkatago.so（独立进程，PIE 可执行）
 > **发新引擎时只需要重新上传这两个 `.so`**，不用改本文档、也不用动权重那个 release：
 >
 > ```bash
+> # 标准棋盘版
 > gh release upload engine-latest build-android/arm64-v8a/libkatago.so --clobber
-> cp build-android-big/arm64-v8a/libkatago.so /tmp/libkatago_large_boards.so
-> gh release upload engine-latest /tmp/libkatago_large_boards.so --clobber
+>
+> # 大棋盘版：构建产物同样叫 libkatago.so，先复制改名再传
+> cp build-android-big/arm64-v8a/libkatago.so libkatago_large_boards.so
+> gh release upload engine-latest libkatago_large_boards.so --clobber
+> rm libkatago_large_boards.so
 > ```
 >
 > 带调试符号的版本（`katago`、`katago_large_boards`，各约 90 MB，用于

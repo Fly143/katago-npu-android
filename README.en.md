@@ -157,9 +157,13 @@ runtime. The large-board build also runs 19×19 boards, just with slightly more 
 > change to the weights release:
 >
 > ```bash
+> # standard boards
 > gh release upload engine-latest build-android/arm64-v8a/libkatago.so --clobber
-> cp build-android-big/arm64-v8a/libkatago.so /tmp/libkatago_large_boards.so
-> gh release upload engine-latest /tmp/libkatago_large_boards.so --clobber
+>
+> # large boards: the build output is also called libkatago.so, copy+rename first
+> cp build-android-big/arm64-v8a/libkatago.so libkatago_large_boards.so
+> gh release upload engine-latest libkatago_large_boards.so --clobber
+> rm libkatago_large_boards.so
 > ```
 >
 > Builds **with debug symbols** (`katago`, `katago_large_boards`, ~90 MB each, used with
