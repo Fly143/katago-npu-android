@@ -349,6 +349,17 @@ bool loadNNHeadWeights(const std::string& path, NNHeadWeights* out, std::string*
               v.c_str(), (int)out->tapPPostAct, (int)out->tapGPostAct,
               (int)out->tapVPostAct);
     }
+    // TAP_POST_NORM=v -- tap 已经过了 BN、但还没过激活。CPU 尾只需 mish + mask，
+    // 不能再做一次 BN（那会把 CLE 的增益当成真实偏移）。见 tapVPostNorm。
+    if (nm.rfind("TAP_POST_NORM=", 0) == 0) {
+      const std::string v = nm.substr(14);
+      if (v.find('p') != std::string::npos) out->tapPPostNorm = true;
+      if (v.find('g') != std::string::npos) out->tapGPostNorm = true;
+      if (v.find('v') != std::string::npos) out->tapVPostNorm = true;
+      fprintf(stderr, "SNPE: TAP_POST_NORM parsed '%s' -> p=%d g=%d v=%d\n",
+              v.c_str(), (int)out->tapPPostNorm, (int)out->tapGPostNorm,
+              (int)out->tapVPostNorm);
+    }
     const size_t afterName = c.p;
 
     // 参数行
@@ -1409,8 +1420,12 @@ void computeNNHeadTaps(
     policy[area] = passLogit[0];
   }
 
-  // ---- value head（tap 是 conv1 的输出，bias1 归一化还没做，走原 bnRelu）----
-  if (w.tapPostAct || w.tapVPostAct) {
+  // ---- value head ----
+  if (w.tapVPostNorm) {
+    // tap 已经过了 BN（CLE 的等价变换保证 BN 之后尺度不变），只剩激活 + mask。
+    // 再走一次 bnRelu 会把 CLE 的增益当成真实偏移，value/ownership 全偏。
+    actMask(&v1, w.cV1, nnX, nnY, mask, w.useMish, false);
+  } else if (w.tapPostAct || w.tapVPostAct) {
     // Official b18 design: the value tap already carries norm+activation from
     // the graph, so only the mask is applied here.
     actMask(&v1, w.cV1, nnX, nnY, mask, w.useMish, true);

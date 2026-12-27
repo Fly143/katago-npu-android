@@ -42,6 +42,14 @@ struct NNHeadWeights {
   bool tapPPostAct = false;
   bool tapGPostAct = false;
   bool tapVPostAct = false;
+  // tap 已经过了 BN（但还没过激活）。用于「切点在 BN 之后、激活之前」的图：
+  // CLE 是等价变换（conv.W *= k 同时 BN.scale /= k），所以 BN **之后**的尺度
+  // 不受 CLE 影响，而 BN **之前**的会。value tap 若切在 conv1 输出（BN 前），
+  // CLE 会让 tap 整体乘 k（实测 k 中位 0.63），而存根里的 BN 参数是 CLE 前的，
+  // CPU 头用错尺度 → value/ownership 全偏。切到 BN 之后即可绕开。
+  bool tapVPostNorm = false;
+  bool tapPPostNorm = false;
+  bool tapGPostNorm = false;
   std::vector<float> trunkMean, trunkStd, trunkBeta;
 
   // policy head
