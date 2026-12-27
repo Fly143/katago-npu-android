@@ -2103,10 +2103,10 @@ The repository provides two variants, both packaged into the APK:
 
 | File | Size | Purpose |
 | --- | --- | --- |
-| `libkatago.so` | 8,492,216 | Standard boards (HYBRID: Eigen + LiteRT + SNPE) |
-| `libkatago_large_boards.so` | 8,507,192 | 20–50×50 (HYBRID) |
-| `libkatago_cpu.so` | 7,840,424 | Pure EIGEN fallback |
-| `libkatago_large_boards_cpu.so` | 7,855,400 | Pure EIGEN + large boards |
+| `libkatago.so` | 8,523,400 | Standard boards (HYBRID: Eigen + LiteRT + SNPE) |
+| `libkatago_large_boards.so` | 8,513,848 | 20–50×50 (HYBRID) |
+| `libkatago_cpu.so` | 7,865,256 | Pure EIGEN fallback |
+| `libkatago_large_boards_cpu.so` | 7,880,744 | Pure EIGEN + large boards |
 
 M2's 50×50 DLC is used with `libkatago_large_boards.so`; measured correct on
 50/13/9×9 boards.

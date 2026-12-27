@@ -1993,10 +1993,10 @@ python scripts/stub_add_postprocess.py --tap --stub go/newfolder/3/M2-....bin.gz
 
 | 文件 | 大小 | 用途 |
 | --- | --- | --- |
-| `libkatago.so` | 8,492,216 | 标准棋盘（HYBRID：Eigen + LiteRT + SNPE） |
-| `libkatago_large_boards.so` | 8,507,192 | 20–50 路（HYBRID） |
-| `libkatago_cpu.so` | 7,840,424 | 纯 EIGEN 回退 |
-| `libkatago_large_boards_cpu.so` | 7,855,400 | 纯 EIGEN + 大棋盘 |
+| `libkatago.so` | 8,523,400 | 标准棋盘（HYBRID：Eigen + LiteRT + SNPE） |
+| `libkatago_large_boards.so` | 8,513,848 | 20–50 路（HYBRID） |
+| `libkatago_cpu.so` | 7,865,256 | 纯 EIGEN 回退 |
+| `libkatago_large_boards_cpu.so` | 7,880,744 | 纯 EIGEN + 大棋盘 |
 
 M2 的 50×50 DLC 配 `libkatago_large_boards.so` 使用，实测 50/13/9 路全部正常。
 
